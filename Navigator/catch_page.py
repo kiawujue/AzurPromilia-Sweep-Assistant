@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QSpinBox,
     QTableWidget,
@@ -33,6 +34,7 @@ from PySide6.QtWidgets import (
 )
 
 import catch_rules as rules
+from dialog_style import dialog_parent
 from icons import portrait
 from model import FORMS, RARITIES, RARITY_ORDER
 from multi_check import CheckDrag
@@ -245,10 +247,11 @@ def footer(dialog, layout, status):
 
 class Targets(QDialog):
     def __init__(self, parent, selected):
-        super().__init__(parent)
+        super().__init__(dialog_parent(parent))
         self.setStyleSheet(STYLE)
         self.setWindowTitle("选择捕捉目标")
-        self.resize(848, min(564, self.screen().availableGeometry().height() - 50))
+        area = self.screen().availableGeometry()
+        self.resize(min(848, area.width() - 32), min(564, area.height() - 64))
         box = QVBoxLayout(self)
         box.setContentsMargins(18, 16, 18, 16)
         box.setSpacing(12)
@@ -354,13 +357,14 @@ class Targets(QDialog):
 
 class Cards(QDialog):
     def __init__(self, parent, selected):
-        super().__init__(parent)
+        super().__init__(dialog_parent(parent))
         self.setStyleSheet(STYLE)
         self.setWindowTitle("选择星结卡")
         self.setMinimumWidth(440)
         box = QVBoxLayout(self)
         box.setContentsMargins(18, 16, 18, 16)
-        compact = self.screen().availableGeometry().height() < 610
+        height = self.screen().availableGeometry().height()
+        compact = height < 610
         box.setSpacing(3 if compact else 6)
         bar = QHBoxLayout()
         bar.addWidget(label("常规星结卡", "captureTitle"))
@@ -374,6 +378,21 @@ class Cards(QDialog):
         bar.addWidget(button("清空", lambda: self.select_all(())))
         box.addLayout(bar)
         box.addWidget(label("从上到下依次使用，按住左键拖动可连续选择。"))
+        # Keep the actions visible even on short, high-DPI desktops.
+        rows = box
+        if height < 520:
+            scroll = QScrollArea()
+            scroll.setFrameShape(QFrame.NoFrame)
+            scroll.setWidgetResizable(True)
+            panel = QWidget()
+            panel.setStyleSheet("QWidget#cardList {background:white}")
+            panel.setObjectName("cardList")
+            rows = QVBoxLayout(panel)
+            rows.setContentsMargins(0, 0, 0, 0)
+            rows.setSpacing(box.spacing())
+            scroll.setWidget(panel)
+            box.addWidget(scroll, 1)
+            self.resize(440, height - 64)
         self.checks = {}
         self.drag = CheckDrag(self)
         self.count = label("", "captureInfo")
@@ -395,7 +414,7 @@ class Cards(QDialog):
             count.setAttribute(Qt.WA_TransparentForMouseEvents)
             inner.addWidget(count)
             self.checks[k] = c
-            box.addWidget(c)
+            rows.addWidget(c)
             self.drag.add(c)
             c.toggled.connect(self.update_count)
         box.addWidget(

@@ -6,12 +6,21 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-from PySide6.QtCore import QEvent, Qt
+from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QCheckBox, QLabel, QPushButton
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QDialogButtonBox,
+    QLabel,
+    QPushButton,
+    QScrollArea,
+    QWidget,
+)
 
 import catch_rules as rules
 from catch_page import Cards, CatchPage, Targets
+from scaled_window import ScaledWindow
 
 
 class SpecialCapturePageTests(TestCase):
@@ -33,6 +42,74 @@ class SpecialCapturePageTests(TestCase):
 
         self.addCleanup(dispose)
         return page
+
+    def test_editors_are_modal_windows_outside_the_scaled_scene(self):
+        host = QWidget()
+        page = CatchPage(host, path=self.path)
+        page.resize(1300, 680)
+        page.add()
+        view = ScaledWindow(host)
+        view.setAttribute(Qt.WA_DontShowOnScreen)
+        view.show()
+        self.addCleanup(view.deleteLater)
+        self.addCleanup(view.close)
+        key = (500518, 5)
+        for width, height, column, action in (
+            (852, 510, 0, QDialogButtonBox.Ok),
+            (1420, 850, 0, QDialogButtonBox.Cancel),
+            (1420, 850, 1, QDialogButtonBox.Cancel),
+        ):
+            view.resize(width, height)
+            self.qt.processEvents()
+            before = view.viewport().size()
+            observations = []
+
+            def edit(column=column, action=action, observations=observations):
+                dlg = self.qt.activeModalWidget()
+                if dlg is None:
+                    # Close a regressed, scene-embedded modal even on failure.
+                    dlg = page.findChild(Targets if column == 0 else Cards)
+                try:
+                    observations.append((dlg.parentWidget(), dlg.graphicsProxyWidget(), dlg.isModal()))
+                    if column == 0:
+                        dlg.search.setText("木兜兜")
+                        dlg.checks[key].click()
+                    else:
+                        dlg.select_all(())
+                    button = dlg.findChild(QDialogButtonBox).button(action)
+                    observations.append(button.isVisibleTo(dlg) and dlg.rect().contains(
+                        button.mapTo(dlg, button.rect().bottomRight())
+                    ))
+                    button.click()
+                finally:
+                    if dlg and dlg.isVisible():
+                        dlg.reject()
+
+            QTimer.singleShot(0, edit)
+            page.grid.cellWidget(0, column).findChild(QPushButton).click()
+            self.qt.sendPostedEvents(None, QEvent.DeferredDelete)
+            self.assertEqual(observations, [(view, None, True), True])
+            self.assertEqual(view.viewport().size(), before)
+            self.assertIs(view.proxy.widget(), host)
+            self.assertEqual(rules.load(self.path)[0], rules.Rule((key,)))
+
+    def test_short_desktop_scrolls_cards_without_hiding_buttons(self):
+        page = self.page()
+        with patch.object(Cards, "screen") as screen:
+            screen.return_value.availableGeometry.return_value.height.return_value = 450
+            dialog = Cards(page, ())
+        self.addCleanup(dialog.close)
+        dialog.setAttribute(Qt.WA_DontShowOnScreen)
+        dialog.show()
+        self.qt.processEvents()
+        scroll = dialog.findChild(QScrollArea)
+        self.assertGreater(scroll.verticalScrollBar().maximum(), 0)
+        self.assertLessEqual(dialog.height(), 450 - 64)
+        last = list(dialog.checks.values())[-1]
+        scroll.ensureWidgetVisible(last)
+        self.assertTrue(scroll.viewport().rect().contains(last.mapTo(scroll.viewport(), last.rect().center())))
+        for button in dialog.findChild(QDialogButtonBox).buttons():
+            self.assertTrue(dialog.rect().contains(button.mapTo(dialog, button.rect().bottomRight())))
 
     def test_global_only_tracks_stock_and_can_be_disabled_offline(self):
         page = self.page()

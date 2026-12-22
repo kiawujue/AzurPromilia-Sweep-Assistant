@@ -353,6 +353,8 @@ def choose(spot, options, s, f, tracked, completed=(), *, pending=(), preferred=
             m.needs_damage(f.world),
             m.entity in deferred,
             m.entity != preferred,
+            not rule.requires_rainbow(rarity),
+            rarity == 0,
             m.distance(f),
             m.entity,
         )
@@ -834,9 +836,13 @@ class Catcher:
                 label = "已确认捕获" if receipt else "捕捉后目标已离场"
                 self.log(f"{label} · #{entity} · 星结卡剩余 {s.stock[card]}")
                 progressed = True
-            elif shot.busy_at is not None and now - shot.busy_at < 1.25:
-                continue
-            elif age < 3 and not shot.spent:
+            elif (
+                # The result screen can close before the captured actor despawns.
+                # Keep the throw pending until the receipt is matched or times out.
+                any(entity in candidates for candidates in self.receipts)
+                or (shot.busy_at is not None and now - shot.busy_at < 1.25)
+                or (age < 3 and not shot.spent)
+            ):
                 continue
             else:
                 self.log(f"目标仍在 · #{entity} · 重新瞄准")
@@ -982,6 +988,7 @@ class Catcher:
         last_wait = self.boss_wait
         best_range = math.inf
         progress = time.monotonic()
+        last_update = progress
         rejection = None
         waiting_since = None
         while True:
@@ -990,13 +997,17 @@ class Catcher:
             now = time.monotonic()
             if self.boss_wait != last_wait:
                 last_wait = self.boss_wait
+                last_update = now
                 stable = rejection = waiting_since = empty = None
                 progress = now
                 best_range = math.inf
             if f.mount != 0 or not rotation.active(f) or rotation.active(f).hp <= 0:
                 raise RuntimeError("角色当前无法捕捉")
             if s.ms == last_ms:
+                if now - last_update > model.RECOVERY_SECONDS:
+                    raise RuntimeError("捕捉采样时间未更新，已停止以保护目标")
                 continue
+            last_update = now
             # Only coalesce rejection messages from consecutive reticle samples.
             previous_rejection, rejection = rejection, None
             if last_ms is not None and not 0 < s.ms - last_ms <= 150:

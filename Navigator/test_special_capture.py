@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 import catch_rules as rules
 import catching as c
-from test_catching import COMMON, FIRST, ODD, SHINY, SPOT, STOCK, scan
+from test_catching import COMMON, FIRST, ODD, PAIR, SHINY, SPOT, STOCK, scan
 from test_combat import Sim, state
 
 TOP = 1000009
@@ -27,7 +27,7 @@ class SpecialCaptureTests(TestCase):
             y=0,
             z=0,
             in_battle=True,
-            locked=FIRST.entity,
+            locked=0,
             foes={FIRST.entity: (FIRST.obj, FIRST.group, FIRST.slot)},
             groups={FIRST.obj: (FIRST.group, "1", "L")},
             rarities={FIRST.obj: "0"},
@@ -41,7 +41,6 @@ class SpecialCaptureTests(TestCase):
         self.runner.inputs = Mock()
         self.runner.feed = Mock()
         self.runner.scroll = Mock()
-        self.runner.aim = Mock()
         self.runner.weaken = Mock(side_effect=AssertionError("unexpected attack"))
         self.runner.sample = self.sample
         self.runner.throw = self.record_throw
@@ -65,6 +64,8 @@ class SpecialCaptureTests(TestCase):
         self.push(*remaining, mask=mask, stock=stock, active=0)
 
     def sample(self):
+        # Throw replays start after walking to the nearby encounter.
+        self.f.z = OTHER.z
         if self.frames:
             delay, mask, self.current = self.frames.pop(0)
             self.f.groups[OTHER.obj] = OTHER.group, mask, "L"
@@ -108,6 +109,8 @@ class SpecialCaptureTests(TestCase):
             with self.subTest(rarity=rarity):
                 self.assertEqual(self.runner.select(self.f, scan(FIRST, m)), (m, ODD))
         ordinary = replace(OTHER, rarity=0)
+        distant = replace(OTHER, z=c.SCAN_RANGE)
+        self.assertEqual(self.runner.select(self.f, scan(distant)), (distant, ODD))
         far = replace(OTHER, z=c.SCAN_RANGE + 1)
         self.assertEqual(self.runner.select(self.f, scan(FIRST, ordinary)), (None, None))
         self.assertEqual(self.runner.select(self.f, scan(far)), (None, None))
@@ -122,7 +125,7 @@ class SpecialCaptureTests(TestCase):
         ]:
             self.assertEqual(c.choose(SPOT, options, scan(*targets), self.f, set()), expected)
         old = rules.active([row])
-        self.assertEqual(c.choose(SPOT, old, scan(SHINY), self.f, set()), (SHINY, rules.RAINBOW))
+        self.assertEqual(c.choose(PAIR, old, scan(SHINY), self.f, set()), (SHINY, rules.RAINBOW))
 
     def test_card_order_follows_grade_and_never_falls_back_to_rainbow(self):
         stock = dict.fromkeys(rules.NAMES, 1)

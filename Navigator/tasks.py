@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 import route_book as book
 import sweep
 from boss_settings import Policy
+from dialog_style import dialog_parent
 from launch import CANCEL, LOG, finished, last_message, reset_log, start
 from model import DATA, WORLDS, located, nearest, same_site, target
 from path_library import Library
@@ -568,11 +569,11 @@ class Tasks(QWidget):
             return True
         if reason := self.save_error():
             return QMessageBox.question(
-                self, "任务未完成", f"{reason}\n要放弃这些修改吗？",
+                dialog_parent(self), "任务未完成", f"{reason}\n要放弃这些修改吗？",
                 QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Cancel,
             ) == QMessageBox.Discard
         answer = QMessageBox.question(
-            self,
+            dialog_parent(self),
             "任务尚未保存",
             "要保存对当前任务的修改吗？",
             QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel,
@@ -880,7 +881,7 @@ class Tasks(QWidget):
     def remove_task(self):
         if (
             self.index < 0
-            or QMessageBox.question(self, "删除任务", "确认删除所选任务？") != QMessageBox.Yes
+            or QMessageBox.question(dialog_parent(self), "删除任务", "确认删除所选任务？") != QMessageBox.Yes
         ):
             return
         data = self.data.copy()

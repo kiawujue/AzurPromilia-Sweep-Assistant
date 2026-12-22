@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
 
 from airpath import RADIUS, Query
 from chart import normalized, terrain
+from dialog_style import dialog_parent
 from model import MAPS, WORLDS, read
 
 GREEN = "#62ffbb"
@@ -146,7 +147,7 @@ class FlightPlot(QWidget):
 
 class FlightPreview(QDialog):
     def __init__(self, parent, spot):
-        super().__init__(parent)
+        super().__init__(dialog_parent(parent))
         self.setWindowTitle("飞行避障预览  ·  " + spot.name)
         self.setStyleSheet(
             "QDialog{background:#102c35} QLabel{color:#d6eae8;background:transparent;font-size:13px}"

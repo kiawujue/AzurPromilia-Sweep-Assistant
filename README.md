@@ -17,7 +17,7 @@
 
 ## 第一次扫荡
 
-1. 在 Releases 的 **Assets** 中点击「蓝色星原·扫荡助手.exe」，将下载的 `AzurPromilia-Sweep-Assistant-v1.0.0.exe` 放在可写入的文件夹中。EXE 已含 Python 运行环境，无需另装 Python。
+1. 在 Releases 的 **Assets** 中点击「蓝色星原·扫荡助手.exe」，将下载的 `AzurPromilia-Sweep-Assistant-v1.0.1.exe` 放在可写入的文件夹中。EXE 已含 Python 运行环境，无需另装 Python。
 2. 启用 AzurLua 后进入游戏大世界，关闭游戏内地图。启动助手并允许管理员权限，点击「连接游戏」。
 3. 若未识别到游戏，选择对应窗口。若提示找不到 AzurLua，点击「选择运行目录」，选择 AzurLua、游戏或管理器所在文件夹。
 4. 在「战斗方案」中确认编队和动作并保存。返回「奇波扫荡」，选择地图和目标，检查路线后点击「一键扫荡」。执行时保持游戏在前台，按 **Esc** 停止。

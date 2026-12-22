@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 from boss_avoid import HEIGHT as BOSS_HEIGHT
 from boss_avoid import RADIUS as BOSS_RADIUS
 from boss_avoid import same_family, zones_for
+from dialog_style import dialog_parent
 from icons import portrait, transfer_icon
 from model import BASE, BOSSES, MAPS, WORLDS
 from region_bosses import REGION_BOSSES, get_icon
@@ -193,7 +194,7 @@ class Chart(QWidget, RouteView):
             self.expanded.update()
 
     def enlarge(self):
-        dlg = QDialog(self)
+        dlg = QDialog(dialog_parent(self))
         dlg.setWindowTitle(WORLDS[self.world] + "  ·  区域分布")
         dlg.setStyleSheet("QDialog {background:#edf4fd;} QLabel {color:#2d4c75;padding:4px;}")
         layout = QVBoxLayout(dlg)

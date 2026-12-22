@@ -8,6 +8,7 @@ from PySide6.QtGui import QColor, QFont, QPen, QPolygonF
 from PySide6.QtWidgets import QInputDialog
 
 import sweep
+from dialog_style import dialog_parent
 from model import MAPS
 from system_path import Knot
 
@@ -299,7 +300,7 @@ class RouteView:
         if self.editing and item:
             k = item[1]
             value, ok = QInputDialog.getDouble(
-                self, "设置高度", "高度（米）", k.y, -10000, 10000, 2
+                dialog_parent(self), "设置高度", "高度（米）", k.y, -10000, 10000, 2
             )
             if ok and value != k.y:
                 self.shape.checkpoint()

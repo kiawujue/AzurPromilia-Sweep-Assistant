@@ -24,6 +24,8 @@ DRAGON = 500206
 FIRST = c.Target(94134, DRAGON, 0, 4500170, 5086, 0, 0, 0.0, 0.0, 3.0, 1.0, -0.4, 5.0)
 SHINY = replace(FIRST, entity=94135, rarity=2, slot=1)
 SPOT = model.Spot(100, DRAGON, "驮驮龙", "w", 1, 0, 0, 3, object_id=4500170, group_id=5086)
+SITE = replace(SPOT, capacity=2)
+PAIR = replace(SITE, members=(SITE, replace(SITE, slot=1)))
 STOCK = {i: 0 for i in r.NAMES} | {COMMON: 1, ODD: 3, r.RAINBOW: 1}
 
 
@@ -40,7 +42,7 @@ def scan(*mobs, card=COMMON, aimed=94134, stock=None, ms=1000):
         0,
         tuple(k for k, n in stock.items() if n),
         94.1,
-        stock,
+        stock.copy(),
         {m.entity: m for m in mobs},
     )
 
@@ -53,11 +55,12 @@ class CaptureTests(TestCase):
             y=0,
             z=0,
             in_battle=True,
+            locked=0,
             cards=STOCK.copy(),
-            groups={4500170: (5086, "11", "L")},
+            groups={4500170: (5086, "10", "L")},
         )
         self.rule = r.Rule(tuple((DRAGON, k) for k in range(6)), rainbow=True, enabled=True)
-        self.driver = Mock(spot=SPOT)
+        self.driver = Mock(spot=PAIR)
         self.options = r.active([self.rule])
         self.runner = c.Catcher(self.driver, self.options, Mock())
         self.runner.inputs = Mock()
@@ -204,6 +207,7 @@ class CaptureTests(TestCase):
         self.assertEqual(self.runner.inputs.release.call_count, 2)
 
     def test_new_target_interrupts_battle(self):
+        self.f.groups.clear()
         self.runner.feed = Mock()
         self.runner.feed.read.return_value = scan()
         self.runner.feed.read.return_value.active = False
@@ -213,6 +217,7 @@ class CaptureTests(TestCase):
             self.runner.check_battle(self.f)
 
     def test_no_rainbow_interrupts_battle_without_regular_card_fallback(self):
+        self.f.groups[FIRST.obj] = (FIRST.group, "11", "L")
         empty = STOCK | {r.RAINBOW: 0}
         self.runner.feed = Mock()
         self.runner.feed.read.return_value = replace(scan(FIRST, SHINY, stock=empty), active=0)
@@ -230,6 +235,7 @@ class CaptureTests(TestCase):
         )
 
     def test_empty_rainbow_exits_aim_before_one_confirmed_pause(self):
+        self.f.groups[SHINY.obj] = (SHINY.group, "01", "L")
         runner = self.runner
         empty = scan(SHINY, stock=STOCK | {r.RAINBOW: 0})
         closed = replace(empty, active=0)
@@ -286,7 +292,7 @@ class CaptureTests(TestCase):
                 self.assertLess(sim.t, 4)
                 thrown = runner.throw.called
                 gone = caught and thrown
-                self.f.groups[SHINY.obj] = (SHINY.group, "10" if gone else "11", "L")
+                self.f.groups[SHINY.obj] = (SHINY.group, "00" if gone else "01", "L")
                 snapshot = scan(
                     *(() if gone else (SHINY,)),
                     card=r.RAINBOW,
@@ -462,7 +468,6 @@ class CaptureTests(TestCase):
         sim = Sim(self.f)
         runner = self.runner
         runner.scroll = Mock()
-        runner.aim = Mock()
         runner.throw = Mock()
         stock = STOCK.copy()
 
@@ -484,7 +489,7 @@ class CaptureTests(TestCase):
         with patch.object(c, "time", sim):
             runner.capture_all()
         self.assertEqual(runner.throw.call_count, 2)
-        runner.aim.assert_called()
+        runner.inputs.turn.assert_called()
         self.assertFalse(runner.tracked)
         self.assertGreater(sim.t, 3)
         self.assertEqual(runner.select(self.f, scan(FIRST)), (None, None))
@@ -492,6 +497,15 @@ class CaptureTests(TestCase):
         self.assertEqual(runner.select(self.f, scan(new))[0], new)
         self.f.groups[FIRST.obj] = (FIRST.group, "11", "L")
         self.assertEqual(runner.select(self.f, scan(FIRST))[0], FIRST)
+
+    def test_frozen_timestamp_stops_without_throwing(self):
+        sim = Sim(self.f)
+        self.runner.throw = Mock()
+        self.runner.sample = lambda: (self.f, scan(FIRST))
+        with patch.object(c, "time", sim), self.assertRaisesRegex(RuntimeError, "采样时间未更新"):
+            self.runner.capture_all()
+        self.assertLess(sim.t, model.RECOVERY_SECONDS + 1)
+        self.runner.throw.assert_not_called()
 
     def test_no_blind_throw_or_attack_when_last_card_used(self):
         sim = Sim(self.f)

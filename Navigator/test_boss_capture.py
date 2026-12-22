@@ -20,6 +20,32 @@ SKILLS = tuple(rotation.Step(rotation.XIAOYU, k, delay=0.05) for k in ("e", "r",
 PLAN = rotation.Plan(SKILLS, SKILLS, rotation.End("timer", 3), True)
 
 
+class LiveBarTests(TestCase):
+    def test_protection_uses_final_bar_but_capture_uses_total_hp(self):
+        mob = replace(BOSS, catch_limit=1200, bar_index=1, bar_count=2,
+                      bar_hp=1500, bar_max=5000, total_hp=1500, rage=0)
+        self.assertFalse(mob.protected(30))
+        self.assertTrue(mob.protected(31))
+        self.assertTrue(mob.needs_damage(100))
+        ready = replace(mob, total_hp=1200, bar_hp=1200)
+        self.assertFalse(ready.needs_damage(100))
+        early = replace(ready, bar_index=0)
+        self.assertFalse(early.protected(30))
+        self.assertTrue(early.needs_damage(100))
+
+    def test_live_reader_requires_final_bar_no_rage_and_no_rejection(self):
+        stock = ":".join(f"{k}={v}" for k, v in STOCK.items())
+        for bar, rage, reject, allowed in (
+            (1, 0, 0, True), (0, 0, 0, False), (1, 1, 0, False),
+            (1, -1, 0, False), (1, 0, 4, False),
+        ):
+            s = catching.decode(
+                f"123,100,101,1,1000001,94401,1,0,{reject},1000001,55.36,{stock}"
+                f"|94401,500231,0,200507,102,0,0,0,0,3,1,-.4,5,2100,10000,2100,{bar},2,2100,5000,{rage}"
+            )
+            self.assertEqual(s.aligned(s.targets[94401], COMMON), allowed)
+
+
 class BossCaptureTests(TestCase):
     def setUp(self):
         # Fail closed even if a future change bypasses the simulated driver.

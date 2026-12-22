@@ -38,6 +38,7 @@ import launch
 import safe_route
 import sharing
 from chart import Chart
+from dialog_style import dialog_parent
 from model import WORLDS, transfer_nodes
 from theme import icon
 
@@ -309,7 +310,7 @@ class ChestPage(QWidget):
     def import_route(self):
         if self.busy() or self.running:
             return
-        file, _ = QFileDialog.getOpenFileName(self, "导入野生宝箱路径", "", "路径文件 (*.json)")
+        file, _ = QFileDialog.getOpenFileName(dialog_parent(self), "导入野生宝箱路径", "", "路径文件 (*.json)")
         if not file:
             return
         try:
@@ -331,7 +332,7 @@ class ChestPage(QWidget):
         try:
             doc = chest_routes.document(self.world, chest_routes.library(self.world), self.chart)
             title = sharing.filename(f"{WORLDS[self.world]}-野生宝箱-{doc['name']}")
-            file, _ = QFileDialog.getSaveFileName(self, "导出野生宝箱路径", title, "路径文件 (*.json)")
+            file, _ = QFileDialog.getSaveFileName(dialog_parent(self), "导出野生宝箱路径", title, "路径文件 (*.json)")
             if file:
                 sharing.write_json(file if file.lower().endswith(".json") else file + ".json", doc)
                 self.status.setText(f"已导出「{doc['name']}」")
@@ -342,7 +343,7 @@ class ChestPage(QWidget):
         if self.book.selected == "system":
             return
         if (
-            QMessageBox.question(self, "删除路径", f"删除「{self.picker.currentText()}」？")
+            QMessageBox.question(dialog_parent(self), "删除路径", f"删除「{self.picker.currentText()}」？")
             != QMessageBox.Yes
         ):
             return

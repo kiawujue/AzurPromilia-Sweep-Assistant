@@ -9,6 +9,7 @@ from PySide6.QtCore import QCoreApplication, QElapsedTimer, Qt
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QProgressBar, QVBoxLayout
 
+from dialog_style import dialog_parent
 from model import APP_NAME
 from theme import ASSETS
 
@@ -19,7 +20,7 @@ class Loading(QDialog):
         pass
 
     def __init__(self, parent, heading):
-        super().__init__(parent, Qt.Dialog | Qt.FramelessWindowHint)
+        super().__init__(dialog_parent(parent), Qt.Dialog | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setFixedWidth(440)
         self.setWindowTitle(f"{APP_NAME} · {heading}")

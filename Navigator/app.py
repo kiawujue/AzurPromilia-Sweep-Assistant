@@ -57,7 +57,7 @@ from boss_settings import Policy, Settings, has_boss
 from bridge import Session
 from catch_page import CatchPage
 from chart import Chart
-from dialog_style import install_dialog_style
+from dialog_style import dialog_parent, install_dialog_style
 from editor import Editor
 from following import XYZ
 from icons import portrait
@@ -1257,7 +1257,7 @@ class App(QWidget):
             doc = sharing.route_document(self)
             title = f"{WORLDS[self.world]}-{doc['category']}-{doc['title']}-{doc['name']}"
             path, _ = QFileDialog.getSaveFileName(
-                self, "导出当前扫荡路径", sharing.filename(title), "扫荡路径 (*.json)"
+                dialog_parent(self), "导出当前扫荡路径", sharing.filename(title), "扫荡路径 (*.json)"
             )
             if not path:
                 return
@@ -1269,16 +1269,16 @@ class App(QWidget):
             sharing.write_json(path, doc)
             self.message.setText(f"已导出{doc['category']}路径 · {doc['title']} · {doc['name']}")
         except (OSError, ValueError) as exc:
-            QMessageBox.warning(self, "无法导出路径", str(exc))
+            QMessageBox.warning(dialog_parent(self), "无法导出路径", str(exc))
 
     def import_route(self):
-        path, _ = QFileDialog.getOpenFileName(self, "导入扫荡路径", "", "扫荡路径 (*.json)")
+        path, _ = QFileDialog.getOpenFileName(dialog_parent(self), "导入扫荡路径", "", "扫荡路径 (*.json)")
         if not path:
             return
         try:
             world, mode, pet, name = sharing.import_route(path, self.book, self.pools)
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
-            QMessageBox.warning(self, "未导入路径", str(exc))
+            QMessageBox.warning(dialog_parent(self), "未导入路径", str(exc))
             return
         self.views.button(mode).setChecked(True)
         self.pet = pet
@@ -1299,7 +1299,7 @@ class App(QWidget):
     def rename_path(self):
         key = self.library.selected
         record = self.library.records[key]
-        name, ok = QInputDialog.getText(self, "重命名", "路径名", text=record["name"])
+        name, ok = QInputDialog.getText(dialog_parent(self), "重命名", "路径名", text=record["name"])
         if ok:
             try:
                 self.library.save(name, record["data"], key)
@@ -1653,7 +1653,7 @@ class App(QWidget):
             return
         if (
             QMessageBox.question(
-                self,
+                dialog_parent(self),
                 "删除用户路径",
                 f"删除「{self.picker.currentText()}」？引用此路径的定时任务需要重新选择路径。",
                 QMessageBox.Yes | QMessageBox.No,
@@ -1682,7 +1682,7 @@ class App(QWidget):
             return
         try:
             if resume_pid is None:
-                selected = resolve(self, self.session.root)
+                selected = resolve(dialog_parent(self), self.session.root)
             elif game_window(resume_pid):
                 selected = (resume_pid, session_root(resume_pid, self.session.root))
             else:
@@ -1692,9 +1692,7 @@ class App(QWidget):
             pid, root = selected
             if root != self.session.root:
                 # Modules bind their state files at import. Reopen only after a clean close.
-                proxy = self.graphicsProxyWidget()
-                window = proxy.scene().views()[0] if proxy else self
-                if window.close():
+                if dialog_parent(self).close():
                     self.reconnect = selected
                 return
             self.session.connect()
@@ -1704,7 +1702,7 @@ class App(QWidget):
             self.poll()
         except (OSError, ValueError, pywintypes.error) as e:
             self.message.setText(str(e))
-            QMessageBox.warning(self, "连接游戏", str(e))
+            QMessageBox.warning(dialog_parent(self), "连接游戏", str(e))
 
     def ready_reason(self, world, *, test_path=False):
         if not self.frame or self.frame.world not in WORLDS or self.frame.mode != "play":
@@ -2050,7 +2048,7 @@ class App(QWidget):
             self.chart.editing
             and self.chart.shape.modified()
             and QMessageBox.question(
-                self,
+                dialog_parent(self),
                 "未保存的路径修改",
                 "放弃本次修改并退出？",
                 QMessageBox.Yes | QMessageBox.No,
@@ -2062,7 +2060,7 @@ class App(QWidget):
             return
         if self.chest_page and self.chest_page.busy():
             if self.chest_page.modified() and QMessageBox.question(
-                self, "未保存的宝箱路径", "放弃本次修改并退出？"
+                dialog_parent(self), "未保存的宝箱路径", "放弃本次修改并退出？"
             ) != QMessageBox.Yes:
                 event.ignore()
                 return
@@ -2078,7 +2076,7 @@ class App(QWidget):
         try:
             self.session.close()
         except OSError as exc:
-            QMessageBox.warning(self, "清理临时会话", f"会话文件暂时无法清理，下次连接时会重新检查。\n{exc}")
+            QMessageBox.warning(dialog_parent(self), "清理临时会话", f"会话文件暂时无法清理，下次连接时会重新检查。\n{exc}")
         event.accept()
 
 

@@ -52,6 +52,7 @@ from PySide6.QtWidgets import (
 import launch
 import rotation as rot
 import sharing
+from dialog_style import dialog_parent
 from model import BASE
 from multi_check import CheckDrag
 from theme import icon
@@ -1050,7 +1051,7 @@ class Editor(QWidget):
                 raise ValueError("方案文件在编辑期间已改变，请先重新载入，避免覆盖其他修改")
             rot.save_book(updated, self.path)
         except (OSError, ValueError) as exc:
-            QMessageBox.warning(self, "未保存方案", str(exc))
+            QMessageBox.warning(dialog_parent(self), "未保存方案", str(exc))
             return False
         self.display_book(updated, reload=reload)
         return True
@@ -1060,12 +1061,12 @@ class Editor(QWidget):
             return True
         if not self.save_button.isEnabled():
             return QMessageBox.question(
-                self, "方案未完成",
+                dialog_parent(self), "方案未完成",
                 f"{self.save_button.toolTip()}。要放弃这些修改吗？",
                 QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Cancel,
             ) == QMessageBox.Discard
         choice = QMessageBox.question(
-            self,
+            dialog_parent(self),
             "尚未保存",
             f"要保存对「{self.book.active}」的修改吗？"
             + ("保存将覆盖这个方案的原内容。" if self.book.current else ""),
@@ -1086,12 +1087,12 @@ class Editor(QWidget):
             self.persist(lambda: self.book.select(name))
 
     def ask_name(self, title, initial=""):
-        name, ok = QInputDialog.getText(self, title, "方案名称（1–32 个字符）", text=initial)
+        name, ok = QInputDialog.getText(dialog_parent(self), title, "方案名称（1–32 个字符）", text=initial)
         return name.strip() if ok else None
 
     def export_plan(self):
         path, _ = QFileDialog.getSaveFileName(
-            self, "导出战斗方案", sharing.filename("战斗方案-" + self.book.active),
+            dialog_parent(self), "导出战斗方案", sharing.filename("战斗方案-" + self.book.active),
             "战斗方案 (*.json)",
         )
         if not path:
@@ -1104,10 +1105,10 @@ class Editor(QWidget):
             sharing.write_json(path, {"schema": 3, **asdict(single)})
             self.info.setText(f"已导出「{name}」")
         except (OSError, ValueError) as exc:
-            QMessageBox.warning(self, "无法导出方案", str(exc))
+            QMessageBox.warning(dialog_parent(self), "无法导出方案", str(exc))
 
     def import_plan(self):
-        path, _ = QFileDialog.getOpenFileName(self, "导入战斗方案", "", "战斗方案 (*.json)")
+        path, _ = QFileDialog.getOpenFileName(dialog_parent(self), "导入战斗方案", "", "战斗方案 (*.json)")
         if not path:
             return
         try:
@@ -1119,7 +1120,7 @@ class Editor(QWidget):
             name = sharing.unique_name(source.active, self.book.plans, 32)
             self.book.add(name, source.current)
         except (OSError, ValueError, OverflowError, RecursionError) as exc:
-            QMessageBox.warning(self, "未导入方案", str(exc))
+            QMessageBox.warning(dialog_parent(self), "未导入方案", str(exc))
             return
         if self.confirm_leave() and self.persist(lambda: self.book.add(name, source.current)):
             self.info.setText(f"已导入并选用「{name}」")
@@ -1131,7 +1132,7 @@ class Editor(QWidget):
         try:
             self.book.add(name)
         except ValueError as exc:
-            QMessageBox.warning(self, "无法新建方案", str(exc))
+            QMessageBox.warning(dialog_parent(self), "无法新建方案", str(exc))
             return
         if self.confirm_leave():
             self.persist(lambda: self.book.add(name))
@@ -1148,7 +1149,7 @@ class Editor(QWidget):
     def confirm_overwrite(self, name):
         return (
             QMessageBox.question(
-                self,
+                dialog_parent(self),
                 "覆盖已有方案",
                 f"确定用当前编辑内容覆盖「{name}」吗？原方案内容将被替换。",
                 QMessageBox.Yes | QMessageBox.No,
@@ -1173,7 +1174,7 @@ class Editor(QWidget):
             return
         if (
             QMessageBox.question(
-                self,
+                dialog_parent(self),
                 "删除方案",
                 f"确定删除「{self.book.active}」及其未保存的修改吗？此操作无法撤销。",
                 QMessageBox.Yes | QMessageBox.No,
@@ -1299,7 +1300,7 @@ class Editor(QWidget):
                 for old, new in mapping.items() if old != new
             )
             if QMessageBox.question(
-                self, "确认替换动作序列中的角色",
+                dialog_parent(self), "确认替换动作序列中的角色",
                 f"套用编队会覆盖当前动作序列或循环条件中的角色设置。\n{replacements}\n"
                 "动作顺序和时间参数保留。确定继续吗？",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
@@ -1377,7 +1378,7 @@ class Editor(QWidget):
         )
         if (
             QMessageBox.question(
-                self,
+                dialog_parent(self),
                 "删除后续动作",
                 message,
                 QMessageBox.Yes | QMessageBox.No,

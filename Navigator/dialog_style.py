@@ -1,7 +1,7 @@
 """Keep standard Qt prompts readable regardless of the desktop colour scheme."""
 
-from PySide6.QtCore import QEvent, QObject, QSizeF, Qt, QTimer
-from PySide6.QtWidgets import QDialog, QGraphicsItem, QMessageBox
+from PySide6.QtCore import QEvent, QObject
+from PySide6.QtWidgets import QDialog, QMessageBox
 
 # Applied to the prompt itself so a page's QWidget/QLabel rules cannot mix a
 # dark foreground with a system dark background. Custom dialogs keep their theme.
@@ -46,37 +46,27 @@ QPushButton:disabled, QLineEdit:disabled, QAbstractSpinBox:disabled, QComboBox:d
 """
 
 
-def _place_dialog(dialog):
-    """Qt initially places embedded dialogs using desktop coordinates."""
-    proxy = dialog.graphicsProxyWidget()
-    if not proxy or not proxy.isVisible() or not proxy.scene():
-        return
-    size = dialog.property("preferredDialogSize")
-    if size:
-        proxy.resize(QSizeF(size))
-    area = proxy.scene().views()[0].sceneRect().adjusted(10, 10, -10, -10)
-    bounds = proxy.boundingRect()
-    if bounds.isEmpty():
-        return
-    proxy.setScale(min(1, area.width() / bounds.width(), area.height() / bounds.height()))
-    parent = proxy.parentItem()
-    center = parent.mapFromScene(area.center()) if parent else area.center()
-    proxy.setPos(center - bounds.center() * proxy.scale())
-    if dialog.isModal():
-        proxy.setPanelModality(QGraphicsItem.SceneModal)
+def dialog_parent(widget):
+    """Own dialogs on the real window, outside the scaled graphics scene.
+
+    On Windows an embedded modal dialog can clip the entire view to its
+    own backing store, even after the dialog closes.
+    """
+    if widget is not None:
+        proxy = widget.window().graphicsProxyWidget()
+        if proxy and proxy.scene():
+            views = proxy.scene().views()
+            if views:
+                return views[0].window()
+    return widget
 
 
 class _PromptStyle(QObject):
     def eventFilter(self, obj, event):
-        if event.type() == QEvent.Polish and isinstance(obj, QDialog):
-            if obj.graphicsProxyWidget() and obj.testAttribute(Qt.WA_Resized):
-                obj.setProperty("preferredDialogSize", obj.size())
-            if not obj.styleSheet():
-                if isinstance(obj, QMessageBox):
-                    obj.setOption(QMessageBox.Option.DontUseNativeDialog)
-                obj.setStyleSheet(STYLE)
-        elif event.type() == QEvent.Show and isinstance(obj, QDialog) and obj.graphicsProxyWidget():
-            QTimer.singleShot(0, obj, lambda: _place_dialog(obj))
+        if event.type() == QEvent.Polish and isinstance(obj, QDialog) and not obj.styleSheet():
+            if isinstance(obj, QMessageBox):
+                obj.setOption(QMessageBox.Option.DontUseNativeDialog)
+            obj.setStyleSheet(STYLE)
         return False
 
 
