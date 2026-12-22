@@ -10,7 +10,7 @@
 
 AzurLua 报告助手读取模块回调超时时，助手会显示「重载中…」，在同一游戏进程内自动重载自己的临时模块，每分钟最多尝试两次。收到读取模块停止的通知后，扫荡会松开按键，最多等 30 秒恢复数据。等待期间仍可按 Esc 停止。不会更改其他 Mod 的开关或放宽运行环境的执行时限。排查时可在 AzurLua 日志中搜索 `kibo.sweep.session`，耗时达到 40 毫秒的游戏内读取会限频记录当次扫描类型和批次。
 
-顶部直接切换 [奇波扫荡](validation/new-sweep.png)、[战斗方案](validation/new-editor.png)、[定时任务](validation/new-tasks.png)、[自动捕捉](validation/new-capture.png)、[野生宝箱](validation/new-chests.png)和[运行日志](validation/new-log.png)。主窗口拖动边框时保持固定宽高比，文字与图标同步缩放。部分操作示意图使用早期版本和模拟数据。蓝白主题的背景采用[蓝色星原 Wiki 官方图库](https://azurpromiliawiki.net/zh-cn/gallery/)收录的「浮空群岛」风景，图片随程序保存在本地，使用时无需联网。
+顶部直接切换 [奇波扫荡](validation/new-sweep.png)、[战斗方案](validation/new-editor.png)、[定时任务](validation/new-tasks.png)、[自动捕捉](validation/new-capture.png)、[野生宝箱](validation/new-chests.png)和[运行日志](validation/new-log.png)。主窗口拖动边框时保持固定宽高比，文字与图标同步缩放。部分操作示意图使用早期版本和模拟数据。
 
 按 Ctrl+1 至 Ctrl+6 切换页面。在图鉴和任务目标选择页按 Ctrl+F 搜索，在图鉴页按 F5 刷新。编辑方案、任务、默认路径或录制路径时，按 Ctrl+S 保存当前内容。
 
