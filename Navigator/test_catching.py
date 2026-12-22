@@ -1,0 +1,517 @@
+"""Offline tests. All game input paths are replaced by local fakes."""
+
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+import win32con as vk
+from PySide6.QtCore import QEvent
+from PySide6.QtWidgets import QApplication, QCheckBox
+
+import catch_rules as r
+import catching as c
+import model
+import tracker
+from catch_page import CatchPage, Targets
+from test_combat import Sim, state
+
+COMMON = 1000001
+ODD = 1000002
+FANCY = 1000007
+DRAGON = 500206
+FIRST = c.Target(94134, DRAGON, 0, 4500170, 5086, 0, 0, 0.0, 0.0, 3.0, 1.0, -0.4, 5.0)
+SHINY = replace(FIRST, entity=94135, rarity=2, slot=1)
+SPOT = model.Spot(100, DRAGON, "驮驮龙", "w", 1, 0, 0, 3, object_id=4500170, group_id=5086)
+STOCK = {i: 0 for i in r.NAMES} | {COMMON: 1, ODD: 3, r.RAINBOW: 1}
+
+
+def scan(*mobs, card=COMMON, aimed=94134, stock=None, ms=1000):
+    stock = STOCK if stock is None else stock
+    return c.Scan(
+        ms,
+        100,
+        101,
+        1,
+        card,
+        aimed,
+        1,
+        0,
+        tuple(k for k, n in stock.items() if n),
+        94.1,
+        stock,
+        {m.entity: m for m in mobs},
+    )
+
+
+class CaptureTests(TestCase):
+    def setUp(self):
+        self.f = replace(
+            state(),
+            x=0,
+            y=0,
+            z=0,
+            in_battle=True,
+            cards=STOCK.copy(),
+            groups={4500170: (5086, "11", "L")},
+        )
+        self.rule = r.Rule(tuple((DRAGON, k) for k in range(6)), rainbow=True, enabled=True)
+        self.driver = Mock(spot=SPOT)
+        self.options = r.active([self.rule])
+        self.runner = c.Catcher(self.driver, self.options, Mock())
+        self.runner.inputs = Mock()
+
+    def test_bag_protocol_unknown_and_empty(self):
+        for data, expected in [
+            ("", {}),
+            ("CARDS\tbad\n", {}),
+            ("CARDS\t1000001:10\n", {}),
+            ("CARDS\t" + ",".join(f"{k}:{v}" for k, v in STOCK.items()) + "\n", STOCK),
+        ]:
+            f = model.parse("1\nP\t100\t0\t0\t0\t1920\t1080\tplay\n" + data + "END\t100")
+            self.assertEqual(f.cards, expected)
+
+    def test_parse_live_aim(self):
+        row = (
+            "17343292,100,101,1,1000001,94134,1,0,0,1000001:1000002:1000091,94.1200:74.5607,"
+            + ":".join(f"{k}={v}" for k, v in STOCK.items())
+        )
+        row += "|94134,500206,0,4500170,5086,0,0,0,0,3,1,-.4,5,-1,-1,-1"
+        s = c.decode(row)
+        result = c.decode(row + "|RESULT,958,1004")
+        self.assertEqual(result.result, (958, 1004))
+        self.assertFalse(result.aligned(FIRST, COMMON))
+        self.assertEqual(s.targets[FIRST.entity], FIRST)
+        self.assertTrue(s.aligned(FIRST, COMMON))
+        for patching in [
+            {"card": ODD},
+            {"aimed": SHINY.entity},
+            {"chance": 0},
+            {"ready": 0},
+            {"held": 1},
+            {"active": 0},
+            {"available": ()},
+        ]:
+            self.assertFalse(replace(s, **patching).aligned(FIRST, COMMON))
+        self.assertFalse(s.aligned(replace(FIRST, busy=1), COMMON))
+
+    def test_capture_result_only_clicks_verified_bottom_hint_once(self):
+        f = replace(self.f, width=1920, height=1080)
+        opened = replace(scan(), active=0, result=(958, 1004))
+        self.runner.sample = Mock(
+            side_effect=[
+                (f, opened),
+                (f, replace(opened, ms=1095)),
+                (f, replace(opened, ms=1180)),
+                (f, replace(opened, ms=1280, result=None)),
+            ]
+        )
+        self.runner.dismiss_result(f, opened)
+        self.driver.click.assert_called_once_with(f, (958, 1004))
+
+    def test_never_click_action_row_or_unstable_result(self):
+        f = replace(self.f, width=1920, height=1080)
+        unsafe = replace(scan(), active=0, result=(661, 932))
+        self.runner.sample = Mock(
+            side_effect=[
+                (f, replace(unsafe, ms=1090)),
+                (f, replace(unsafe, ms=1190, result=(958, 1004))),
+                (f, replace(unsafe, ms=1290, result=None)),
+            ]
+        )
+        self.runner.dismiss_result(f, unsafe)
+        self.driver.click.assert_not_called()
+
+    def test_rank_excludes_rainbow_for_both_hybrids(self):
+        stock = {key: 1 for key in r.NAMES}
+        for k in (0, 1, 3, 4, 5):
+            self.assertEqual(self.rule.card_for(k, stock), COMMON)
+            self.assertIsNone(self.rule.card_for(k, {r.RAINBOW: 1}))
+        self.assertEqual(self.rule.card_for(2, stock), r.RAINBOW)
+        self.assertIsNone(self.rule.card_for(2, {ODD: 12}))
+        self.assertEqual(replace(self.rule, rainbow=False).card_for(2, stock), COMMON)
+        rule = replace(self.rule, cards=(1000003, FANCY))
+        self.assertEqual(rule.card_for(0, stock), FANCY)
+        self.assertEqual(rule.card_for(0, {1000003: 1}), 1000003)
+        self.assertTrue(rule.reason({r.RAINBOW: 2}))
+
+    def test_family_and_area(self):
+        self.assertEqual(r.family(500051), r.family(500052))
+        self.assertNotEqual(r.family(500051), r.family(DRAGON))
+        rare = replace(FIRST, entity=2, rarity=5, z=8)
+        outside = replace(SHINY, z=70, obj=502)
+        self.assertEqual(self.runner.select(self.f, scan(FIRST, rare, outside))[0], rare)
+        self.assertEqual(self.runner.select(self.f, scan(FIRST, rare, SHINY)), (SHINY, r.RAINBOW))
+        with self.assertRaisesRegex(RuntimeError, "稀有度"):
+            self.runner.select(self.f, scan(replace(FIRST, rarity=-1)))
+
+    def test_settings_roundtrip(self):
+        with TemporaryDirectory() as d:
+            path = Path(d) / "rules.json"
+            self.assertEqual(r.load(path), [])
+            r.save([self.rule], path)
+            self.assertEqual(r.load(path), [self.rule])
+            self.assertTrue(self.rule.reason(STOCK, [self.rule]))
+            with self.assertRaises(ValueError):
+                r.save([self.rule, self.rule], path)
+            self.assertEqual(r.active([replace(self.rule, enabled=False)]), {})
+
+    def test_ui_stock_and_multi_pick(self):
+        app = QApplication.instance() or QApplication([])
+        with TemporaryDirectory() as d:
+            page = CatchPage(path=Path(d) / "rules.json")
+            page.add()
+            picker = Targets(page, ())
+            picker.search.setText("驮驮龙")
+            for k in ((DRAGON, 2), (DRAGON, 0), (r.family(500051), 5)):
+                picker.checks[k].setChecked(True)
+            selected = picker.selected()
+            self.assertEqual(len(selected), 3)
+            page.update_item(0, targets=selected)
+
+            def box(col):
+                return page.grid.cellWidget(0, col).findChild(QCheckBox)
+
+            self.assertFalse(box(4).isEnabled())
+            page.set_frame(replace(self.f, cards={k: 0 for k in STOCK}))
+            self.assertTrue(box(2).isEnabled())
+            self.assertFalse(box(4).isEnabled())
+            page.set_frame(self.f)
+            self.assertTrue(box(2).isEnabled())
+            box(2).click()
+            box(4).click()
+            self.assertTrue(r.load(page.path)[0].enabled)
+            self.assertTrue(r.load(page.path)[0].rainbow)
+            page.update_item(0, cards=(FANCY,))
+            self.assertFalse(r.load(page.path)[0].enabled)
+            page.remove(0)
+            self.assertEqual(r.load(page.path), [])
+            picker.close()
+            page.close()
+            page.deleteLater()
+            app.sendPostedEvents(None, QEvent.DeferredDelete)
+            app.processEvents()
+
+    def test_capture_defense_never_counters(self):
+        watch = self.runner.watch = Mock()
+        watch.sample.side_effect = ["parry", "dodge"]
+        self.assertTrue(self.runner.guard_attack(self.f, 1))
+        self.assertTrue(self.runner.guard_attack(self.f, 1.4))
+        self.assertEqual(
+            [v.args[0] for v in self.runner.inputs.press.call_args_list], ["right", vk.VK_LSHIFT]
+        )
+        self.assertEqual(self.runner.inputs.release.call_count, 2)
+
+    def test_new_target_interrupts_battle(self):
+        self.runner.feed = Mock()
+        self.runner.feed.read.return_value = scan()
+        self.runner.feed.read.return_value.active = False
+        self.runner.check_battle(self.f)
+        self.runner.feed.read.return_value = replace(scan(SHINY), active=0)
+        with self.assertRaises(c.CapturePending):
+            self.runner.check_battle(self.f)
+
+    def test_no_rainbow_interrupts_battle_without_regular_card_fallback(self):
+        empty = STOCK | {r.RAINBOW: 0}
+        self.runner.feed = Mock()
+        self.runner.feed.read.return_value = replace(scan(FIRST, SHINY, stock=empty), active=0)
+        with self.assertRaisesRegex(c.RainbowEmpty, "闪光驮驮龙族"):
+            self.runner.check_battle(self.f)
+        self.runner.inputs.press.assert_not_called()
+        for kind in (1, 3, 4, 5):
+            target = replace(SHINY, rarity=kind)
+            self.assertEqual(
+                self.runner.select(self.f, scan(target, stock=empty)), (target, COMMON)
+            )
+        options = r.active(r.Rules([self.rule], any_special=True))
+        self.assertEqual(
+            c.choose(SPOT, options, scan(SHINY, stock=empty), self.f, set()), (SHINY, ODD)
+        )
+
+    def test_empty_rainbow_exits_aim_before_one_confirmed_pause(self):
+        runner = self.runner
+        empty = scan(SHINY, stock=STOCK | {r.RAINBOW: 0})
+        closed = replace(empty, active=0)
+        runner.sample = Mock(side_effect=[(self.f, s) for s in (closed, empty, empty, closed)])
+        runner.feed = Mock()
+        runner.throw = Mock()
+        events = []
+        self.driver.key.side_effect = events.append
+        runner.inputs.clear.side_effect = lambda: events.append("release")
+        with patch("world_map.MapLabels") as labels, patch.object(tracker, "log"):
+            labels.return_value.wait_page.return_value = True
+            with (
+                self.assertRaisesRegex(RuntimeError, "游戏已暂停"),
+                tracker.sweep_session(self.driver),
+                runner,
+            ):
+                runner.opened = True
+                runner.capture_all()
+            self.assertEqual(events, ["release", ord("G"), vk.VK_ESCAPE])
+            runner.throw.assert_not_called()
+            self.assertEqual(
+                [x.args[1] for x in labels.return_value.wait_page.call_args_list],
+                ["pageMainCity", "pageMainMenu"],
+            )
+
+    def test_empty_rainbow_does_not_toggle_back_on_unconfirmed_pause(self):
+        with patch("world_map.MapLabels") as labels, patch.object(tracker, "log"):
+            for from_menu, pages, presses in [
+                (False, [False], 0),
+                (False, [True, False], 1),
+                (True, [False, True, True, True, False], 2),
+            ]:
+                self.driver.key.reset_mock()
+                labels.return_value.wait_page.side_effect = pages
+                with (
+                    self.assertRaisesRegex(RuntimeError, "未确认游戏暂停"),
+                    tracker.sweep_session(self.driver, from_menu),
+                ):
+                    raise c.RainbowEmpty(SHINY.key)
+                self.assertEqual(
+                    [x.args[0] for x in self.driver.key.call_args_list], [vk.VK_ESCAPE] * presses
+                )
+
+    def test_last_rainbow_only_pauses_if_shiny_remains_after_throw(self):
+        empty = STOCK | {r.RAINBOW: 0}
+        for caught in (False, True):
+            sim = Sim(self.f)
+            runner = c.Catcher(self.driver, self.options, Mock())
+            runner.throw = Mock()
+            runner.guard_attack = Mock(return_value=False)
+            runner.scroll = Mock()
+
+            def sample(sim=sim, runner=runner, caught=caught):
+                self.assertLess(sim.t, 4)
+                thrown = runner.throw.called
+                gone = caught and thrown
+                self.f.groups[SHINY.obj] = (SHINY.group, "10" if gone else "11", "L")
+                snapshot = scan(
+                    *(() if gone else (SHINY,)),
+                    card=r.RAINBOW,
+                    aimed=SHINY.entity,
+                    stock=empty if thrown else STOCK,
+                    ms=round(sim.t * 1000),
+                )
+                return self.f, snapshot
+
+            runner.sample = sample
+            with patch.object(c, "time", sim):
+                if caught:
+                    runner.capture_all()
+                else:
+                    with self.assertRaises(c.RainbowEmpty):
+                        runner.capture_all()
+            runner.throw.assert_called_once()
+            runner.scroll.assert_not_called()
+
+    def family_pair(self, source="C"):
+        spot = next(
+            p
+            for p in model.spawn_groups().values()
+            if p.world == 101 and p.object_id == 6100064 and p.group_id == 6314
+        )
+        first, second = (
+            replace(
+                FIRST,
+                obj=p.object_id,
+                group=p.group_id,
+                slot=p.slot,
+                pet=p.pet,
+                entity=94134 + p.slot,
+                rarity=5 if p.slot == 1 else 0,
+                x=p.x,
+                y=p.y,
+                z=p.z,
+            )
+            for p in spot.sites
+        )
+        self.assertEqual(second.key, (500518, 5))
+        self.driver.spot = spot
+        runner = c.Catcher(self.driver, r.active([r.Rule((second.key,), enabled=True)]), Mock())
+        runner.inputs = Mock()
+        runner.throw = Mock()
+        runner.weaken = Mock()
+        f = replace(
+            self.f,
+            world=101,
+            scene=101,
+            x=spot.x,
+            y=spot.y,
+            z=spot.z,
+            groups={spot.object_id: (spot.group_id, "11", source)},
+            rarities={spot.object_id: "05"},
+            locked=first.entity,
+            foes={first.entity: (first.obj, first.group, first.slot)},
+        )
+        return runner, f, first, second
+
+    def test_airborne_cached_second_sibling_waits_for_landing_then_resamples(self):
+        runner, f, first, second = self.family_pair()
+        sim = Sim(f)
+        partial = replace(scan(first), world=101, active=0)
+        complete = replace(scan(first, second), world=101, active=0)
+        over = replace(f, mount=1, y=f.y + 55)
+        gap = replace(f, groups={}, rarities={})
+        runner.sample = Mock(side_effect=[(over, partial), (gap, partial), (f, complete)])
+        with patch.object(c, "time", sim):
+            self.assertTrue(runner.pending())
+            self.assertEqual(sim.t, 0)
+            sim.sleep(4)
+            self.assertTrue(runner.pending())
+        self.assertGreater(sim.t, 4)
+        self.assertEqual(runner.select(f, complete), (second, COMMON))
+        runner.inputs.press.assert_not_called()
+
+    def test_missing_or_wrong_live_sibling_never_reaches_combat(self):
+        runner, f, first, second = self.family_pair("L")
+        for mobs in [(first,), (first, replace(second, rarity=0)), (replace(second, slot=0),)]:
+            with self.subTest(mobs=mobs):
+                sim = Sim(f)
+                runner.unsynced_since = None
+                runner.sample = Mock(return_value=(f, replace(scan(*mobs), active=0, world=101)))
+                with (
+                    patch.object(c, "time", sim),
+                    patch.object(tracker, "Battle") as battle,
+                    patch.object(c, "Watch") as watch,
+                    self.assertRaisesRegex(RuntimeError, "第 2 只.*保护"),
+                ):
+                    tracker.fight_site(self.driver, (), runner)
+                self.assertGreaterEqual(sim.t, c.SYNC_TIMEOUT)
+                battle.assert_not_called()
+                watch.assert_not_called()
+                runner.inputs.press.assert_not_called()
+
+    def test_battle_releases_immediately_and_only_unprotects_a_cleared_slot(self):
+        runner, f, first, _ = self.family_pair()
+        runner.feed = Mock()
+        runner.feed.read.return_value = replace(scan(first), world=101, active=0)
+        sim = Sim(f)
+        with patch.object(c, "time", sim):
+            with self.assertRaises(c.CapturePending):
+                runner.check_battle(f)
+            self.assertEqual(sim.t, 0)
+            f.rarities.clear()
+            with self.assertRaises(c.CapturePending):
+                runner.check_battle(f)
+            f.groups[first.obj] = (first.group, "10", "L")
+            runner.check_battle(f)
+            self.assertFalse(runner.protected)
+
+    def test_conflicting_rarity_inside_capture_cannot_throw_or_weaken(self):
+        runner, f, first, second = self.family_pair()
+        sim = Sim(f)
+        f.rarities[first.obj] = "00"
+        runner.sample = lambda: (
+            f,
+            replace(scan(first, second, aimed=second.entity, ms=round(sim.t * 1000)), world=101),
+        )
+        with patch.object(c, "time", sim), self.assertRaisesRegex(RuntimeError, "稀有度"):
+            runner.capture_all()
+        runner.throw.assert_not_called()
+        runner.weaken.assert_not_called()
+
+    def test_rare_actor_seen_before_catalogue_then_hidden_stays_protected(self):
+        runner, f, first, second = self.family_pair()
+        f.rarities[first.obj] = "00"
+        partial = replace(scan(first), world=101, active=0)
+        complete = replace(scan(first, second), world=101, active=0)
+        self.assertTrue(runner.resampling(f, complete))
+        self.assertTrue(runner.resampling(f, partial))
+        f.rarities[first.obj] = "05"
+        self.assertFalse(runner.resampling(f, complete))
+        self.assertEqual(runner.select(f, complete), (second, COMMON))
+
+    def test_switch_resync_of_unselected_pair_can_continue_battle(self):
+        runner, f, first, second = self.family_pair()
+        f.rarities[first.obj] = "00"
+        second = replace(second, rarity=0)
+        runner.feed = Mock()
+        runner.feed.read.side_effect = ValueError("捕捉角色或地图数据未同步")
+        runner.sample = Mock(return_value=(f, replace(scan(first, second), world=101, active=0)))
+        runner.check_battle(f)
+        runner.sample.assert_called_once_with()
+        self.assertFalse(runner.protected)
+
+    def test_capture_health_can_only_fill_in_the_confirmed_lock(self):
+        runner, f, first, second = self.family_pair()
+        f.rarities[first.obj] = "00"
+        second = replace(second, rarity=0, total_hp=520, max_hp=1200)
+        runner.battle_scan = Mock(return_value=(f, replace(scan(first, second), active=0)))
+        f.locked = second.entity
+        f.foes = {f.locked: (first.obj, first.group, first.slot)}
+        runner.check_battle(f)
+        self.assertIsNone(f.target_hp)
+        f.foes[f.locked] = (second.obj, second.group, second.slot)
+        runner.check_battle(f)
+        self.assertEqual(f.target_hp, (f.locked, 520))
+
+    def test_skip_plan_when_all_captured(self):
+        catcher = Mock()
+        catcher.run.return_value = True
+        with (
+            patch.object(tracker, "remaining", return_value=0),
+            patch.object(tracker, "log"),
+            patch.object(tracker, "Battle") as battle,
+        ):
+            self.assertTrue(tracker.fight_site(self.driver, (), catcher))
+            battle.assert_not_called()
+
+    def test_aim_then_depleted_card_retry_then_clear(self):
+        sim = Sim(self.f)
+        runner = self.runner
+        runner.scroll = Mock()
+        runner.aim = Mock()
+        runner.throw = Mock()
+        stock = STOCK.copy()
+
+        def sample():
+            n = runner.throw.call_count
+            ms = round(sim.t * 1000)
+            if n == 0:
+                s = scan(FIRST, aimed=FIRST.entity if ms >= 120 else SHINY.entity, ms=ms)
+            elif n == 1:
+                stock[COMMON] = 0
+                s = scan(FIRST, stock=stock, card=ODD, ms=ms)
+            else:
+                stock[ODD] = 2
+                self.f.groups[4500170] = (5086, "00", "L")
+                s = scan(stock=stock, card=ODD, ms=ms)
+            return self.f, s
+
+        runner.sample = sample
+        with patch.object(c, "time", sim):
+            runner.capture_all()
+        self.assertEqual(runner.throw.call_count, 2)
+        runner.aim.assert_called()
+        self.assertFalse(runner.tracked)
+        self.assertGreater(sim.t, 3)
+        self.assertEqual(runner.select(self.f, scan(FIRST)), (None, None))
+        new = replace(FIRST, entity=FIRST.entity + 10)
+        self.assertEqual(runner.select(self.f, scan(new))[0], new)
+        self.f.groups[FIRST.obj] = (FIRST.group, "11", "L")
+        self.assertEqual(runner.select(self.f, scan(FIRST))[0], FIRST)
+
+    def test_no_blind_throw_or_attack_when_last_card_used(self):
+        sim = Sim(self.f)
+        self.runner.throw = Mock()
+        self.runner.sample = lambda: (self.f, scan(FIRST, stock={k: 0 for k in STOCK}))
+        with patch.object(c, "time", sim), self.assertRaisesRegex(RuntimeError, "用完"):
+            self.runner.capture_all()
+        self.runner.throw.assert_not_called()
+
+    def test_disappearance_and_spending_need_group_confirmation(self):
+        sim = Sim(self.f)
+        self.runner.throw = Mock()
+
+        def sample():
+            ms = round(sim.t * 1000)
+            if self.runner.throw.called:
+                return self.f, scan(ms=ms, stock=STOCK | {COMMON: 0})
+            return self.f, scan(FIRST, ms=ms)
+
+        self.runner.sample = sample
+        with patch.object(c, "time", sim), self.assertRaisesRegex(RuntimeError, "尚未确认"):
+            self.runner.capture_all()
+        self.runner.throw.assert_called_once()

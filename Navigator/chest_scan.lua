@@ -1,0 +1,109 @@
+-- Dynamic overworld chests only. Never invoke an interaction or send a map request.
+local S=CS.System
+local A=CS.Lens.Gameplay.Modules.Azur
+local W=A.AzurWorld
+local E=CS.Lens.Gameplay.Modules.BigWorld.EntityManager
+local T=CS.Azur.Gameplay.Table
+local flags=S.Enum.Parse(typeof(S.Reflection.BindingFlags),'Public, NonPublic, Instance, Static')
+local function get(o,key)
+    local p=o:GetType():GetProperty(key,flags)
+    if p then return p:GetValue(o,nil) end
+    local f=o:GetType():GetField(key,flags)
+    if f then return f:GetValue(o) end
+end
+local sf=typeof(W):GetField('<service>k__BackingField',flags)
+local names={'Chest','ChestWooden','ChestIron','ChestSilver','ChestGold'}
+local kinds={}
+local function kind(id)
+    if kinds[id]==nil then
+        local sp=T.TDWorldSpawnerTable.GetData(id)
+        if not sp then return end
+        local typ=sp:GetObjectType()
+        kinds[id]=false
+        for _,name in ipairs(names) do
+            if S.Object.Equals(typ,A.EWorldObjectType[name]) then
+                kinds[id]=name
+                break
+            end
+        end
+    end
+    return kinds[id]
+end
+
+local function interact(boxes)
+    local mgr=W.InteractMgr
+    local shown=mgr:GetShownInteractiveCount()
+    if shown~=1 then return -shown end
+    local it=get(mgr,'m_ActiveWorldInteracts'):GetEnumerator()
+    while it:MoveNext() do
+        local o=mgr:GetWorldInteract(it.Current)
+        if o and o.IsEnabled and o.CanTrigger and o.IsPresentationVisible
+          and o.IsPresentationAvailable and not o.Data.press then
+            local id=tonumber(o.Host:GetHostName():match('%]%s*(%d+)%-'))
+            -- The host id already identifies the active chest. Its interaction
+            -- anchor may be offset from its spawn position.
+            if boxes[id] then return id end
+        end
+    end
+    return -1
+end
+
+local function remote(m,world)
+    local other=world==100 and 101 or 100
+    if not m:HasRemoteDynamicData(other) then return '' end
+    local rows={tostring(other)}
+    for _,name in ipairs(names) do
+        local ids=m:GetCachedRemoteDynamicObjectsIdByType(other,A.EWorldObjectType[name])
+        if ids then
+            for i=0,ids.Count-1 do
+                local id=ids[i]
+                local data=m:GetRemoteDynamicData(other,id)
+                local state=m:GetRemoteServerData(other,id)
+                if data and data.mapId==other and data.worldMapId==id and state and state.objectId==id then
+                    local p=data.pos
+                    local status=state.complete and 0 or (state.active and 1 or -1)
+                    rows[#rows+1]=table.concat({id,name,p.x,p.y,p.z,status},',')
+                end
+            end
+        end
+    end
+    return table.concat(rows,';')
+end
+
+return function()
+    local hero=E.ControllingHeroEntity
+    if not hero or not hero:IsValid() then return 'WAIT' end
+    local player=hero.entity.data
+    local world=W.Instance.CurWorldId
+    local scene=sf:GetValue(not sf.IsStatic and W.Instance or nil)
+    local m=get(scene,'map') or get(scene,'<map>k__BackingField')
+    local ids=m:GetDynamicObjects()
+    if not ids then return 'WAIT' end
+    local rows,boxes={},{}
+    for i=0,ids.Count-1 do
+        local id=ids[i]
+        local data=m:GetDynamicData(id)
+        if data and data.mapId==world and data.worldMapId==id and data.spawnerId>0 then
+            local name=kind(data.spawnerId)
+            if name then
+                local state=m:GetServerData(id)
+                if state and state.objectId==id then
+                    local p=data.pos
+                    local status=state.complete and 0 or (state.active and 1 or -1)
+                    if status==1 then boxes[id]=p end
+                    rows[#rows+1]=table.concat({id,name,p.x,p.y,p.z,status},',')
+                end
+            end
+        end
+    end
+    local ok,ready=pcall(interact,boxes)
+    local ms=math.floor(CS.UnityEngine.Time.realtimeSinceStartup*1000)
+    local checked,floor=pcall(function()
+        local U=CS.UnityEngine
+        local p=player:GetPosition()
+        return U.Physics.Raycast(p+U.Vector3(0,0.35,0),U.Vector3(0,-1,0),3.65,4097,U.QueryTriggerInteraction.Ignore)
+    end)
+    table.insert(rows,1,table.concat({world,player.entityId,ms,ok and ready or -999,checked and (floor and 1 or 0) or -1},','))
+    local cached,other=pcall(remote,m,world)
+    return table.concat(rows,';')..'|'..(cached and other or '')
+end

@@ -1,0 +1,2156 @@
+"""Guarded keyboard and mouse rotation. Lua supplies observations only."""
+
+import math
+import time
+from dataclasses import dataclass, field
+
+import win32api as api
+import win32con as vk
+
+import model
+import rotation as rot
+from boss_avoid import station_arena
+from region_bosses import boss_interlude, boss_site, wait_boss_hud
+from aiming import (
+    AIRBORNE_HEIGHT,
+    CHASE_STOP,
+    LOCK_APPROACH,
+    LOCK_HEIGHT,
+    LOCK_RANGE,
+    YAW_TOLERANCE,
+    Aim,
+    EngagedEnemy,
+    active_attacker,
+    candidate,
+    combat_height,
+    lock_in_reach,
+    yaw_error,
+)
+from skill_book import Sample
+from travel import (
+    JUMP_PRESS,
+    RetrySegment,
+    Travel,
+    WalkWatch,
+    jump_past_obstacle,
+    moved_along,
+    require_flight,
+    toward,
+)
+
+OPENING_RANGE = 7.0
+LOCK_STEPS = (LOCK_APPROACH, 5.0, 3.0)
+FACE_TAP = 0.085
+RELOCK_STEP = 1.5
+RELOCK_DELAY = 0.10
+LOCK_TAP = 0.045
+SWITCH_RETRY = 1.1
+MOVE_KEYS = (ord("W"), ord("A"), ord("S"), ord("D"), vk.VK_SHIFT)
+DEFENSE_HOLD = {"right": 0.045, vk.VK_LSHIFT: 0.045}
+PARRY_COUNTER_DELAY = 0.28
+COUNTER_CONFIRM = 0.45
+COUNTER_AFTER_CLICK = 0.20
+
+
+class LoopDone(Exception):
+    pass
+
+
+class WrongLock(Exception):
+    pass
+
+
+class NewCombatant(Exception):
+    pass
+
+
+class NoTarget(Exception):
+    pass
+
+
+@dataclass
+class RageLocks:
+    """Count confirmed failures against one enraged boss, across reacquisitions."""
+
+    entity: int = 0
+    failures: int = 0
+    deadline: float | None = None
+
+    def request(self, entity, now):
+        if entity != self.entity:
+            self.entity, self.failures, self.deadline = entity, 0, None
+        if self.deadline is None:
+            self.deadline = now + 0.65
+
+    def waiting(self, entity, enraged, locked, now, log):
+        if not self.entity or entity != self.entity:
+            return False
+        if not enraged or locked == entity:
+            if self.failures >= 3:
+                log(f"BOSS #{entity} 狂暴解除或锁定恢复，继续战斗判断")
+            self.entity, self.failures, self.deadline = 0, 0, None
+            return False
+        if self.deadline is not None and now >= self.deadline:
+            self.failures += 1
+            self.deadline = None
+            log(f"BOSS #{entity} 狂暴中 · 连续锁定失败 {self.failures}/3")
+            if self.failures == 3:
+                log("狂暴中连续锁定失败，暂停锁定，只格挡、闪避，不反击")
+        return self.failures >= 3
+
+
+@dataclass
+class RotationProgress:
+    """One site's cursor survives a lock recovery, never a move to the next site."""
+
+    step: int = 0
+    loop_step: int = 0
+    loop_start: float | None = None
+    opened: bool = False
+    counter_interruptions: int = 0
+    lowest_hp: dict[int, int] = field(default_factory=dict)
+    damage_events: int = 0
+    rage_locks: RageLocks = field(default_factory=RageLocks)
+
+    def observe_damage(self, f):
+        if not f.target_hp or f.target_hp[0] != f.locked:
+            return
+        entity, hp = f.target_hp
+        if entity not in self.lowest_hp:
+            self.lowest_hp[entity] = hp
+        elif hp < self.lowest_hp[entity]:
+            self.lowest_hp[entity] = hp
+            self.damage_events += 1
+
+
+BUTTONS = {
+    "left": (vk.MOUSEEVENTF_LEFTDOWN, vk.MOUSEEVENTF_LEFTUP),
+    "right": (vk.MOUSEEVENTF_RIGHTDOWN, vk.MOUSEEVENTF_RIGHTUP),
+    "middle": (vk.MOUSEEVENTF_MIDDLEDOWN, vk.MOUSEEVENTF_MIDDLEUP),
+}
+
+
+class Inputs:
+    def __init__(self, driver):
+        self.driver = driver
+        self.held = set()
+        if hasattr(driver, "register"):
+            driver.register(self)
+
+    def turn(self, dx, dy=0):
+        self.driver.guard()
+        api.mouse_event(vk.MOUSEEVENTF_MOVE, dx, dy, 0, 0)
+
+    def press(self, key):
+        self.driver.guard()
+        if key in BUTTONS:
+            api.mouse_event(BUTTONS[key][0], 0, 0)
+        else:
+            api.keybd_event(key, api.MapVirtualKey(key, 0), 0, 0)
+        self.held.add(key)
+
+    def release(self, key):
+        if key in self.held:
+            if key in BUTTONS:
+                api.mouse_event(BUTTONS[key][1], 0, 0)
+            else:
+                api.keybd_event(key, api.MapVirtualKey(key, 0), vk.KEYEVENTF_KEYUP, 0)
+            self.held.remove(key)
+
+    def clear(self):
+        for key in tuple(self.held):
+            self.release(key)
+
+
+class ArenaReturn:
+    """Keep the hero off the arena wall without chasing the moving boss centre."""
+
+    EDGE = 0.8
+    DWELL = 2.0
+    CLEARANCE = 3.0
+
+    def __init__(self, spot):
+        self.zone = station_arena(spot)
+        self.edge_since = None
+        self.last_seen = None
+        self.returning = False
+
+    def needed(self, f, log):
+        zone = self.zone
+        if not zone:
+            return False
+        now = time.monotonic()
+        if self.last_seen is not None and now - self.last_seen > 0.75:
+            self.edge_since = None
+            self.returning = False
+        self.last_seen = now
+        if not f.in_battle or f.mode != "play" or f.mount != 0:
+            self.edge_since = None
+            self.returning = False
+            return False
+        margin = zone.radius - math.hypot(f.x - zone.x, f.z - zone.z)
+        if margin < -3 or margin >= (self.CLEARANCE if self.returning else self.EDGE):
+            self.edge_since = None
+            self.returning = False
+            return False
+        if self.edge_since is None:
+            self.edge_since = now
+        if not self.returning and now - self.edge_since >= self.DWELL:
+            self.returning = True
+            log(f"BOSS 场边 · {zone.name} · 距圆心 {zone.radius - margin:.1f} 米，向场内移动")
+        return self.returning
+
+    def step(self, f, inputs):
+        if (not f.forward or math.hypot(f.forward[0], f.forward[2]) < 0.1
+                or f.walk_enabled is False or f.grounded is False):
+            return False
+        keys = toward(f, self.zone)
+        try:
+            for key in keys:
+                inputs.press(key)
+            inputs.driver.pause(0.035)
+        finally:
+            for key in keys:
+                inputs.release(key)
+        return True
+
+
+def eligible(f, s):
+    if not rot.roster(f):
+        raise RuntimeError("请检查编队和角色存活状态")
+    if isinstance(s, EngagedEnemy) and s.entity > 0 and f.in_battle is True:
+        return
+    if s is not None and (not s.object_id or not s.group_id):
+        raise RuntimeError("该位置无法核实敌人归属，不能自动战斗")
+
+
+def matches(s, f):
+    return belongs_to(s, f, f.locked)
+
+
+def belongs_to(s, f, entity):
+    if not entity:
+        return False
+    if isinstance(s, EngagedEnemy):
+        return f.in_battle is True and entity == s.entity
+    foe = f.foes.get(entity)
+    if s is None:
+        return bool(foe and foe[0] > 0 and foe[1] > 0 and foe[2] >= 0)
+    return any(foe == (p.object_id, p.group_id, p.slot) for p in s.sites)
+
+
+class RestartAttack(Exception):
+    """A defensive counter interrupted a multi-hit action."""
+
+
+@dataclass
+class CounterWindow:
+    """A guard/dodge cast alone says nothing about contact with the enemy."""
+
+    hero: model.Hero
+    key: str | int
+    seq: int
+    ms: int
+    confirmed: bool = False
+
+    def observe(self, f, sample):
+        if self.confirmed or f.current != self.hero.entity:
+            return
+        # Recorded follow-ups are distinct from the stance, evade and basic attack.
+        expected = self.hero.role * 100 + (49 if self.key == "right" else 48)
+
+        def started(skill, frame):
+            return skill == expected and (skill != self.hero.skill or frame < self.hero.skill_frame)
+
+        hero = rot.active(f)
+        if hero and f.seq != self.seq and started(hero.skill, hero.skill_frame):
+            self.confirmed = True
+        if (
+            isinstance(sample, Sample)
+            and sample.hero == f.current
+            and sample.world == f.world
+            and sample.role == self.hero.role
+            and sample.ms > self.ms
+            and started(sample.own_skill, sample.own_frame)
+        ):
+            self.confirmed = True
+
+
+class DefenseReport:
+    """Observe casts during normal counter inputs without delaying the next reaction."""
+
+    def __init__(self, log):
+        self.log = log
+        self.end = time.monotonic() + 60
+        self.pending = []
+        self.sent = dict.fromkeys(DEFENSE_HOLD, 0)
+        self.seen = self.sent.copy()
+        self.counters = self.breaks = 0
+        self.sample = None
+
+    def summary(self):
+        return (
+            f"格挡 {self.seen['right']}/{self.sent['right']} · "
+            f"闪避 {self.seen[vk.VK_LSHIFT]}/{self.sent[vk.VK_LSHIFT]} · "
+            f"反击 {self.counters} · 破防 {self.breaks}"
+        )
+
+    def pressed(self, key):
+        from skill_guard import DefenseAttempt
+
+        if key == "left":
+            self.counters += 1
+        elif key == ord("F"):
+            self.breaks += 1
+        elif key in DEFENSE_HOLD and self.sample:
+            # Two inputs can be closer than the confirmation window. A cast
+            # observed after the second input cannot confirm both attempts.
+            for attempt in self.pending[:]:
+                if attempt.key == key:
+                    self.finish(attempt)
+            skill = self.sample.parry_id if key == "right" else self.sample.dodge_id
+            self.pending.append(DefenseAttempt(key, time.monotonic(), self.sample, skill))
+            self.sent[key] += 1
+        action = {
+            "right": "右键格挡",
+            vk.VK_LSHIFT: "左 Shift 闪避",
+            "left": "左键反击",
+            ord("F"): "F 破防",
+        }[key]
+        self.log(f"已发送{action} · {self.summary()}")
+
+    def observe(self, now, sample, current):
+        self.sample = sample
+        for attempt in self.pending[:]:
+            attempt.observe(sample)
+            if now - attempt.start < 0.45 and current == attempt.before.hero:
+                continue
+            self.finish(attempt)
+
+    def finish(self, attempt):
+        self.pending.remove(attempt)
+        self.seen[attempt.key] += int(attempt.confirmed)
+        action = "格挡" if attempt.key == "right" else "闪避"
+        result = "已确认" if attempt.confirmed else "未确认"
+        damage = " · 期间掉血" if attempt.hurt else ""
+        self.log(f"{action}{result}{damage} · {self.summary()}")
+
+    def final_summary(self):
+        for attempt in self.pending[:]:
+            self.finish(attempt)
+        return self.summary()
+
+
+class Battle:
+    def __init__(self, driver, log, steps, inputs=None, *, capture_target=0):
+        self.driver = driver
+        self.spot = driver.spot
+        self.arena = ArenaReturn(self.spot)
+        self.boss_station = bool(capture_target) or boss_site(self.spot)
+        self.sweep_station = self.spot
+        self.station_scan = None
+        self.station_scan_until = 0.0
+        self.fallback_pair = None
+        self.world = self.spot.world if self.spot is not None else driver.test_world
+        self.log = log
+        self.plan = rot.validate(steps)
+        self.aim = Aim()
+        self.enemy = 0
+        self.need_approach = False
+        self.relock_pending = False
+        self.air_target = None
+        self.lower_target = None
+        self.lock_attempt = 0
+        self.on_lock_request = None
+        self.unlocked = False
+        self.opening_pass = False
+        self.lock_failed = False
+        self.lock_out_of_reach = False
+        self.entered = False
+        self.cleared = False
+        self.missing = False
+        self.next_relock_at = None
+        self.middle_release_at = None
+        self.looping = False
+        self.in_loop_action = False
+        self.loop_start = 0.0
+        self.progress = RotationProgress()
+        self.synergy_sample = None
+        self.attacking = False
+        self.countering = False
+        self.restart_after_pause = False
+        self.interruption = getattr(driver, "interrupted", 0)
+        self.inputs = inputs or Inputs(driver)
+        self.watch = None
+        self.skill_sample = None
+        self.counter_window = None
+        self.capture_target = capture_target
+        self.attacker = 0
+        self.attacker_choice = None
+        self.station = None
+        self.combat_scan = None
+        self.unaware = False
+        self.protect = None
+        self.report = None
+        self.frame = None
+        self.version = None
+        self.role = None
+        self.role_entity = None
+        self.confirming_role = False
+        self.switch_sent = False
+        self.role_delay = 0
+        self.role_entry_only = False
+        self.defense_until = 0
+        self.break_used = False
+        self.breaking = False
+        self.break_count = 0
+        self.pursuit_target = None
+        self.pursuit_verified = False
+        self.facing = None
+        self.reorient = False
+        self.pursuit_seq = None
+        self.pursuit_until = 0
+        self.blocked_enemy = None
+        self.retry_at = 0
+        self.lost_since = None
+
+    def observe(self):
+        paused = None
+        while True:
+            try:
+                version, frame, retries = model.read_snapshot(
+                    self.version, guard=self.driver.guard, max_age=0.35
+                )
+                if paused is not None and frame is None:
+                    raise model.StaleSnapshot("等待新的战斗帧")
+            except model.StaleSnapshot as exc:
+                if paused is None:
+                    self.synergy_sample = None
+                    self.inputs.clear()
+                    self.middle_release_at = None
+                    self.next_relock_at = None
+                    self.pursuit_target = None
+                    paused = time.monotonic()
+                    self.log(f"Lua 暂停更新（{exc or '数据延迟'}），已松键，等待新数据")
+                if time.monotonic() - paused >= model.RECOVERY_SECONDS:
+                    raise RuntimeError(
+                        f"Lua 连续 {model.RECOVERY_SECONDS} 秒未恢复，停止战斗"
+                    ) from None
+                self.driver.guard()
+                time.sleep(0.025)
+                continue
+            if paused is not None:
+                self.driver.guard()
+                self.log(f"Lua 已恢复 · 暂停 {time.monotonic() - paused:.2f} 秒 · 重新核对战斗状态")
+                if self.attacking:
+                    self.restart_after_pause = True
+            break
+        if frame is not None:
+            self.frame = frame
+            self.version = version
+        if retries:
+            self.log(f"Lua 数据已恢复 · 重读 {retries} 次")
+            self.driver.guard()
+        return self.frame
+
+    def site_empty(self, f):
+        # An aggressor is a live entity, independent of the cleared station mask.
+        return not self.attacker and model.site_count(self.spot, f) == 0
+
+    def check_battle(self, f):
+        # An opening attack can precede Lua's first positive combat sample.
+        if self.spot is not None and self.site_empty(f):
+            self.cleared = True
+            raise NoTarget("本站目标已清空")
+        if f.in_battle is True and not self.entered:
+            self.entered = True
+            self.opening_pass = False
+            self.driver.deadline = float("inf")
+            self.log("Lua 已确认进入战斗")
+        elif self.entered and f.in_battle is False:
+            raise NoTarget("Lua 已确认脱战")
+        if self.spot is not None:
+            if f.locked and not matches(self.spot, f):
+                raise WrongLock()
+            if f.locked:
+                if self.unlocked:
+                    self.unlocked = False
+                    self.enemy = f.locked
+                    self.log("游戏已锁定本站目标，恢复锁定战斗")
+                self.progress.observe_damage(f)
+            if (
+                not f.locked
+                and not self.unlocked
+                and self.lost_since is not None
+                and time.monotonic() - self.lost_since >= 3.2
+            ):
+                raise NoTarget("补锁超时，复核本站目标")
+
+    def update_lock(self, f):
+        # Keep the middle click independent of attack holds and switch delays.
+        now = time.monotonic()
+        if self.middle_release_at is not None and now >= self.middle_release_at:
+            self.inputs.release("middle")
+            self.middle_release_at = None
+        if f.locked or f.in_battle is not True:
+            self.relock_pending = False
+            if self.next_relock_at is not None:
+                self.aim.reset()
+            self.next_relock_at = None
+        elif self.next_relock_at is None:
+            # Switching briefly hides the game's existing lock. Give that
+            # camera transition time to restore it before toggling the button.
+            self.next_relock_at = now + (
+                0.2 if self.confirming_role and self.switch_sent else RELOCK_DELAY
+            )
+        elif now >= self.next_relock_at:
+            mob = self.live_target(f)
+            if self.spot is not None and (not mob or not self.in_range(f, mob)):
+                return
+            if self.spot is not None and not self.capture_target:
+                if self.relock_pending:
+                    raise WrongLock()
+                if math.hypot(mob.x - f.x, mob.z - f.z) > LOCK_APPROACH:
+                    return
+            if mob and not self.aim.aligned(f, mob, self.inputs.turn, self.log):
+                return
+            self.aim.reset()
+            self.relock_pending = self.spot is not None and not self.capture_target
+            self.inputs.press("middle")
+            self.record_lock_request(mob)
+            self.middle_release_at = now + LOCK_TAP
+            self.next_relock_at = now + 1.0
+            self.log("战斗中未锁定敌人，已按中键，等待确认")
+
+    def can_end_loop(self):
+        return (
+            self.looping
+            and not self.opening_pass
+            and not self.in_loop_action
+            and not self.countering
+            and not self.breaking
+            and not self.confirming_role
+        )
+
+    def synergy_pair(self, f):
+        actor = rot.active(f)
+        partner = rot.roster(f).get(self.plan.end.value)
+        if (
+            not actor
+            or actor.role != self.plan.loop[0].role
+            or actor.switching
+            or f.current != self.role_entity
+            or not partner
+            or partner.switching
+            or partner.synergy_ready != 1
+            or (self.enemy and self.spot is not None and not self.unlocked and not matches(self.spot, f))
+        ):
+            return None
+        return actor.entity, partner.entity, partner.slot
+
+    def check_synergy(self, f):
+        pair = self.synergy_pair(f)
+        previous = self.synergy_sample
+        self.synergy_sample = (pair, f.seq) if pair else None
+        if pair and previous and previous[0] == pair and previous[1] < f.seq:
+            raise LoopDone()
+
+    def prioritize_combatant(self, f):
+        # Keep the original station on the driver for capture protection and
+        # clear verification. Only a full scan can change the combat target.
+        if (
+            not self.spot or self.capture_target or self.report or not f.in_battle
+            or not f.scanned or self.combat_scan == f.seq
+            or (self.attacker and self.station is None)
+        ):
+            return
+        self.combat_scan = f.seq
+        # The game may lock a different member of the same group before its
+        # aggro row arrives. Restore group ownership before checking that lock.
+        if (
+            self.station is not None and f.locked != self.attacker
+            and matches(self.station, f) and lock_in_reach(f)
+        ):
+            self.spot, self.station = self.station, None
+            self.attacker = 0
+            self.pursuit_seq = self.pursuit_target = None
+            self.need_approach = self.relock_pending = False
+            self.aim.reset()
+        # A station member can be locked before ATTACKER is reported. A
+        # verified combatant can also vanish from that list between attacks.
+        if (
+            (self.attacker or f.locked not in f.attackers)
+            and matches(self.spot, f) and lock_in_reach(f)
+        ):
+            return
+        selected = active_attacker(f)
+        if (
+            selected and selected[0] != f.locked and matches(self.spot, f)
+            and f.locked in f.monsters and f.target_hp != (f.locked, 0)
+            and selected[1].dist(f) > LOCK_APPROACH
+        ):
+            return
+        if not selected:
+            if self.station is not None:
+                self.spot, self.station = self.station, None
+                self.attacker = 0
+                self.pursuit_seq = self.pursuit_target = None
+                if self.enemy and not belongs_to(self.spot, f, self.enemy):
+                    raise NoTarget("交战敌人已离场，复核原扫荡目标")
+            return
+        entity, target = selected
+        if entity == self.attacker:
+            return
+        if self.station is None:
+            self.station = self.spot
+        self.spot, self.attacker = target, entity
+        self.pursuit_seq = self.pursuit_target = None
+        self.need_approach = self.relock_pending = False
+        self.aim.reset()
+        self.log(f"确认交战目标 #{entity} · 距离 {target.dist(f):.1f} 米")
+        if self.enemy and self.enemy != entity:
+            if f.locked != entity:
+                raise NewCombatant()
+            self.enemy = entity
+            self.unlocked = False
+            self.reorient = True
+
+    def record_lock_request(self, mob):
+        if self.on_lock_request:
+            self.on_lock_request()
+            return
+        scan = self.station_scan
+        now = time.monotonic()
+        if not mob or not scan or now > self.station_scan_until or not scan.rage.get(mob.entity):
+            return
+        from region_bosses import boss_spawn
+
+        owner = scan.foes.get(mob.entity)
+        if owner and boss_spawn(scan.world, owner[0], owner[1], mob.pet):
+            self.progress.rage_locks.request(mob.entity, now)
+
+    def wait_out_rage(self, f):
+        locks = self.progress.rage_locks
+        entity = locks.entity
+        if not entity or self.capture_target:
+            return
+        if f.locked == entity or f.in_battle is False:
+            locks.waiting(entity, False, f.locked, time.monotonic(), self.log)
+            return
+        now = time.monotonic()
+        scan = f if f.scanned else self.station_scan
+        if not scan or (scan is not f and now > self.station_scan_until):
+            return
+        if entity not in scan.rage or not locks.waiting(
+            entity, scan.rage[entity], f.locked, now, self.log
+        ):
+            return
+        self.inputs.clear()
+        self.middle_release_at = None
+        self.synergy_sample = None
+        temporary = self.watch is None
+        if temporary:
+            from skill_guard import Watch
+
+            self.watch = Watch(self.log)
+        try:
+            while f.in_battle and f.mode == "play" and f.world == self.world and f.mount == 0:
+                if f.locked == entity or (f.scanned and entity not in f.monsters):
+                    break
+                if f.rage.get(entity) is False:
+                    break
+                if not self.guard_during_wait(f) and self.arena.needed(f, self.log):
+                    self.arena.step(f, self.inputs)
+                self.driver.pause(0.015)
+                f = self.observe()
+        finally:
+            if temporary:
+                self.watch.close()
+                self.watch = None
+        self.progress.rage_locks = RageLocks()
+        self.log(f"BOSS #{entity} 结束狂暴防御等待，重新核对目标")
+        raise NewCombatant()
+
+    def guard_during_wait(self, f):
+        """Defend without starting a counter, a break or another polling loop."""
+        if not self.watch or not f.in_battle or self.report:
+            return False
+        now = time.monotonic()
+        self.observe_defense(f, now)
+        hero = rot.active(f)
+        if (
+            not hero or hero.hp <= 0 or hero.switching
+            or not (hero.dodge or hero.counter) or now < self.defense_until
+        ):
+            return False
+        cue = self.watch.sample(now)
+        key = self.defense_key(cue, hero) if cue else None
+        if not key:
+            return False
+        self.stop_movement()
+        self.inputs.release("left")
+        self.defense_until = now + DEFENSE_HOLD[key]
+        action = "格挡" if key == "right" else "闪避"
+        self.log(f"{hero.slot} 号 {rot.name(hero.role)} · 战斗等待中自动{action}")
+        self.inputs.press(key)
+        try:
+            self.driver.pause(DEFENSE_HOLD[key])
+        finally:
+            self.inputs.release(key)
+        return True
+
+    def move_off_wall(self, f):
+        if not self.arena.zone or self.report or self.countering or self.confirming_role:
+            return f
+        end = time.monotonic() + 1.5
+        while self.arena.needed(f, self.log):
+            if (time.monotonic() >= end or self.can_break(f)
+                    or any(key not in MOVE_KEYS for key in self.inputs.held)):
+                break
+            self.stop_movement()
+            if not self.guard_during_wait(f) and not self.arena.step(f, self.inputs):
+                break
+            f = self.observe()
+            if f.world != self.world or f.mode != "play" or f.mount != 0:
+                raise NewCombatant()
+            if self.protect:
+                self.protect(f)
+        return f
+
+    def poll(self, defense=True):
+        self.driver.guard()
+        if self.interruption != getattr(self.driver, "interrupted", 0):
+            self.interruption = self.driver.interrupted
+            self.middle_release_at = self.next_relock_at = self.pursuit_target = None
+            self.synergy_sample = self.version = None
+            self.restart_after_pause = self.attacking
+        f = self.observe()
+        if self.boss_station and f.world == self.world and boss_interlude(f):
+            self.inputs.clear()
+            f = wait_boss_hud(self.driver, f, self.log)
+            if f.world == self.world and f.mode == "play" and f.mount == 0:
+                self.version = self.station_scan = None
+                self.pursuit_target = self.pursuit_seq = self.lost_since = None
+                self.synergy_sample = None
+                raise NewCombatant()
+        if self.breaking:
+            # The F animation is invulnerable and may temporarily remove the lock.
+            # Keep checking the game context without interrupting it with inputs.
+            if f.world != self.world or f.mode != "play" or f.mount != 0:
+                raise RuntimeError("已切图、离开大世界或骑乘，停止破防")
+            self.synergy_sample = None
+            return f
+        if f.break_ready is False or f.in_battle is False:
+            self.break_used = False
+        # A lock is required for attacking a boss, never for reacting to a hit.
+        # Counter recovery monitors consecutive attacks in respond() itself.
+        guard_only = (
+            not defense or not self.enemy
+            or (not f.locked and not self.unlocked)
+        )
+        if (
+            guard_only and not self.countering
+            and f.mode == "play" and f.world == self.world and f.mount == 0
+            and not self.can_break(f)
+            and self.guard_during_wait(f)
+        ):
+            # A defense input may move the hero or interrupt a held attack.
+            # Verify the new frame before resuming a lock or sending an input.
+            f = self.observe()
+        if f.mode == "play" and f.world == self.world:
+            require_flight(f)
+        if f.world != self.world or f.mode != "play" or f.mount != 0:
+            raise RuntimeError("已切图、离开大世界或骑乘，停止战斗")
+        if self.protect:
+            self.protect(f)
+        self.wait_out_rage(f)
+        f = self.move_off_wall(f)
+        # Recheck capture HP restrictions before F, even while waiting for a lock.
+        if guard_only and not self.report and not self.countering and self.can_break(f):
+            self.trigger_break()
+            return self.poll(False)
+        self.prioritize_combatant(f)
+        if self.attacker:
+            if f.in_battle is not True:
+                raise NoTarget("已脱战或战斗状态未知，停止追击")
+            if f.scanned and self.attacker not in f.monsters:
+                raise NoTarget("交战敌人已离场，重新核对")
+            if f.scanned and self.attacker_choice and not (
+                f.locked == self.attacker and lock_in_reach(f)
+            ):
+                selected = self.attacker_choice(f)
+                if not selected:
+                    raise NoTarget("现场已无交战目标")
+                if selected[0] != self.attacker:
+                    raise NoTarget("当前锁定已失效或超出追击距离，重新选择交战目标")
+            if f.locked and f.locked != self.attacker and matches(self.spot, f):
+                raise NoTarget("敌人身份已变化，重新核对")
+        if self.report:
+            hero = rot.active(f)
+            if not hero or hero.hp <= 0:
+                raise RuntimeError("当前角色不可用")
+            now = time.monotonic()
+            self.observe_defense(f, now)
+            self.report.observe(now, self.skill_sample, f.current)
+            if now >= self.report.end:
+                raise LoopDone()
+            return f
+        eligible(f, self.spot)
+        if reason := rot.blocker(f, self.plan):
+            raise RuntimeError(reason)
+        now = time.monotonic()
+        # Intermediate updates may only contain the locked entity. Never
+        # extend the lifetime of a full scan by polling the same frame twice.
+        if f.scanned and (self.station_scan is None or self.station_scan.seq != f.seq):
+            self.station_scan = f
+            self.station_scan_until = now + 0.55
+        self.track_enemy(f, now)
+        if self.enemy:
+            self.check_battle(f)
+        if (
+            self.spot is not None
+            and not self.attacker
+            and not self.capture_target
+            and (f.in_battle or self.unlocked)
+            and f.scanned
+            and not f.locked
+            and f.forward
+            and not self.pursuit_target
+            and not self.site_empty(f)
+        ):
+            # The group mask can outlive the actor. Do not spend another
+            # three lock attempts on an empty scan or count it as a kill.
+            self.missing = True
+            raise NoTarget("现场扫描已无本站目标，继续扫荡")
+        hero = rot.active(f)
+        if (
+            self.role
+            and not self.confirming_role
+            and (self.role != hero.role or self.role_entity != f.current or hero.switching)
+        ):
+            self.synergy_sample = None
+            self.inputs.clear()
+            self.log(f"角色复核异常 · 当前 {rot.name(hero.role)} · 需要 {rot.name(self.role)}")
+            f = self.switch(self.role, self.role_delay, self.role_entry_only, correcting=True)
+            hero = rot.active(f)
+            if self.attacking:
+                self.restart_after_pause = False
+                raise RestartAttack("角色已校正")
+        if self.enemy and not self.unlocked:
+            self.update_lock(f)
+        if self.restart_after_pause and not self.countering and not self.confirming_role:
+            self.restart_after_pause = False
+            if self.attacking:
+                raise RestartAttack("Lua 已恢复")
+        if self.counter_window or (self.enemy and not guard_only):
+            self.observe_defense(f, time.monotonic())
+        if defense and self.enemy and not guard_only:
+            cue = self.reaction(f)
+            previous_breaks = self.break_count
+            if cue and self.respond(cue, hero, f):
+                f = self.poll(False)
+                if self.attacking and self.break_count == previous_breaks:
+                    raise RestartAttack("防御结束" if self.capture_target else "")
+        if self.can_end_loop():
+            condition = self.plan.end
+            if condition.kind == "timer":
+                if time.monotonic() >= self.loop_start + condition.value:
+                    raise LoopDone()
+            else:
+                self.check_synergy(f)
+        else:
+            self.synergy_sample = None
+        return f
+
+    def track_enemy(self, f, now):
+        # Full Lua scans occur every third update. A lock may have a fresher
+        # position on intermediate frames. Never extend the TTL by polling twice.
+        if f.locked:
+            self.lost_since = None
+        elif self.lost_since is None:
+            self.lost_since = now
+            self.pursuit_target = None
+        if not f.forward and not f.locked:
+            self.pursuit_target = None
+            return
+        if self.pursuit_seq == (f.seq, f.locked):
+            return
+        self.pursuit_seq = (f.seq, f.locked)
+        if f.locked:
+            if self.spot is not None and not matches(self.spot, f):
+                self.pursuit_target = None
+                return
+            mob = f.monsters.get(f.locked)
+            if (
+                not mob
+                and not f.scanned
+                and self.pursuit_target
+                and self.pursuit_target.entity == f.locked
+            ):
+                return
+        else:
+            if not f.scanned:
+                return
+            if self.unlocked:
+                mob = f.monsters.get(self.enemy)
+                if not belongs_to(self.spot, f, self.enemy):
+                    mob = None
+            else:
+                mob = (
+                    f.monsters.get(self.attacker)
+                    if self.attacker
+                    else candidate(f, self.spot, getattr(self.driver, "pet", None))
+                )
+        self.pursuit_target = mob
+        # The camera may finish turning on an intermediate frame without FOE
+        # rows. Keep ownership and position from the same scan, with one expiry.
+        self.pursuit_verified = bool(mob and belongs_to(self.spot, f, mob.entity))
+        self.pursuit_until = now + 0.55
+
+    def stop_movement(self):
+        for key in reversed(MOVE_KEYS):
+            self.inputs.release(key)
+
+    def reach(self, opening):
+        if opening and self.unaware:
+            return OPENING_RANGE
+        return (
+            CHASE_STOP if self.entered and (not opening or self.progress.opened) else OPENING_RANGE
+        )
+
+    def closer_target(self, f):
+        """Only transfer a valid but distant lock to a verified nearby task member."""
+        if not f.scanned or not self.spot or self.attacker or self.capture_target or not f.locked:
+            return None
+        locked = f.monsters.get(f.locked)
+        if not locked or lock_in_reach(f):
+            return None
+        mob = candidate(f, self.spot, getattr(self.driver, "pet", None))
+        if (
+            mob
+            and mob.entity != f.locked
+            and f.foes.get(mob.entity)
+            in {(p.object_id, p.group_id, p.slot) for p in self.spot.sites}
+            and math.hypot(mob.x - f.x, mob.z - f.z) <= LOCK_APPROACH
+            and abs(mob.y - f.y) <= LOCK_HEIGHT
+        ):
+            return mob
+        return None
+
+    def jump_obstacle(self, frame, direction, entity, opening):
+        self.inputs.release(vk.VK_SHIFT)
+        locked = frame.locked
+
+        def tap():
+            self.hold_key(vk.VK_SPACE, JUMP_PRESS, defense=False)
+
+        def advance(_, delay):
+            current = self.wait(delay, defense=not opening)
+            target = self.live_target(current)
+            walking = (
+                direction.issubset(self.inputs.held)
+                and target is not None and target.entity == entity
+                and current.locked == locked
+                and not self.site_empty(current)
+            )
+            return current, walking
+
+        def rescue(current):
+            # During combat the game disallows summoning. Only a pre-lock
+            # approach can temporarily hand control back to navigation.
+            self.stop_movement()
+            mover = Travel(self.driver, self.log, transit=True)
+            current = mover.jump_obstacle(current, direction, assisted=True)
+            if current.mounted:
+                current = mover.dismount(for_combat=True)
+                if current.grounded is False:
+                    current = self.driver.wait(
+                        lambda v: v.mode == "play" and v.mount == 0 and v.grounded is True,
+                        timeout=5, msg="二段跳骑乘后未确认落地", timeout_error=RetrySegment,
+                    )
+            return current
+
+        return jump_past_obstacle(frame, direction, tap, advance, self.log, rescue if opening else None)
+
+    def pursue(self, f, *, opening=False, relock=False, lock_radius=None, downhill=False):
+        """Close the gap between attacks, never while holding a skill or counter."""
+        if not opening and not self.enemy:
+            return f
+        start = progress = time.monotonic()
+        best = math.inf
+        entity = None
+        started_locked = bool(f.locked)
+        stop = self.reach(opening) if started_locked else LOCK_APPROACH
+        forward_since = None
+        forward_actor = forward_seq = None
+        direction = frozenset()
+        forward_distance = 0
+        forward_x = forward_z = 0
+        walk = WalkWatch()
+        try:
+            while True:
+                now = time.monotonic()
+                mob = self.pursuit_target
+                if opening and self.spot is not None and self.site_empty(f):
+                    return f
+                if opening and not started_locked and f.locked:
+                    return f
+                if (
+                    not mob
+                    or now >= self.pursuit_until
+                    or not f.forward
+                    or math.hypot(f.forward[0], f.forward[2]) < 0.1
+                    or (abs(mob.y - f.y) > 5 and not (downhill and 5 < f.y - mob.y <= 12))
+                    or rot.active(f).switching
+                    or (self.blocked_enemy == mob.entity and now < self.retry_at)
+                ):
+                    return f
+                if f.locked:
+                    if mob.entity != f.locked:
+                        return f
+                    if self.enemy and self.closer_target(f):
+                        self.stop_movement()
+                        self.enemy = 0
+                        self.drop_wrong_lock(f, transfer=True)
+                        return self.acquire()
+                elif (
+                    started_locked
+                    or not self.spot
+                    or (
+                        not opening
+                        and (
+                            not f.in_battle
+                            or self.lost_since is None
+                            or now - self.lost_since < RELOCK_DELAY
+                        )
+                    )
+                ):
+                    return f
+                distance = math.hypot(mob.x - f.x, mob.z - f.z)
+                if entity is None:
+                    if relock:
+                        stop = max(0.7 if downhill else 2.0, min(LOCK_APPROACH, distance - RELOCK_STEP))
+                        if downhill and f.y - mob.y > LOCK_HEIGHT:
+                            stop = min(stop, 1.2)
+                    limit = stop if started_locked or relock else LOCK_RANGE
+                    if lock_radius is not None and not started_locked:
+                        limit = stop = min(stop, lock_radius)
+                    if distance <= limit:
+                        return f
+                    entity = mob.entity
+                    self.log(f"靠近目标 · #{entity} · 距离 {distance:.1f} m")
+                elif entity != mob.entity:
+                    if started_locked or not opening or distance <= (lock_radius or LOCK_RANGE):
+                        return f
+                    entity = mob.entity
+                    best = math.inf
+                    forward_since = None
+                elif distance <= stop:
+                    return f
+                if distance < best - 0.45:
+                    best, progress = distance, now
+                # Chasing a retreating target can cover ground without closing
+                # the gap. Don't treat that as a collision with terrain.
+                advancing = (
+                    forward_since is not None
+                    and direction.issubset(self.inputs.held)
+                    and math.hypot(f.x - forward_x, f.z - forward_z) > 1.2
+                )
+                desired = toward(f, mob)
+                hero = rot.active(f)
+                # Near a target, a small re-lock step or a skill animation is
+                # not a wall. Count only uninterrupted walking in one direction.
+                walking = (
+                    forward_since is not None
+                    and forward_actor == f.current
+                    and direction == desired
+                    and direction.issubset(self.inputs.held)
+                    and not hero.q_active and hero.skill <= 0
+                    and (not f.in_battle or distance > OPENING_RANGE)
+                )
+                if self.boss_station and f.walk_enabled is False:
+                    self.stop_movement()
+                    forward_since = None
+                    # A movement lock must not keep the attack loop inside pursuit.
+                    if now - start >= 0.35:
+                        return f
+                    self.driver.pause(0.02)
+                    f = self.poll(defense=not opening)
+                    continue
+                if self.spot is not None and not self.boss_station and walk.check(
+                    f, now, walking, chasing=True
+                ):
+                    f = self.jump_obstacle(f, direction, entity, opening)
+                    self.stop_movement()
+                    forward_since = None
+                    best, progress = math.inf, time.monotonic()
+                    continue
+                if (now - progress >= 2.3 and not advancing) or now - start >= 5:
+                    self.blocked_enemy = entity
+                    self.retry_at = now + 2
+                    self.log(f"追敌未能靠近 · 剩余 {distance:.1f} m · 暂停追击 2 秒")
+                    return f
+                # Re-establish directional input before dashing after a turn or role change.
+                if not desired:
+                    forward_since = None
+                elif (
+                    forward_since is None
+                    or direction != desired
+                    or not direction.issubset(self.inputs.held)
+                    or forward_actor != f.current
+                ):
+                    direction = frozenset(desired)
+                    forward_since, forward_distance = now, distance
+                    forward_actor, forward_seq = f.current, f.seq
+                    forward_x, forward_z = f.x, f.z
+                elif (
+                    not relock
+                    and (
+                        distance > max(8.0, stop + 1)
+                        or (started_locked and distance > stop + 1.2 and now - progress >= 0.45)
+                    )
+                    and moved_along(f, direction, forward_x, forward_z) >= 0.45
+                    and now - forward_since >= 0.20
+                    and f.seq != forward_seq
+                    and (
+                        forward_distance - distance >= 0.45
+                        or (started_locked and advancing and now - progress >= 0.45)
+                    )
+                ):
+                    desired.add(vk.VK_SHIFT)
+                for key in reversed(MOVE_KEYS):
+                    if key not in desired:
+                        self.inputs.release(key)
+                for key in MOVE_KEYS:
+                    if key in desired and key not in self.inputs.held:
+                        self.inputs.press(key)
+                time.sleep(0.012)
+                f = self.poll(defense=not opening)
+                if forward_since is not None and not direction.issubset(self.inputs.held):
+                    # Defence released movement. Its counter window isn't
+                    # evidence of a blocked chase, so measure again after it.
+                    forward_since = None
+                    best = math.inf
+                    walk = WalkWatch()
+                    progress = time.monotonic()
+        finally:
+            if entity is not None:
+                self.stop_movement()
+                self.reorient = True
+
+    def observe_defense(self, f, now):
+        self.skill_sample = self.watch.observe(now, f) if self.watch else None
+        if self.counter_window:
+            self.counter_window.observe(f, self.skill_sample)
+
+    def defense_key(self, cue, hero):
+        if cue in ("parry", "yellow") and hero.counter:
+            return "right"
+        if hero.dodge:
+            return vk.VK_LSHIFT
+        color = "尝试格挡" if cue in ("parry", "yellow") else "尝试闪避"
+        self.log(
+            f"{rot.name(hero.role)} · {color} · Lua 闪避 {hero.dodge} 格挡 {hero.counter} · 无可用应对"
+        )
+
+    def can_break(self, f):
+        return (
+            self.plan.auto_break
+            and not self.breaking
+            and (not self.capture_target or not f.locked or f.locked == self.capture_target)
+            and not self.break_used
+            and f.in_battle is True
+            and f.break_ready is True
+            and rot.active(f) is not None
+            and not rot.active(f).switching
+        )
+
+    def reaction(self, f):
+        if self.can_break(f):
+            return "break"
+        now = time.monotonic()
+        hero = rot.active(f)
+        if (
+            hero.switching
+            or not (hero.dodge or hero.counter)
+            or (self.report and not self.report.sample)
+        ):
+            return
+        if self.watch and (self.enemy or self.report) and now >= self.defense_until:
+            return self.watch.sample(now)
+
+    def trigger_break(self):
+        self.break_used = True
+        self.breaking = True
+        self.break_count += 1
+        self.defense_until = 0
+        self.inputs.clear()
+        self.middle_release_at = None
+        try:
+            self.log(f"破防按钮已亮 · 按 F · {self.plan.break_time:g} 秒后继续战斗方案")
+            self.hold_key(ord("F"), 0.075)
+            self.wait(self.plan.break_time, defense=False)
+        finally:
+            self.breaking = False
+
+    def respond(self, cue, hero, frame=None):
+        # A new hit can interrupt recovery. Handle it in this loop so repeated
+        # attacks never nest calls to respond() or replay an earlier counter.
+        acted = False
+
+        def interrupted(f):
+            nonlocal cue
+            cue = self.reaction(f)
+            return bool(cue)
+
+        self.countering = True
+        try:
+            while cue:
+                if cue == "break":
+                    self.trigger_break()
+                    return True
+                key = self.defense_key(cue, hero)
+                if not key:
+                    return acted
+                self.stop_movement()
+                self.inputs.release("left")
+                self.log(
+                    f"{hero.slot} 号 {rot.name(hero.role)} · "
+                    + "自动"
+                    + ("格挡" if key == "right" else "闪避")
+                    + f" · Lua 闪避 {hero.dodge} 格挡 {hero.counter}"
+                )
+                started = time.monotonic()
+                self.defense_until = started + DEFENSE_HOLD[key]
+                acted = True
+                before = frame or self.poll(False)
+                stamp = before.motion_ms or 0
+                if isinstance(self.skill_sample, Sample):
+                    stamp = max(stamp, self.skill_sample.ms)
+                self.counter_window = CounterWindow(hero, key, before.seq, stamp)
+                self.hold_key(key, DEFENSE_HOLD[key])
+                released = time.monotonic()
+                # A parry can itself expose the F button. Check a fresh HUD
+                # sample before committing to the left-click counter.
+                check = self.wait(
+                    0.12 if not self.capture_target and self.plan.auto_break and before.in_battle else 0,
+                    defense=False,
+                    until=lambda f, seq=before.seq: f.seq != seq or self.can_break(f),
+                )
+                if self.can_break(check):
+                    self.trigger_break()
+                    return True
+                if self.capture_target:
+                    return True
+                if key == "right":
+                    # The next HUD frame can precede the parry impact. Keep
+                    # listening for F and successive hits while the guard lands.
+                    check = self.wait(
+                        max(0, released + PARRY_COUNTER_DELAY - time.monotonic()),
+                        defense=False,
+                        until=interrupted,
+                    )
+                    if cue:
+                        frame, hero = check, rot.active(check)
+                        continue
+                if (
+                    (self.report and not check.in_battle)
+                    or check.current != before.current
+                    or rot.active(check).switching
+                ):
+                    return True
+                self.log(
+                    f"左键反击 · 防御松开后 {time.monotonic() - released:.2f} 秒 · 当前技能 {rot.active(check).skill}"
+                )
+                clicked = time.monotonic()
+                self.hold_key("left", 0.06)
+                cue = None
+                end = started + self.plan.counter_time
+                confirm_by = max(started + COUNTER_CONFIRM, clicked + COUNTER_AFTER_CLICK)
+                after = self.wait(
+                    max(0, min(end, confirm_by) - time.monotonic()),
+                    defense=False,
+                    until=interrupted,
+                )
+                if not cue and time.monotonic() < end:
+                    if not self.counter_window.confirmed:
+                        self.log("未检测到反击动作，跳过剩余等待，继续战斗方案")
+                        return True
+                    after = self.wait(
+                        max(0, end - time.monotonic()), defense=False, until=interrupted
+                    )
+                frame = after
+                hero = rot.active(after)
+                if not cue:
+                    self.log(
+                        f"反击等待结束 · {hero.slot} 号 {rot.name(hero.role)} · 实体 {after.current} · 当前技能 {hero.skill}"
+                    )
+            return acted
+        finally:
+            self.counter_window = None
+            self.countering = False
+
+    def run_defense_test(self):
+        """Run the same reactions as a rotation, without lock, pursuit or switching."""
+        from skill_guard import Watch
+
+        self.watch = Watch(self.log, feedback=True)
+        self.report = DefenseReport(self.log)
+        next_status = 0
+        try:
+            mode = "破防优先" if self.plan.auto_break else "破防关闭"
+            self.log(f"防御测试 60 秒 · 反击 {self.plan.counter_time:g} 秒 · {mode} · Esc 停止")
+            while True:
+                f = self.poll(False)
+                now = time.monotonic()
+                if cue := self.reaction(f):
+                    self.respond(cue, rot.active(f), f)
+                    next_status = now + 2
+                elif now >= next_status:
+                    status = (
+                        "等待攻击"
+                        if self.watch.ready
+                        else "请引敌"
+                        if self.report.sample
+                        else "等待 Lua 采样"
+                    )
+                    self.log(
+                        f"{math.ceil(self.report.end - now)} 秒 · {status} · {self.report.summary()}"
+                    )
+                    next_status = now + 1
+                time.sleep(0.012)
+        except LoopDone:
+            self.log(f"防御测试结束 · {self.report.final_summary()}")
+        except RuntimeError as exc:
+            raise RuntimeError(f"{exc} · {self.report.final_summary()}") from exc
+        finally:
+            try:
+                self.inputs.clear()
+            finally:
+                self.watch.close()
+                self.report = self.watch = None
+
+    def wait(self, seconds, *, defense=True, until=None):
+        end = time.monotonic() + seconds
+        previous_breaks = self.break_count
+        while True:
+            f = self.poll(defense)
+            # F already released the held keys and waited its configured delay.
+            # Never finish the original charge timer on top of that pause.
+            if self.break_count != previous_breaks or (until and until(f)):
+                return f
+            left = end - time.monotonic()
+            if self.can_end_loop() and self.plan.end.kind == "timer":
+                remaining = self.loop_start + self.plan.end.value - time.monotonic()
+                if remaining <= 0:
+                    raise LoopDone()
+                left = min(left, remaining)
+            if left <= 0:
+                return f
+            time.sleep(min(left, 0.012))
+
+    def tap(self, key, duration=0.075, *, defense=False):
+        before = self.poll(False)
+        if (
+            self.unlocked and key in ("left", ord("Q"), ord("E"), ord("R"))
+            and not self.within_unlocked_reach(before, False)
+        ):
+            raise NoTarget("无锁定出招前目标状态已变化，重新核对")
+        if (
+            self.capture_target
+            and before.locked != self.capture_target
+            and key in ("left", ord("Q"), ord("E"), ord("R"))
+        ):
+            raise NoTarget("压血前锁定已变化，停止攻击")
+        self.hold_key(key, duration, defense=defense)
+        return before
+
+    def hold_key(self, key, duration, *, defense=False):
+        self.inputs.press(key)
+        try:
+            if self.report:
+                self.report.pressed(key)
+            self.wait(duration, defense=defense)
+        finally:
+            self.inputs.release(key)
+
+    def live_target(self, f):
+        mob = self.pursuit_target
+        if (
+            not mob
+            or time.monotonic() >= self.pursuit_until
+            or (not f.locked and (not f.forward or math.hypot(f.forward[0], f.forward[2]) < 0.1))
+            or (f.locked and mob.entity != f.locked)
+            or (not f.locked and math.hypot(mob.x - f.x, mob.z - f.z) < 0.25)
+        ):
+            return None
+        return mob
+
+    def in_range(self, f, mob):
+        # A verified attacker can remain above or below the normal lock
+        # threshold indefinitely. Do not relax capture checks.
+        limit = (
+            LOCK_HEIGHT
+            if self.capture_target
+            else combat_height(f, mob, verified=self.attacker == mob.entity)
+        )
+        # A middle click can select a different flying member of the same pack.
+        # Recheck the actual lock, including when resuming with an existing lock.
+        if not self.capture_target and mob.y >= f.y and (
+            self.air_target == mob.entity
+            or (self.spot is not None and mob.entity == f.locked and matches(self.spot, f))
+        ):
+            limit = AIRBORNE_HEIGHT
+        if not self.capture_target and self.lower_target == mob.entity and mob.y < f.y:
+            limit = AIRBORNE_HEIGHT
+        return math.hypot(mob.x - f.x, mob.z - f.z) <= LOCK_RANGE and abs(mob.y - f.y) <= limit
+
+    def ready_to_fight(self, f):
+        mob = self.live_target(f)
+        return bool(
+            mob and self.in_range(f, mob)
+            and (f.locked or abs(yaw_error(f, mob)) <= YAW_TOLERANCE)
+        )
+
+    def face_target(self, f):
+        # Turn toward the same live entity used for walking. A timeout must
+        # never be interpreted as a successful turn during a sweep.
+        deadline = time.monotonic() + 1.0
+        try:
+            while not f.locked:
+                mob = self.live_target(f)
+                if mob and self.aim.aligned(f, mob, self.inputs.turn, self.log):
+                    break
+                if self.spot is None and not mob and (f.scanned or not f.forward):
+                    break
+                if time.monotonic() >= deadline:
+                    if self.spot is None:
+                        break
+                    raise NoTarget("目标位置不可用或镜头未对准，暂不锁定")
+                f = self.wait(
+                    0.1, defense=False, until=lambda v, seq=f.seq: v.locked or v.seq != seq
+                )
+            return f
+        finally:
+            self.aim.reset()
+
+    def lock_once(self, f, radius=None):
+        def ready(v):
+            if not self.ready_to_fight(v):
+                return False
+            mob = self.live_target(v)
+            return radius is None or math.hypot(mob.x - v.x, mob.z - v.z) <= radius
+
+        if self.spot is not None and not ready(f):
+            # A dismount can be confirmed before the character lands.
+            f = self.wait(0.55, defense=False, until=lambda v: v.locked or ready(v))
+            if f.locked:
+                return f
+        if self.spot is not None and (not ready(f) or self.site_empty(f)):
+            raise NoTarget("目标距离或视角不符合要求，暂不锁定")
+        self.lock_attempt = self.pursuit_target.entity if self.pursuit_target else 0
+        self.log("中键锁定目标，核对奇波组与成员编号")
+        self.inputs.press("middle")
+        try:
+            self.record_lock_request(self.pursuit_target)
+            self.wait(LOCK_TAP, defense=False)
+        finally:
+            self.inputs.release("middle")
+        return self.wait(0.65 if self.spot else 1.4, defense=False, until=lambda f: bool(f.locked))
+
+    def drop_wrong_lock(self, f, *, transfer=False):
+        old = f.locked
+        self.need_approach = not transfer
+        self.aim.reset()
+        if transfer:
+            self.log(
+                f"取消原锁定 #{old}，转向最近交战敌人"
+                if self.attacker else f"锁定 #{old} 已超过 {LOCK_RANGE:g} 米，转向 {LOCK_APPROACH:g} 米内任务目标"
+            )
+        else:
+            self.log(f"锁定 #{old} 不属于本站任务目标，取消后步行靠近目标")
+        self.inputs.press("middle")
+        try:
+            self.wait(LOCK_TAP, defense=False)
+        finally:
+            self.inputs.release("middle")
+        f = self.wait(0.55, defense=False, until=lambda v: v.locked != old)
+        if f.locked == old:
+            raise NoTarget("未确认取消误锁，暂停锁定")
+        return f
+
+    def try_lock(self, f, radius=None):
+        # A distant, confirmed attacker may be circling faster than the camera
+        # can settle. Walk using its world position, then aim inside lock range.
+        distant = self.live_target(f)
+        if (
+            not f.locked and radius and self.attacker and distant
+            and self.pursuit_verified and distant.entity == self.attacker
+            and math.hypot(distant.x - f.x, distant.z - f.z) > radius
+        ):
+            self.log(f"交战敌人 #{self.attacker} 较远，先靠近再瞄准")
+        else:
+            f = self.face_target(f)
+        if f.locked:
+            return f
+        if self.spot is None:
+            return self.lock_once(f)
+        mob = self.live_target(f)
+        if not mob:
+            raise NoTarget("未找到本站目标")
+        if radius and mob.y > f.y + 1.2 and self.pursuit_verified:
+            self.air_target = mob.entity
+        downhill = bool(radius and f.y - mob.y >= 1.2 and self.pursuit_verified)
+        # A ledge can reject the very first lock before a middle click is sent.
+        # Treat it as a failed approach rather than repeating that height check.
+        if downhill and f.y - mob.y > LOCK_HEIGHT and not self.in_range(f, mob):
+            self.need_approach = True
+        x, z = f.x, f.z
+        before = math.hypot(mob.x - x, mob.z - z)
+        if self.need_approach or before > (radius or LOCK_RANGE):
+            # At point-blank range the 2 m approach stop leaves no room to
+            # reduce distance further. Change the viewing angle instead.
+            close_retry = self.need_approach and before <= 2.4 and not downhill
+            if close_retry:
+                self.log(f"误锁后已贴近目标 · {before:.1f} m · 侧移后重新瞄准")
+                self.hold_key(ord("D"), 0.14, defense=False)
+                f = self.poll(False)
+            else:
+                if downhill and self.need_approach:
+                    self.log(f"目标在下方 {f.y - mob.y:.1f} 米，先向目标走近再锁定")
+                f = self.pursue(
+                    f, opening=True, relock=self.need_approach, lock_radius=radius, downhill=downhill
+                )
+            if f.locked:
+                return f
+            # Reuse the scan that ended the walk, including a closer member
+            # of the same encounter. Do not restart the whole battle for it.
+            seq, scanned = f.seq, f.scanned
+            f = self.wait(
+                0.45,
+                defense=False,
+                until=lambda v: v.locked or (v.seq != seq and (scanned or v.scanned)),
+            )
+            if not f.locked and (f.seq == seq or not (scanned or f.scanned)):
+                raise NoTarget("靠近后未收到新的位置，暂不锁定")
+            if downhill and not f.locked and f.grounded is False:
+                f = self.wait(2.0, defense=False, until=lambda v: v.locked or v.grounded is True)
+                if not f.locked and f.grounded is False:
+                    raise NoTarget("下落中，等落地后再锁定")
+            f = self.face_target(f)
+            if f.locked:
+                return f
+            current = self.live_target(f)
+            if not current:
+                raise NoTarget("靠近时目标已消失，暂停锁定")
+            distance = math.hypot(current.x - f.x, current.z - f.z)
+            if (
+                downhill and current.entity == mob.entity and self.pursuit_verified
+                and math.hypot(f.x - x, f.z - z) >= 0.4
+            ):
+                self.lower_target = current.entity
+            if (
+                self.need_approach
+                and not close_retry
+                and distance > 2.4
+                and (
+                    math.hypot(f.x - x, f.z - z) < 0.4
+                    or (current.entity == mob.entity and before - distance < 0.4)
+                )
+            ):
+                raise NoTarget("未能走近目标，不在原地重复锁定")
+        return self.lock_once(f, radius)
+
+    def within_reach(self, f, opening=False):
+        mob = self.live_target(f)
+        return bool(
+            mob and matches(self.spot, f) and self.in_range(f, mob)
+            and math.hypot(f.x - mob.x, f.z - mob.z) <= self.reach(opening)
+        )
+
+    def nearby_strike(self, f, opening):
+        """Allow a strike near another live task member without touching the lock."""
+        station = self.sweep_station
+        scan = self.station_scan
+        if (
+            not station or self.capture_target or self.report or self.unlocked
+            or not f.locked or f.locked != self.enemy or f.target_hp == (f.locked, 0)
+            or not matches(station, f) or not matches(self.spot, f)
+            or scan is None or time.monotonic() >= self.station_scan_until
+            or scan.locked != f.locked
+        ):
+            return False
+        locked = f.monsters.get(f.locked) or scan.monsters.get(f.locked)
+        if locked and math.hypot(locked.x - f.x, locked.z - f.z) > LOCK_RANGE:
+            return False
+        members = {(p.object_id, p.group_id, p.slot): p for p in station.sites}
+        nearest = None
+        for entity, mob in scan.monsters.items():
+            if entity == f.locked or not mob:
+                continue
+            member = members.get(scan.foes.get(entity))
+            if not member or member.pet != mob.pet or model.alive(member, f) == 0:
+                continue
+            distance = math.hypot(mob.x - f.x, mob.z - f.z)
+            height = AIRBORNE_HEIGHT if mob.y >= f.y else combat_height(f, mob)
+            if distance <= self.reach(opening) and abs(mob.y - f.y) <= height:
+                if nearest is None or distance < nearest[0]:
+                    nearest = distance, entity
+        if nearest is None:
+            return False
+        distance, entity = nearest
+        if self.fallback_pair != (f.locked, entity):
+            self.log(f"保底出招 · 保持锁定 #{f.locked} · 本站目标 #{entity} 距离 {distance:.1f} 米")
+            self.fallback_pair = f.locked, entity
+        return True
+
+    def prepare_strike(self, f, *, opening=False):
+        """The camera follows a lock, but movement turns the active character."""
+        if self.spot is None or not self.enemy:
+            return self.pursue(f, opening=opening)
+        if self.unlocked:
+            f = self.face_target(f)
+            if self.unlocked and not self.within_unlocked_reach(f, opening):
+                f = self.pursue(f, opening=True, lock_radius=self.reach(opening))
+                f = self.face_target(f)
+            if self.unlocked:
+                if not self.within_unlocked_reach(f, opening):
+                    raise NoTarget("无锁定目标已离开攻击范围")
+                mob = self.live_target(f)
+                heading = math.atan2(mob.x - f.x, mob.z - f.z)
+                turned = self.facing and abs(
+                    math.remainder(heading - self.facing[2], math.tau)
+                ) > math.radians(35)
+                if opening or self.reorient or turned:
+                    self.hold_key(ord("W"), FACE_TAP, defense=not opening)
+                    self.facing = (f.current, self.enemy, heading)
+                    self.reorient = False
+                    f = self.poll(False)
+                if self.unlocked:
+                    if not self.within_unlocked_reach(f, opening):
+                        raise NoTarget("无锁定转身后目标已变化")
+                    return f
+        if not f.locked or not self.live_target(f):
+            f = self.wait(
+                0.4, defense=not opening, until=lambda v: v.locked and self.live_target(v)
+            )
+        if not matches(self.spot, f):
+            if self.relock_pending and self.live_target(f):
+                raise WrongLock()
+            raise NoTarget("出招前已失去锁定")
+        if not self.within_reach(f, opening) and self.nearby_strike(f, opening):
+            return f
+        f = self.pursue(f, opening=opening)
+        # Once locked, the game owns the camera. Only wait for a short
+        # knock-up to end, never for the camera to face the target.
+        if not self.within_reach(f, opening):
+            if self.nearby_strike(f, opening):
+                return f
+            mob = self.live_target(f)
+            if mob and abs(mob.y - f.y) > LOCK_HEIGHT and not self.in_range(f, mob):
+                f = self.wait(
+                    0.7, defense=not opening,
+                    until=lambda v: (
+                        not v.locked or self.within_reach(v, opening) or self.nearby_strike(v, opening)
+                    ),
+                )
+            if not self.within_reach(f, opening):
+                if not matches(self.spot, f):
+                    raise NoTarget("出招前锁定已变化")
+                if self.nearby_strike(f, opening):
+                    return f
+                self.lock_out_of_reach = True
+                mob = self.live_target(f)
+                if not mob:
+                    raise NoTarget(f"锁定 #{f.locked} 的位置尚未更新")
+                distance = math.hypot(mob.x - f.x, mob.z - f.z)
+                raise NoTarget(
+                    f"锁定 #{f.locked} 超出攻击范围 · 水平 {distance:.1f} 米"
+                    f" · 高差 {mob.y - f.y:+.1f} 米"
+                )
+        if opening and not self.progress.opened:
+            actor = f.current, f.locked
+            self.hold_key(ord("W"), FACE_TAP, defense=False)
+            f = self.poll(False)
+            if actor != (f.current, f.locked) or not (
+                self.within_reach(f, opening) or self.nearby_strike(f, opening)
+            ):
+                raise NoTarget("转身后重新核对目标，暂不出招")
+        return f
+
+    def within_unlocked_reach(self, f, opening):
+        mob = self.live_target(f)
+        return (
+            not f.locked
+            and mob is not None
+            and mob.entity == self.enemy
+            and self.ready_to_fight(f)
+            and math.hypot(mob.x - f.x, mob.z - f.z) <= self.reach(opening)
+        )
+
+    def start_unlocked(self):
+        # Do not attack a stale location, a replacement spawn or a wrong lock.
+        f = self.wait(0.6, defense=False, until=lambda v: v.locked or v.scanned)
+        if f.locked:
+            if not matches(self.spot, f):
+                raise WrongLock()
+            self.enemy = f.locked
+        else:
+            mob = self.live_target(f)
+            if (
+                not f.scanned or not mob or mob.entity != self.lock_attempt
+                or self.site_empty(f) or not self.in_range(f, mob)
+                or math.hypot(mob.x - f.x, mob.z - f.z) > OPENING_RANGE
+                or not belongs_to(self.spot, f, mob.entity)
+            ):
+                raise NoTarget("3 米锁定失败，无法复核原目标，停止出招")
+            self.enemy = mob.entity
+            self.unlocked = True
+            self.opening_pass = not self.entered and f.in_battle is not True
+            if self.opening_pass and self.progress.loop_start is None:
+                self.reset_rotation()
+            self.log(f"3 米内仍未锁定 · 面向目标 #{self.enemy} 执行无锁定战斗方案")
+        self.need_approach = False
+        self.check_battle(f)
+        return f
+
+    def confirm_opening(self):
+        if self.spot is None:
+            return
+        f = self.prepare_strike(self.poll(False), opening=True)
+        self.progress.opened = True
+        if self.unlocked:
+            return
+        self.enemy = f.locked
+        mob = self.pursuit_target
+        distance = f" · 距离 {math.hypot(f.x - mob.x, f.z - mob.z):.1f} m" if mob else ""
+        self.log(f"开战确认 · 已锁定 #{f.locked}{distance}")
+
+    def verify_new_lock(self, f):
+        # A lock-only update can arrive before the scan reporting the new
+        # attacker's identity. Do not toggle that lock off before checking.
+        if (
+            self.spot and not self.capture_target and f.in_battle and not f.scanned
+            and f.locked and not matches(self.spot, f)
+        ):
+            old = f.locked
+            f = self.wait(
+                0.48, defense=False,
+                until=lambda v: v.scanned or v.locked != old or v.in_battle is False,
+            )
+        return f
+
+    def acquire(self):
+        f = self.verify_new_lock(self.poll(False))
+        staged = self.spot is not None and not self.capture_target
+        stages = LOCK_STEPS[int(self.relock_pending):] if staged else (None,) * 3
+        self.relock_pending = False
+        for radius in stages:
+            if self.spot is not None and self.site_empty(f):
+                self.cleared = True
+                raise NoTarget("本站目标已清空")
+            if f.locked and self.spot is not None and not matches(self.spot, f):
+                f = self.drop_wrong_lock(f, transfer=bool(self.attacker))
+                if f.locked and not matches(self.spot, f):
+                    continue
+            elif self.closer_target(f):
+                f = self.drop_wrong_lock(f, transfer=True)
+            if not f.locked:
+                if radius is not None:
+                    label = "交战敌人" if self.attacker else "本站目标"
+                    self.log(f"瞄准{label} · 尝试在 {radius:g} 米内锁定")
+                f = self.verify_new_lock(self.try_lock(f, radius))
+            if matches(self.spot, f):
+                self.need_approach = False
+                self.enemy = f.locked
+                self.log(f"已核对锁定目标 #{self.enemy} · {f.foes.get(self.enemy, '交战实体')}")
+                self.check_battle(f)
+                return f
+            if self.spot is None or (not staged and not f.locked):
+                break
+            if staged:
+                if f.locked:
+                    f = self.drop_wrong_lock(f)
+                elif not self.live_target(f) or self.site_empty(f):
+                    raise NoTarget("锁定时目标消失，重新核对现场")
+                else:
+                    self.need_approach = True
+                if radius == LOCK_STEPS[-1] and not f.locked:
+                    return self.start_unlocked()
+        if f.locked and self.spot is not None and not matches(self.spot, f):
+            self.drop_wrong_lock(f)
+        raise NoTarget("未锁定本站目标，复核点位")
+
+    def cast_q(self, frame):
+        hero = rot.active(frame)
+        if hero.q_active:
+            self.log("Q 正在施放，跳过重复输入")
+            return False
+        opening = frame.in_battle is False
+        self.log(
+            f"Q 输入前 · 战斗状态 {frame.in_battle} · 技能 {hero.skill} · 帧 {hero.skill_frame}"
+        )
+
+        def changed(f):
+            a = rot.active(f)
+            return a.q_active or not a.q
+
+        for attempt in range(2):
+            if attempt:
+                self.prepare_strike(self.poll())
+            self.tap(ord("Q"))
+            f = self.wait(0.48 if opening else 0.22, until=changed)
+            current = rot.active(f)
+            if changed(f):
+                self.log("Q 已开始施放" if current.q_active else "Q 已转为未就绪")
+                return True
+            if (
+                attempt
+                or not opening
+                or current.switching
+                or not (f.in_battle or (hero.skill > 0 and current.skill <= 0))
+            ):
+                break
+            self.log("开战或前一动作结束后 Q 仍就绪，补按一次")
+        self.log(f"未确认 Q 施放，继续下一步 · 战斗状态 {f.in_battle} · 技能 {current.skill}")
+        return True
+
+    def cast(self, action):
+        frame = self.poll()
+        hero = rot.active(frame)
+        if not getattr(hero, action):
+            self.log(f"{rot.name(hero.role)}  {action.upper()} 未就绪，跳过")
+            return False
+        frame = self.prepare_strike(frame)
+        hero = rot.active(frame)
+        if not getattr(hero, action):
+            return False
+        if action == "q":
+            return self.cast_q(frame)
+        seq, actor, target = frame.seq, frame.current, frame.locked
+        self.tap(ord(action.upper()))
+        self.log(f"{rot.name(hero.role)} 已发送 {action.upper()}")
+        if (
+            action == "e"
+            and self.spot is not None
+            and frame.locked
+            and frame.skill_cooldowns.get(frame.current, {}).get("e") == 0
+            and (hero.q_active or hero.skill > 0)
+        ):
+            # Q and entry animations can swallow E while its button is lit.
+            # Retry only on an independent, unchanged, still-ready sample.
+            def changed(f):
+                return (
+                    f.current != actor
+                    or f.locked != target
+                    or not rot.active(f).e
+                    or f.skill_cooldowns.get(f.current, {}).get("e") != 0
+                )
+
+            fresh = self.wait(0.38, until=changed)
+            if (
+                fresh.seq > seq
+                and not changed(fresh)
+                and self.within_reach(fresh)
+                and not self.capture_target
+                and not rot.active(fresh).switching
+            ):
+                self.log("E 仍就绪且未进入冷却，已复核角色和目标，补按一次")
+                self.tap(ord("E"))
+        return True
+
+    def switch(self, role, delay=0, entry_only=False, *, correcting=False):
+        # Polling must still check the target, roster and stop keys while the
+        # current actor is in transition, without recursively switching again.
+        old, old_entity = self.role, self.role_entity
+        self.role, self.role_entity = role, None
+        self.confirming_role = True
+        self.switch_sent = False
+        try:
+            f = self.poll(False)
+            hero = rot.active(f)
+            already_active = (
+                not correcting
+                and hero.role == role
+                and not hero.switching
+                and (old is None or (old == role and old_entity == f.current))
+            )
+            if not already_active or old is None:
+                self.role_delay = delay
+                self.role_entry_only = entry_only
+            if not already_active:
+                f = self.confirm_switch(f, role, delay, entry_only)
+            self.role_entity = f.current
+            return f
+        finally:
+            self.confirming_role = False
+
+    def confirm_switch(self, f, role, delay, entry_only):
+        name = rot.name(role)
+        pause = 0 if entry_only else delay
+        attempt = 0
+        retry_at = 0.0
+        sent_seq = -1
+        last_seq, updated = f.seq, time.monotonic()
+        entity = None
+        request_time = None
+        while True:
+            now = time.monotonic()
+            if f.seq > last_seq:
+                last_seq, updated = f.seq, now
+            elif now - updated >= model.RECOVERY_SECONDS:
+                raise RuntimeError(f"切人时 Lua 帧连续 {model.RECOVERY_SECONDS} 秒未更新，停止战斗")
+            hero = rot.active(f)
+            target = rot.roster(f).get(role)
+            if not target:
+                raise RuntimeError(f"当前编队没有{name}，停止切人")
+            interval = 0.012
+            if hero.role == role and f.current == target.entity and not hero.switching:
+                # Two distinct post-input frames must agree on the active
+                # entity. Rollback or a new entity restarts the delay as well.
+                if entity != f.current:
+                    entity, started, first_seq = f.current, now, None
+                if first_seq is None and f.seq > sent_seq:
+                    first_seq = f.seq
+                left = started + pause - now
+                if left > 0:
+                    interval = min(interval, left)
+                elif first_seq is not None and f.seq > first_seq:
+                    elapsed = (
+                        f" · 请求至确认 {now - request_time:.2f} 秒"
+                        if request_time is not None
+                        else ""
+                    )
+                    self.log(
+                        f"已复核 {hero.slot} 号 {name} · 实体 {f.current} · 切人后等待 {now - started:.2f} 秒{elapsed}"
+                    )
+                    return f
+            else:
+                entity = None
+                if (
+                    not hero.switching
+                    and not target.switching
+                    and now >= retry_at
+                    and f.seq > sent_seq
+                ):
+                    attempt += 1
+                    if request_time is None:
+                        request_time = now
+                    sent_seq, retry_at = f.seq, now + SWITCH_RETRY
+                    self.log(f"切换到 {target.slot} 号位 · {name} · 第 {attempt} 次")
+                    if entry_only and delay:
+                        ready = f.entry_ready.get(target.entity)
+                        pause = delay if ready else 0
+                        status = "可用" if ready else ("冷却中" if ready is False else "状态未知")
+                        self.log(f"{name} 入场技{status} · 切人后等待 {pause:g} 秒")
+                    self.switch_sent = True
+                    self.hold_key(ord(str(target.slot)), 0.075)
+                    f = self.poll(False)
+                    continue
+            time.sleep(interval)
+            f = self.poll(False)
+
+    def action(self, s):
+        if self.role != s.role:
+            self.switch(s.role, s.switch_delay, s.entry_only)
+        if s.action in ("q", "e", "r"):
+            if not self.cast(s.action):
+                return
+            self.wait(s.delay)
+            return
+        while True:
+            self.attacking = True
+            try:
+                interrupted = self.attack_series(s)
+                self.progress.counter_interruptions = 0
+                break
+            except RestartAttack as reason:
+                # A repeating barrage must not keep the whole team on the
+                # opening charged attack. Role and data recovery are separate.
+                if not str(reason):
+                    if self.in_loop_action:
+                        # A completed counter replaced the interrupted attack.
+                        # Check before starting an entire new combo.
+                        self.attacking = False
+                        self.in_loop_action = False
+                        try:
+                            self.loop_boundary()
+                        finally:
+                            self.in_loop_action = True
+                    self.progress.counter_interruptions += 1
+                    if self.progress.counter_interruptions >= 2:
+                        self.progress.counter_interruptions = 0
+                        self.log("同一攻击连续两次被反击打断，继续下一步")
+                        return
+                self.log(
+                    f"{str(reason) or '反击结束'}，重新执行{rot.ACTIONS[s.action]} × {s.count}"
+                )
+            finally:
+                self.attacking = False
+        if not interrupted:
+            self.wait(s.delay)
+
+    def attack_series(self, s):
+        for i in range(s.count):
+            self.prepare_strike(self.poll())
+            start = time.monotonic()
+            previous_breaks = self.break_count
+            self.tap("left", s.hold if s.action == "heavy" else 0.075, defense=True)
+            if self.break_count != previous_breaks:
+                if i + 1 == s.count:
+                    return True
+                continue
+            if i + 1 < s.count:
+                self.wait(
+                    0.12 if s.action == "heavy" else max(0, start + s.interval - time.monotonic())
+                )
+        return False
+
+    def loop_boundary(self):
+        self.poll()
+        if self.synergy_sample:
+            self.wait(0.15, until=lambda _: self.synergy_sample is None)
+
+    def finish_loop_skill(self, frame):
+        """A released key can precede the actual end of a skill, especially Q."""
+        first = rot.active(frame)
+        if first.skill <= 0 and not first.q_active:
+            return frame
+        last_frame = first.skill_frame
+        started = advanced = time.monotonic()
+        while True:
+            frame = self.wait(0.04)
+            hero = rot.active(frame)
+            if hero.entity != first.entity or not (
+                (first.q_active and hero.q_active)
+                or (first.skill > 0 and hero.skill == first.skill)
+            ):
+                return frame
+            now = time.monotonic()
+            if hero.skill_frame != last_frame:
+                last_frame, advanced = hero.skill_frame, now
+            if now - started >= 6 or (not hero.q_active and now - advanced >= 0.6):
+                self.log("技能结束帧未确认，按方案设置的动作时间复核切人")
+                return frame
+
+    def reset_rotation(self):
+        progress = self.progress
+        progress.step = progress.loop_step = 0
+        progress.loop_start = None
+        progress.counter_interruptions = 0
+
+    def finish_opening_pass(self):
+        if self.opening_pass:
+            # Allow the last hit to register, including ranged/projectile attacks.
+            self.wait(0.8, until=lambda v: v.in_battle is True)
+            if self.opening_pass:
+                if self.boss_station:
+                    raise NoTarget("BOSS 暂未进入战斗，留在场内重新核对")
+                raise RetrySegment("无锁定战斗方案已执行一轮，仍未进入战斗")
+
+    def cycle(self):
+        progress = self.progress
+        steps = self.plan.steps
+        while progress.step < len(self.plan.steps):
+            s = self.plan.steps[progress.step]
+            if not progress.step or steps[progress.step - 1].role != s.role or self.role != s.role:
+                stop = rot.segment_end(steps, progress.step)
+                block = steps[progress.step : stop]
+                if stop == len(steps) and self.plan.loop[0].role == s.role:
+                    block = (*block, *self.plan.loop)
+                if rot.cooling_segment(self.poll(), block):
+                    self.log(f"{rot.name(s.role)} 星协技及本段技能均在冷却，跳过本段")
+                    progress.step = stop
+                    progress.counter_interruptions = 0
+                    continue
+            self.switch(s.role, s.switch_delay, s.entry_only)
+            self.log(
+                f"{progress.step + 1}/{len(self.plan.steps)}  {rot.name(s.role)}  ·  {rot.ACTIONS[s.action]}"
+            )
+            self.action(s)
+            progress.step += 1
+        role = self.plan.loop[0].role
+        # A cooldown-only pass is not a handoff. Stay in the loop and let
+        # its timer or confirmed synergy condition decide when to leave.
+        self.switch(role, self.plan.loop[0].switch_delay, self.plan.loop[0].entry_only)
+        end = self.plan.end
+        label = f"{end.value:g} 秒" if end.kind == "timer" else f"{rot.name(end.value)}星协技就绪"
+        self.log(f"{rot.name(role)}  ·  循环至{label}")
+        if progress.loop_start is None:
+            progress.loop_start = time.monotonic()
+        self.loop_start = progress.loop_start
+        self.looping = True
+        self.synergy_sample = None
+        try:
+            while True:
+                start = time.monotonic()
+                while progress.loop_step < len(self.plan.loop):
+                    # Evaluate handoff only between entire rows, including their
+                    # repeats, recovery and any defensive action they trigger.
+                    self.loop_boundary()
+                    self.in_loop_action = True
+                    try:
+                        self.action(self.plan.loop[progress.loop_step])
+                    finally:
+                        self.in_loop_action = False
+                    progress.loop_step += 1
+                    self.poll()
+                progress.loop_step = 0
+                self.finish_opening_pass()
+                # Cooldown-only passes may send no inputs.
+                if time.monotonic() - start < 0.1:
+                    self.wait(0.1)
+        except LoopDone:
+            self.looping = False
+            sample = self.synergy_sample
+            f = self.wait(0.12) if end.kind == "cooldown" else self.poll()
+            f = self.finish_loop_skill(f)
+            if end.kind == "cooldown":
+                pair, seq = sample
+                # Keep the cursor in the loop until the handoff is safe. A lost
+                # lock or a gauge reset in this gap must not start the opener.
+                if self.synergy_pair(f) != pair:
+                    self.log("星协技或角色状态已变化，继续末尾循环")
+                    return
+                self.log(f"已连续确认 {pair[2]} 号{label} · 实体 {pair[1]} · 帧 {seq}")
+            self.reset_rotation()
+            self.log("循环条件达成，返回第一步")
+        finally:
+            self.looping = False
+
+    def run(self):
+        self.driver.deadline = time.monotonic() + 180
+        # Boss capture lends us its existing defensive sampler until we hand back to G.
+        owns_watch = self.watch is None and self.plan.defend
+        try:
+            if owns_watch:
+                from skill_guard import Watch
+
+                self.watch = Watch(self.log)
+            wrong_locks = 0
+            while wrong_locks < 4:
+                try:
+                    self.acquire()
+                    self.confirm_opening()
+                    while True:
+                        self.cycle()
+                        if self.plan.end.kind == "timer":
+                            self.wait(0.12)
+                except (WrongLock, NewCombatant) as exc:
+                    self.inputs.clear()
+                    self.enemy = 0
+                    self.unlocked = self.opening_pass = False
+                    self.need_approach = isinstance(exc, WrongLock)
+                    wrong_locks += int(self.need_approach)
+                    self.role = self.role_entity = None
+                    self.next_relock_at = self.middle_release_at = None
+                    self.aim.reset()
+            raise NoTarget("多次锁到其他目标，复核点位")
+        except NoTarget as exc:
+            self.lock_failed = not self.enemy and self.pursuit_target is not None
+            self.log(f"{exc or '未锁定目标'}，结束战斗")
+        finally:
+            self.inputs.clear()
+            if owns_watch and self.watch:
+                self.watch.close()
+                self.watch = None

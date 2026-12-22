@@ -1,0 +1,259 @@
+"""Geometry-only guidance for a single recorded leg between two manual markers."""
+
+import math
+from bisect import bisect_right
+from dataclasses import dataclass
+from itertools import pairwise
+
+from userdata import DEFAULT_STRICT_HEIGHT
+
+MOUNT_DISTANCE = 42
+FLIGHT_HEIGHT = 3.2
+EDITED_TURN_RADIUS = 3.0
+
+
+@dataclass(frozen=True)
+class XYZ:
+    x: float
+    y: float
+    z: float
+
+    def distance(self, p):
+        return math.hypot(self.x - p.x, self.y - p.y, self.z - p.z)
+
+    def flat(self, p):
+        return math.hypot(self.x - p.x, self.z - p.z)
+
+
+def mix(a, b, t):
+    return XYZ(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y), a.z + t * (b.z - a.z))
+
+
+def project(a, b, p, *, cruise=False):
+    dx, dy, dz = b.x - a.x, b.y - a.y, b.z - a.z
+    if cruise:
+        # Excess altitude is allowed. A climb above the guide should not
+        # advance the rider past a bend, or pin them to a downhill segment.
+        flat2 = dx * dx + dz * dz
+        t = min(1, max(0, ((p.x - a.x) * dx + (p.z - a.z) * dz) / flat2)) if flat2 else 1
+        if p.y >= a.y + dy * t:
+            return t
+    square = dx * dx + dy * dy + dz * dz
+    if not square:
+        return 0
+    return min(1, max(0, ((p.x - a.x) * dx + (p.y - a.y) * dy + (p.z - a.z) * dz) / square))
+
+
+def distinct(samples):
+    pts = []
+    for p in samples:
+        v = XYZ(p.x, p.y, p.z)
+        if not pts or v != pts[-1]:
+            pts.append(v)
+    if not pts:
+        raise ValueError("没有录制坐标")
+    return pts
+
+
+def simplify(samples):
+    """Bounded 3D Douglas-Peucker. Never span different F markers or edit the file."""
+    pts = distinct(samples)
+    # Bound CPU cost on long, noisy tracks, including tracks that double back.
+    keep = set(range(0, len(pts), 160)) | {len(pts) - 1}
+    pending = list(pairwise(sorted(keep)))
+    while pending:
+        i, j = pending.pop()
+        a, b = pts[i], pts[j]
+        worst = 1
+        cut = None
+        for k in range(i + 1, j):
+            p = pts[k]
+            q = mix(a, b, project(a, b, p))
+            error = max(q.flat(p) / 0.75, abs(q.y - p.y) / 0.55)
+            if error > worst:
+                worst, cut = error, k
+        if cut is not None:
+            keep.add(cut)
+            pending.extend(((i, cut), (cut, j)))
+    return [pts[i] for i in sorted(keep)]
+
+
+def bearing(a, b):
+    if a.flat(b) < 0.25:
+        return None
+    return math.atan2(b.x - a.x, b.z - a.z)
+
+
+def bend(a, b, c):
+    # Bézier samples can be centimetres apart. The camera's 25 cm dead
+    # zone would turn every short segment into a false 180 degree bend.
+    ax, az = b.x - a.x, b.z - a.z
+    bx, bz = c.x - b.x, c.z - b.z
+    if math.hypot(ax, az) < 1e-6 or math.hypot(bx, bz) < 1e-6:
+        return math.pi
+    return math.atan2(abs(ax * bz - az * bx), ax * bx + az * bz)
+
+
+class Path:
+    def __init__(self, samples, *, preserve=False, cruise=False, edited=False, strict=False,
+                 vertices=(), strict_height=DEFAULT_STRICT_HEIGHT):
+        self.preserve = preserve
+        self.strict = strict
+        self.strict_height = strict_height
+        self.cruise = cruise and not strict
+        self.edited = edited
+        self.points = distinct(samples) if preserve else simplify(samples)
+        self.gates = set()
+        if strict and vertices:
+            def key(p):
+                return round(p.x, 3), round(p.y, 3), round(p.z, 3)
+
+            anchors = {key(v) for v in vertices}
+            self.gates = {i for i, p in enumerate(self.points) if key(p) in anchors}
+        self.marks = [0.0]
+        for a, b in pairwise(self.points):
+            self.marks.append(self.marks[-1] + a.distance(b))
+        self.length = self.marks[-1]
+        self.end = self.points[-1]
+
+    def deviation(self, point, f):
+        return point.flat(f) if self.cruise and f.y >= point.y else point.distance(f)
+
+    def corner(self, i):
+        if not 0 < i < len(self.points) - 1:
+            return False
+        a, b, c = self.points[i - 1 : i + 2]
+        # A crest or trough can be a straight line on the overhead chart.
+        if self.strict and (i in self.gates or (b.y - a.y) * (c.y - b.y) < 0):
+            return True
+        return bend(a, b, c) > math.radians(48)
+
+    def at_turn(self, p, f, tolerance=1.5):
+        if self.strict:
+            radius = EDITED_TURN_RADIUS if self.edited else tolerance
+            return p.flat(f) <= radius and abs(p.y - f.y) <= self.strict_height
+        if self.edited and self.cruise:
+            return p.flat(f) <= EDITED_TURN_RADIUS and p.y - f.y <= 1.5
+        return self.deviation(p, f) <= tolerance
+
+    def segment(self, s):
+        return max(0, min(len(self.points) - 2, bisect_right(self.marks, s) - 1))
+
+    def at(self, s):
+        if s <= 0:
+            return self.points[0]
+        if s >= self.length:
+            return self.end
+        i = self.segment(s)
+        return mix(
+            self.points[i],
+            self.points[i + 1],
+            (s - self.marks[i]) / (self.marks[i + 1] - self.marks[i]),
+        )
+
+    def locate(self, f, s, joining=False):
+        """Advance monotonically in a local window. Never jump across bends or stacked floors."""
+        best = s
+        dist = self.deviation(self.at(s), f)
+        limit = s + (16 if joining else 7)
+        start = self.segment(s)
+        for i in range(start, len(self.points) - 1):
+            if self.marks[i] >= limit:
+                break
+            a, b = self.points[i : i + 2]
+            if i > start and self.corner(i) and not self.at_turn(a, f, 1.6):
+                break
+            candidate = min(
+                limit,
+                self.marks[i]
+                + project(a, b, f, cruise=self.cruise) * (self.marks[i + 1] - self.marks[i]),
+            )
+            # A rider drifting beyond the tangent must return to the turn
+            # before looking ahead on the outgoing edge.
+            if candidate >= self.marks[i + 1] and self.corner(i + 1) and not self.at_turn(b, f, 1.6):
+                candidate = math.nextafter(self.marks[i + 1], 0)
+            if candidate < s:
+                continue
+            q = self.at(candidate)
+            if joining and abs(q.y - self.points[0].y) > 2.5:
+                break
+            error = self.deviation(q, f)
+            if error < dist or (self.cruise and error == dist and not a.flat(b)):
+                best, dist = candidate, error
+        # At a hairpin the inbound and outbound projections can be equally close.
+        # Consume the vertex once inside its arrival tolerance.
+        edge = self.segment(best) + 1
+        if (
+            edge < len(self.points) - 1
+            and (
+                self.marks[edge] - best <= 1.5
+                or (self.edited and (self.cruise or self.strict) and self.corner(edge)
+                    and self.marks[edge] - best <= EDITED_TURN_RADIUS)
+            )
+            and self.at_turn(self.points[edge], f)
+        ):
+            return self.marks[edge]
+        return best
+
+    def ahead(self, s, span):
+        """Yield vertices within range plus the interpolated horizon."""
+        end = min(self.length, s + span)
+        for j in range(self.segment(s) + 1, len(self.points)):
+            if self.marks[j] >= end:
+                break
+            yield self.marks[j], self.points[j]
+        yield end, self.at(end)
+
+    def elevation(self, s, y, span=12):
+        return max(abs(p.y - y) for _, p in self.ahead(s, span))
+
+    def straight(self, s):
+        """Usable run-up before braking for a turn or a vertical section."""
+        start = self.at(s)
+        course = None
+        for station, p in self.ahead(s, 55):
+            if abs(p.y - start.y) > 2.8:
+                return min(station - s, 2.8 * (station - s) / abs(p.y - start.y))
+            i = bisect_right(self.marks, station) - 1
+            if (
+                station == self.marks[i]
+                and 0 < i < len(self.points) - 1
+                and bend(*self.points[i - 1 : i + 2]) > math.radians(12 if self.preserve else 28)
+            ):
+                return station - s
+            yaw = bearing(start, p)
+            if course is None:
+                course = yaw
+            elif yaw is None or abs(math.remainder(yaw - course, math.tau)) > 0.38:
+                return station - s
+        return min(55, self.length - s)
+
+    def target(self, f, s, air):
+        """Pure pursuit with shorter lookahead off-track and a hard corner gate."""
+        foot = self.at(s)
+        if foot.flat(f) > 6:
+            return foot, bearing(XYZ(f.x, f.y, f.z), foot)
+        span = max(2.5, (6.5 if air else 4.2) - 0.6 * foot.flat(f))
+        for station, p in self.ahead(s, span):
+            i = bisect_right(self.marks, station) - 1
+            if station == self.marks[i] and self.corner(i) and not self.at_turn(p, f):
+                break
+        # Keep camera parallel to the track even when correcting a lateral error.
+        if self.length - s < 3 and p.flat(f) < 4:
+            return p, None
+        j = self.segment(s)
+        behind = max(0, s - 1.3)
+        if self.corner(j):
+            behind = max(behind, self.marks[j])
+        return p, bearing(self.at(behind), p)
+
+    def duration(self):
+        fly = (
+            self.length > MOUNT_DISTANCE
+            or max(p.y for p in self.points) - min(p.y for p in self.points) > FLIGHT_HEIGHT
+        )
+        if not fly:
+            return self.length / 7
+        return 3 + sum(
+            math.hypot(a.flat(b) / 11, (b.y - a.y) / 6) for a, b in pairwise(self.points)
+        )

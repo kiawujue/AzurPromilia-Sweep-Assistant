@@ -1,0 +1,233 @@
+"""Global capture is independent of per-family rows, including on a fresh install."""
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import patch
+
+from PySide6.QtCore import QEvent, Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QCheckBox, QLabel, QPushButton
+
+import catch_rules as rules
+from catch_page import Cards, CatchPage, Targets
+
+
+class SpecialCapturePageTests(TestCase):
+    def setUp(self):
+        self.qt = QApplication.instance() or QApplication([])
+        self.path = Path(self.enterContext(TemporaryDirectory())) / "rules.json"
+
+    def page(self):
+        page = CatchPage(path=self.path)
+        page.setAttribute(Qt.WA_DontShowOnScreen)
+        page.resize(982, 500)
+        page.show()
+        self.qt.processEvents()
+
+        def dispose():
+            page.close()
+            page.deleteLater()
+            self.qt.sendPostedEvents(None, QEvent.DeferredDelete)
+
+        self.addCleanup(dispose)
+        return page
+
+    def test_global_only_tracks_stock_and_can_be_disabled_offline(self):
+        page = self.page()
+        switch = page.special_check
+        self.assertFalse(switch.isChecked())
+        self.assertFalse(switch.isEnabled())
+        page.set_frame(SimpleNamespace(cards={rules.RAINBOW: 7, 1000009: 0}))
+        self.assertFalse(switch.isEnabled())
+        page.set_frame(SimpleNamespace(cards={rules.RAINBOW: 7, 1000009: 1, 1000005: 2}))
+        self.assertIn("无瑕", page.special_card.text())
+        QTest.mouseClick(switch, Qt.LeftButton)
+        saved = rules.load(self.path)
+        self.assertTrue(saved.any_special)
+        self.assertEqual(saved, [])
+        self.assertIn("全局捕捉", page.status.text())
+        page.set_frame(SimpleNamespace(cards={rules.RAINBOW: 7, 1000005: 2}))
+        self.assertIn("鎏光", page.special_card.text())
+        page.set_frame(SimpleNamespace(cards={rules.RAINBOW: 7}))
+        self.assertIn("暂停", page.status.text())
+        self.assertTrue(switch.isEnabled())
+        reopened = self.page()
+        self.assertTrue(reopened.special_check.isChecked())
+        QTest.mouseClick(reopened.special_check, Qt.LeftButton)
+        self.assertFalse(rules.load(self.path).any_special)
+        self.assertFalse(reopened.special_check.isEnabled())
+
+    def test_row_edits_preserve_global_switch_and_rainbow_preference(self):
+        page = self.page()
+        page.set_frame(SimpleNamespace(cards={rules.RAINBOW: 1, 1000001: 2, 1000009: 3}))
+        page.special_check.click()
+        page.add()
+        key = next(iter(rules.FAMILIES)), rules.SHINY
+        page.update_item(0, targets=(key,), cards=(1000001,), rainbow=True, enabled=True)
+        saved = rules.load(self.path)
+        self.assertTrue(saved.any_special)
+        self.assertEqual(rules.active(saved)[key].card_for(key[1], page.stock), 1000009)
+        page.special_check.click()
+        self.assertEqual(rules.load(self.path), saved)
+        original = rules.active(rules.load(self.path))[key]
+        self.assertEqual(original.card_for(key[1], page.stock), rules.RAINBOW)
+        page.special_check.click()
+        page.remove(0)
+        self.assertTrue(rules.load(self.path).any_special)
+
+    def test_rainbow_preference_with_regular_cards_survives_restock(self):
+        page = self.page()
+        stock = {rules.RAINBOW: 0, 1000005: 181, 1000009: 99}
+        page.set_frame(SimpleNamespace(cards=stock))
+        targets = tuple((500185, k) for k in range(1, 6))
+        page.commit([rules.Rule(targets, (1000005, 1000009), enabled=True)])
+        self.qt.processEvents()
+
+        def rainbow():
+            return page.grid.cellWidget(0, 2).findChild(QCheckBox)
+
+        self.assertTrue(rainbow().isEnabled())
+        QTest.mouseClick(rainbow(), Qt.LeftButton)
+        saved = rules.load(self.path)[0]
+        self.assertTrue(saved.enabled and saved.rainbow)
+        self.assertIsNone(saved.card_for(rules.SHINY, stock))
+        self.assertIn("缺卡按 Esc 暂停", page.grid.cellWidget(0, 2).findChild(QLabel).text())
+        self.assertIn(
+            "仅其他目标使用", page.grid.cellWidget(0, 1).findChild(QLabel, "captureSub").text()
+        )
+        stock[rules.RAINBOW] = 1
+        page.set_frame(SimpleNamespace(cards=stock))
+        self.assertTrue(rainbow().isChecked())
+        self.assertEqual(saved.card_for(rules.SHINY, stock), rules.RAINBOW)
+        for rarity in (3, 5):
+            self.assertEqual(saved.card_for(rarity, stock), 1000005)
+        page.special_check.click()
+        self.assertFalse(rainbow().isEnabled())
+        page.special_check.click()
+        self.assertTrue(rainbow().isChecked())
+        stock[rules.RAINBOW] = 0
+        page.set_frame(SimpleNamespace(cards=stock))
+        rainbow().click()
+        self.assertFalse(rules.load(self.path)[0].rainbow)
+        page.update_item(0, targets=((500185, 3), (500185, 5)))
+        self.assertFalse(rainbow().isEnabled())
+        page.update_item(0, targets=targets, cards=())
+        self.assertTrue(rainbow().isEnabled())
+        rainbow().click()
+        self.assertTrue(rules.load(self.path)[0].rainbow)
+        self.assertFalse(page.grid.cellWidget(0, 4).findChild(QCheckBox).isEnabled())
+
+    def test_pure_shiny_protection_needs_no_card_and_yields_to_global_capture(self):
+        page = self.page()
+        stock = dict.fromkeys(rules.NAMES, 0)
+        page.set_frame(SimpleNamespace(cards=stock))
+        key = (500185, rules.SHINY)
+        page.commit([rules.Rule((key,), cards=())])
+        self.qt.processEvents()
+
+        def box(column):
+            return page.grid.cellWidget(0, column).findChild(QCheckBox)
+
+        def card_text(name):
+            return page.grid.cellWidget(0, 1).findChild(QLabel, name).text()
+
+        self.assertTrue(box(2).isEnabled())
+        self.assertFalse(box(4).isEnabled())
+        QTest.mouseClick(box(2), Qt.LeftButton)
+        self.assertTrue(box(4).isEnabled())
+        self.assertEqual(card_text("captureStrong"), "仅用幻彩卡")
+        self.assertIn("缺卡按 Esc 暂停", card_text("captureSub"))
+        box(4).click()
+        self.assertEqual(rules.load(self.path)[0], rules.Rule((key,), (), True, True))
+        stock[1000009] = 1
+        page.set_frame(SimpleNamespace(cards=stock))
+        self.assertEqual(card_text("captureStrong"), "仅用幻彩卡")
+        page.special_check.click()
+        self.assertFalse(box(2).isEnabled())
+        self.assertEqual(card_text("captureStrong"), "跟随全局设置")
+        self.assertIn("无瑕", card_text("captureSub"))
+        page.special_check.click()
+        self.assertTrue(box(2).isChecked())
+        self.assertTrue(box(4).isChecked())
+        self.assertIn("缺卡按 Esc 暂停", card_text("captureSub"))
+
+    def test_failed_save_rolls_back_switch(self):
+        page = self.page()
+        page.set_frame(SimpleNamespace(cards={1000001: 1}))
+        with patch.object(rules, "save", side_effect=PermissionError("保存失败")):
+            page.special_check.click()
+        self.assertFalse(page.special_check.isChecked())
+        self.assertIn("保存失败", page.status.text())
+        page.add()
+        self.assertFalse(rules.load(self.path).any_special)
+
+    def test_invalid_config_cannot_be_overwritten_by_switch(self):
+        self.path.write_text("{}", encoding="utf8")
+        page = self.page()
+        page.set_frame(SimpleNamespace(cards={1000001: 1}))
+        self.assertFalse(page.special_check.isEnabled())
+        page.special_check.click()
+        self.assertEqual(self.path.read_text("utf8"), "{}")
+
+    def test_global_bar_and_effective_special_card(self):
+        page = self.page()
+        key = 500518, 5
+        page.set_frame(SimpleNamespace(cards={1000001: 1, 1000009: 4}))
+        page.commit([rules.Rule((key,), (1000001,), enabled=True)])
+        title = page.special_bar.findChild(QLabel, "captureTitle")
+        QTest.mouseClick(title, Qt.LeftButton)
+        self.assertTrue(rules.load(self.path).any_special)
+        self.assertTrue(page.priority_marks[1000009].isVisible())
+        details = page.grid.cellWidget(0, 1).findChild(QLabel, "captureSub")
+        self.assertIn("无瑕", details.text())
+        self.assertEqual(rules.load(self.path)[0].cards, (1000001,))
+        QTest.mouseClick(page.special_check, Qt.LeftButton)
+        self.assertFalse(page.priority_marks[1000009].isVisible())
+        self.assertIn("普通", page.grid.cellWidget(0, 1).findChild(QLabel, "captureSub").text())
+
+    def test_choice_shortcuts_never_commit_until_dialog_accepts(self):
+        page = self.page()
+        page.set_frame(
+            SimpleNamespace(cards={1000001: 0, 1000009: 2, 1000005: 1, rules.RAINBOW: 1})
+        )
+        cards = Cards(page, ())
+        stocked = next(b for b in cards.findChildren(QPushButton) if b.text() == "仅选有库存")
+        stocked.click()
+        self.assertEqual(cards.selected(), (1000005, 1000009))
+        self.assertTrue(all(not box.icon().isNull() for box in cards.checks.values()))
+        cards.reject()
+        self.assertFalse(self.path.exists())
+
+    def test_select_visible_column_by_a_young_form_then_show_selected(self):
+        page = self.page()
+        picker = Targets(page, ())
+        picker.search.setText("木兜兜")
+        picker.toggle_column(6)
+        self.assertEqual(picker.selected(), ((500518, 5),))
+        picker.search.clear()
+        picker.only_selected.click()
+        self.assertEqual(
+            sum(not picker.grid.isRowHidden(i) for i in range(picker.grid.rowCount())), 1
+        )
+        self.assertFalse(picker.grid.item(picker.families.index(500518), 0).icon().isNull())
+        picker.toggle_column(6)
+        self.assertFalse(picker.selected())
+        self.assertFalse(picker.no_results.isHidden())
+        picker.only_selected.click()
+        self.assertTrue(picker.no_results.isHidden())
+        picker.reject()
+
+    def test_undo_delete_restores_exact_rows_in_original_order(self):
+        page = self.page()
+        rows = [rules.Rule(((500518, 5),), enabled=True), rules.Rule(((500206, 0),))]
+        page.commit(rows, any_special=True)
+        page.grid.cellWidget(0, 3).findChild(QPushButton).click()
+        self.assertEqual(rules.load(self.path), rows[1:])
+        self.assertTrue(page.undo_button.isVisible())
+        page.undo_button.click()
+        saved = rules.load(self.path)
+        self.assertEqual(saved, rows)
+        self.assertTrue(saved.any_special)
+        self.assertFalse(page.undo_button.isVisible())

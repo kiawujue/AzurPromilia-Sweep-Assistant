@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 56 56" fill="none">
+ <defs>
+  <linearGradient id="water" x2=".7" y2="1"><stop stop-color="#62cdf4"/><stop offset=".55" stop-color="#286ed8"/><stop offset="1" stop-color="#1c4196"/></linearGradient>
+ </defs>
+ <circle cx="28" cy="28" r="21" fill="url(#water)" stroke="#fff" stroke-width="2"/>
+ <path d="M9 28a19 19 0 1 0 38 0" stroke="#ffe5a3" stroke-width="1.5"/>
+ <path d="M28 3l5.3 19.7L51 28l-17.7 5.3L28 53l-5.3-19.7L5 28l17.7-5.3Z" fill="#fff" stroke="#3984c5" stroke-width=".7"/>
+ <path d="M28 15l4.3 13-4.3 13-4.3-13Z" fill="#2463bf"/>
+ <path d="M28 18v20l-3.5-10Z" fill="#80dffa"/>
+ <path d="M3 39C3 31 33 11 51 15c9 2-10 20-16 21" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/>
+ <path d="M43 3l2.2 5.8L51 11l-5.8 2.2L43 19l-2.2-5.8L35 11l5.8-2.2Z" fill="#ffd476" stroke="#fff" stroke-width="1.2"/>
+</svg>

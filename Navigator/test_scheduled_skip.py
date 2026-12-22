@@ -1,0 +1,249 @@
+from dataclasses import replace
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+import model
+import rotation
+import tracker
+from test_combat import state
+
+
+class ScheduledRoutes(TestCase):
+    def setUp(self):
+        self.spots = [s for s in model.spawn_groups().values() if s.pet == 500001][:4]
+        self.lines = [s.line for s in self.spots]
+        self.nodes = [1000004, None, 1000015, None]
+        self.frame = replace(
+            state(),
+            in_battle=False,
+            scanned=True,
+            locked=0,
+            groups={s.object_id: (s.group_id, "0" * s.capacity, "L") for s in self.spots},
+        )
+        self.driver = Mock()
+        self.driver.wait.return_value = self.frame
+        self.visits = []
+        self.enterContext(patch("tracker.log"))
+        self.enterContext(
+            patch(
+                "tracker.rotation.load", return_value=replace(rotation.DEFAULT, mount_mode="repeat")
+            )
+        )
+        self.enterContext(patch("tracker.catch_rules.load", return_value=[]))
+        self.fight = self.enterContext(patch("tracker.fight_site", return_value=True))
+        self.travel = self.enterContext(patch("tracker.Travel")).return_value
+        self.travel.run.side_effect = lambda *args: self.visits.append(self.driver.spot.line)
+
+    def sweep(self, *, scheduled=True, **kw):
+        return tracker.Driver.run_sweep(
+            self.driver,
+            self.lines,
+            500001,
+            self.lines,
+            self.nodes[0],
+            self.nodes,
+            scheduled=scheduled,
+            **kw,
+        )
+
+    def spawn(self, index):
+        s = self.spots[index]
+        self.frame.groups[s.object_id] = (s.group_id, "1" * s.capacity, "L")
+
+    def test_all_empty_never_focuses_or_transfers(self):
+        for scheduled in (False, True):
+            self.assertEqual(self.sweep(scheduled=scheduled), tracker.EMPTY_SWEEP)
+        self.driver.focus_game.assert_not_called()
+        self.driver.transfer.assert_not_called()
+        self.assertFalse(self.visits)
+
+    def test_manual_sweep_skips_consecutive_empty_legs(self):
+        self.nodes = [1000004, 1000001, 1000015, None]
+        self.spawn(3)
+        self.sweep(system=True, scheduled=False)
+        self.assertEqual(self.visits, self.lines[2:])
+        self.driver.transfer.assert_called_once()
+        self.assertEqual(self.driver.transfer.call_args.args[-1], self.nodes[2])
+
+    def test_manual_ui_empty_shows_reason_without_launching(self):
+        import app
+
+        ui = Mock(
+            worker=None, draft=None, frame=self.frame, catalog={s.line: s for s in self.spots},
+            target_pet=500001, path=self.lines, boss_policy=tracker.Policy(),
+        )
+        ui.chart.editing = False
+        with patch.object(app, "start") as start:
+            app.App.start_sweep(ui)
+            start.assert_not_called()
+        self.assertIn("已扫荡完成", ui.message.setText.call_args.args[0])
+
+    def test_path_test_visits_empty_and_live_segments_without_combat_or_capture(self):
+        self.spawn(2)
+        self.driver.wait.return_value = replace(
+            self.frame, team=(), groups_ready=False, in_battle=True, mount=6
+        )
+        with (
+            patch("tracker.catch_rules.load", side_effect=AssertionError("capture rules")),
+            patch("tracker.finish_combat", side_effect=AssertionError("attack")),
+            patch("tracker.rotation.load_book", return_value=Mock(current=None)),
+        ):
+            self.sweep(test_path=True, scheduled=False, system=True)
+        self.assertEqual(self.visits, self.lines)
+        self.assertEqual(self.driver.transfer.call_count, 2)
+        self.assertTrue(all(c.args[1].in_battle for c in self.driver.transfer.call_args_list))
+        self.assertIsNone(self.travel.capture_check)
+        self.assertIsNone(self.travel.battle_check)
+        self.fight.assert_not_called()
+        self.travel.dismount.assert_not_called()
+        self.driver.prepare_opener.assert_not_called()
+
+    def test_path_test_follows_every_recorded_leg(self):
+        tracks = {line: Mock() for line in self.lines}
+        with patch("tracker.sweep.load_user", return_value=(self.lines, tracks, self.nodes)):
+            self.sweep(test_path=True, scheduled=False, recorded="北边")
+        self.assertEqual(self.visits, self.lines)
+        self.assertEqual(
+            [c.args[0] for c in self.travel.run.call_args_list], list(tracks.values())
+        )
+        self.fight.assert_not_called()
+
+    def test_only_second_segment_live_includes_empty_leading_stop(self):
+        self.spawn(3)
+        self.sweep(system=True)
+        self.assertEqual(self.driver.mount_mode, "repeat")
+        self.assertEqual(self.visits, self.lines[2:])
+        self.driver.transfer.assert_called_once()
+        self.assertEqual(self.driver.transfer.call_args.args[-1], self.nodes[2])
+        self.fight.assert_called_once()
+
+    def test_lock_retry_replays_only_current_transfer_leg_and_its_saved_track(self):
+        self.spawn(2)
+        self.spawn(3)
+        tracks = {line: Mock() for line in self.lines}
+        self.driver.prepare_segment_retry.return_value = self.frame
+        self.fight.side_effect = [True, tracker.RetrySegment("3 米未锁到"), True]
+        with patch("tracker.sweep.load_user", return_value=(self.lines, tracks, self.nodes)):
+            self.sweep(recorded="北边")
+        self.assertEqual(self.visits, self.lines[2:] * 2)
+        self.assertEqual(
+            [c.args[0] for c in self.travel.run.call_args_list],
+            [tracks[line] for line in self.visits],
+        )
+        self.assertEqual(self.fight.call_count, 3)
+        self.assertEqual([c.args[2] for c in self.driver.transfer.call_args_list], [1000015] * 2)
+
+    def test_blocked_route_replay_is_bounded_and_cancellation_wins(self):
+        self.spawn(3)
+        self.driver.prepare_segment_retry.return_value = self.frame
+        self.travel.run.side_effect = tracker.RetrySegment("被墙挡住")
+        self.sweep(system=True)
+        self.assertIn("受阻跳过 2 处", self.driver.finish_summary)
+        self.assertEqual(self.driver.transfer.call_count, 3)
+        self.fight.assert_not_called()
+        self.driver.prepare_segment_retry.side_effect = RuntimeError("Esc · 用户已停止")
+        with self.assertRaisesRegex(RuntimeError, "Esc"):
+            self.sweep(system=True)
+        self.assertEqual(self.driver.transfer.call_count, 4)
+
+    def test_stuck_attacker_replays_from_original_node_while_still_locked(self):
+        self.spawn(0)
+        self.nodes[0] = 1000003
+        hit = replace(self.frame, in_battle=True, locked=96250)
+        self.driver.prepare_segment_retry.return_value = hit
+        self.fight.side_effect = [tracker.RetrySegment("交战目标 #96250 三次无法接近或攻击"), True]
+        with patch("tracker.finish_combat", side_effect=AssertionError("unexpected chase")):
+            self.sweep(system=True)
+        self.driver.prepare_segment_retry.assert_called_once_with()
+        self.assertEqual([c.args[2] for c in self.driver.transfer.call_args_list], [1000003] * 2)
+        self.assertIs(self.driver.transfer.call_args.args[1], hit)
+        self.assertEqual(self.fight.call_count, 2)
+        self.assertIn("已清理 1 处", self.driver.finish_summary)
+
+    def test_empty_segment_during_combat_retry_still_escapes_once(self):
+        self.spawn(0)
+        self.driver.prepare_segment_retry.return_value = replace(self.frame, in_battle=True)
+
+        def interrupted(*args, **kwargs):
+            spot = self.spots[0]
+            self.frame.groups[spot.object_id] = (spot.group_id, "0" * spot.capacity, "L")
+            raise tracker.RetrySegment("追击受阻")
+
+        self.fight.side_effect = interrupted
+        self.sweep(system=True)
+        self.assertEqual([c.args[2] for c in self.driver.transfer.call_args_list], [1000004] * 2)
+        self.assertTrue(self.driver.transfer.call_args.args[1].in_battle)
+        self.assertEqual(self.visits, self.lines[:1])
+        self.fight.assert_called_once()
+
+    def test_blocked_flight_resumes_at_next_independent_transfer(self):
+        self.spawn(0)
+        self.spawn(2)
+        self.driver.prepare_segment_retry.return_value = self.frame
+        self.travel.run.side_effect = [tracker.RetrySegment("航线受阻")] * 3 + [None, None]
+        self.sweep(system=True)
+        self.assertEqual(
+            [c.args[2] for c in self.driver.transfer.call_args_list], [1000004] * 3 + [1000015]
+        )
+        self.fight.assert_called_once()
+        self.assertIn("已清理 1 处 · 受阻跳过 2 处", self.driver.finish_summary)
+
+    def test_blocked_encounter_preserves_later_stations_on_same_route(self):
+        self.spawn(0)
+        self.spawn(1)
+        self.driver.prepare_segment_retry.return_value = self.frame
+        self.fight.side_effect = [tracker.RetrySegment("接敌受阻")] * 3 + [True]
+        self.sweep(system=True)
+        self.assertEqual(self.visits, self.lines[:1] * 4 + self.lines[1:2])
+        self.assertEqual(self.fight.call_count, 4)
+        self.assertIn("已清理 1 处 · 受阻跳过 1 处", self.driver.finish_summary)
+
+    def test_last_stuck_encounter_transfers_out_without_retrying_again(self):
+        self.spawn(3)
+        self.driver.prepare_segment_retry.return_value = replace(self.frame, in_battle=True)
+        self.fight.side_effect = tracker.RetrySegment("交战目标无法接近")
+        self.sweep(system=True)
+        self.assertEqual(self.visits, self.lines[2:] * 3)
+        self.assertEqual(self.fight.call_count, 3)
+        self.assertEqual([c.args[2] for c in self.driver.transfer.call_args_list], [1000015] * 4)
+        self.assertIn("已清理 0 处 · 受阻跳过 1 处", self.driver.finish_summary)
+
+    def test_recording_preserved_and_unknown_segment_not_skipped(self):
+        del self.frame.groups[self.spots[0].object_id]
+        tracks = {line: Mock() for line in self.lines}
+        with patch("tracker.sweep.load_user", return_value=(self.lines, tracks, self.nodes)):
+            self.sweep(recorded="北边")
+        self.assertEqual(self.visits, self.lines[:2])
+        self.travel.run.assert_called_with(tracks[self.lines[1]])
+
+    def test_segment_rechecked_after_previous_battle(self):
+        self.spawn(0)
+        self.spawn(2)
+
+        def clear(*args, **kw):
+            self.frame.groups.update(
+                {s.object_id: (s.group_id, "0" * s.capacity, "L") for s in self.spots}
+            )
+            return True
+
+        self.fight.side_effect = clear
+        self.sweep()
+        self.assertEqual(self.visits, self.lines[:2])
+        self.driver.transfer.assert_called_once()
+
+    def test_remote_world_only_checked_after_landing(self):
+        remote = replace(self.frame, world=101, scene=101)
+        self.driver.wait.side_effect = [remote, self.frame, self.frame]
+        self.sweep()
+        self.driver.transfer.assert_called_once()
+        self.assertFalse(self.visits)
+
+    def test_cross_map_path_test_visits_all_stops_without_group_or_team_data(self):
+        local = replace(self.frame, groups_ready=False, groups={}, team=(), mount=1, forward=(0, 0, 1))
+        remote = replace(local, world=101, scene=101)
+        self.driver.wait.side_effect = [remote, local, local]
+        self.sweep(test_path=True, scheduled=False, system=True)
+        self.assertTrue(self.driver.wait.call_args_list[1].args[0](local))
+        self.assertEqual(self.driver.transfer.call_count, 2)
+        self.assertEqual(self.visits, self.lines)
+        self.fight.assert_not_called()

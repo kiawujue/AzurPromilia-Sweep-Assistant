@@ -1,0 +1,2283 @@
+"""One-shot foreground input. Never invoke in-game movement or transfer methods."""
+
+import ctypes
+import math
+import os
+import sys
+import time
+from contextlib import contextmanager, nullcontext
+from dataclasses import replace
+from datetime import datetime, timedelta
+from functools import partial
+from pathlib import Path
+from statistics import median
+from weakref import WeakSet
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    if "--game-pid" in sys.argv:
+        os.environ["KIBO_GAME_PID"] = sys.argv[sys.argv.index("--game-pid") + 1]
+    if "--user-data" in sys.argv:
+        os.environ["KIBO_USER_DATA"] = sys.argv[sys.argv.index("--user-data") + 1]
+    if "--lua-root" in sys.argv:
+        os.environ["AZURLUA_ROOT"] = sys.argv[sys.argv.index("--lua-root") + 1]
+import json
+
+import pywintypes
+import win32api as api
+import win32con as wc
+import win32gui as gui
+import win32process
+
+import catch_rules
+import rotation
+import route_book
+import route_preview
+import safe_route
+import sweep
+from userdata import STRICT_NAVIGATION, read_strict_height
+from aiming import active_attacker
+from boss_avoid import zones_for
+from boss_settings import Policy
+from region_bosses import boss_site, wait_boss_hud
+from catching import CATCH_RANGE, CapturePending, Catcher, RainbowEmpty, field_specials
+from combat import (
+    LOCK_RANGE,
+    OPENING_RANGE,
+    SWITCH_RETRY,
+    ArenaReturn,
+    Battle,
+    Inputs,
+    RotationProgress,
+    eligible,
+    matches,
+)
+from following import XYZ
+from model import (
+    BORDERS,
+    BOSS_LANDINGS,
+    BOSSES,
+    DATA,
+    RECOVERY_SECONDS,
+    WORLDS,
+    ReaderStopped,
+    Spot,
+    alive,
+    encounter,
+    game_pid,
+    located,
+    nearest,
+    read,
+    site_count,
+    snapshot,
+    spawn_groups,
+    target,
+    transfer_nodes,
+    waypoints,
+)
+from system_path import Shape
+from travel import (
+    CombatStalled,
+    DailyReplay,
+    MountUnavailable,
+    RetrySegment,
+    Travel,
+    toward,
+)
+
+LOG = DATA / "tracking.log"
+TEST_PLAN = DATA / "rotation-test.json"
+CANCEL = DATA / "cancel.flag"
+BOSS_ARRIVAL_RADIUS = 24
+
+
+def log(message):
+    with LOG.open("a", encoding="utf8") as h:
+        label = (
+            "野生宝箱"
+            if "--chests" in sys.argv
+            else "测试路径"
+            if "--test-path" in sys.argv
+            else "一键扫荡"
+            if "--sweep" in sys.argv
+            else "防御测试"
+            if "--defense-test" in sys.argv
+            else "原地测试"
+            if "--test" in sys.argv
+            else "用户路径"
+            if "--route" in sys.argv
+            else "默认路径"
+        )
+        h.write(f"{time.strftime('%H:%M:%S')}  {label}  ·  {message}\n")
+
+
+def drag_plan(node, width, height):
+    x, y = node.screen or node.projected
+    if 0.145 * width < x < 0.855 * width and 0.16 * height < y < 0.81 * height:
+        return None
+    dx = max(-0.53 * width, min(0.53 * width, width * 0.5 - x))
+    dy = max(-0.54 * height, min(0.54 * height, height * 0.49 - y))
+    return round(dx), round(dy)
+
+
+def drag_start(f, dx, dy, previous=None):
+    """Search clear map pixels, keeping both ends inside the client area."""
+    w, h = f.width, f.height
+    left, right = max(0.15 * w, 0.06 * w - dx), min(0.85 * w, 0.94 * w - dx)
+    top, bottom = max(0.16 * h, 0.06 * h - dy), min(0.81 * h, 0.94 * h - dy)
+    icons = set(f.map_icons)
+    icons.update(n.screen for n in f.nodes.values() if n.screen)
+    icons.add((0.5 * w, 0.5 * h))
+    radius = max(12, 0.055 * min(h, w * 9 / 16))
+    clear = (2 * radius) ** 2
+    step = max(4, round(radius / 2))
+    best = None
+    for x in range(math.ceil(left), math.floor(right) + 1, step):
+        nearby = [((x - a) ** 2, b) for a, b in icons if abs(x - a) < 2 * radius]
+        for y in range(math.ceil(top), math.floor(bottom) + 1, step):
+            if previous and math.dist(previous, (x, y)) < 2 * radius:
+                continue
+            clearance = min((xx + (y - b) ** 2 for xx, b in nearby), default=clear)
+            if clearance < radius**2:
+                continue
+            offset = (x + dx / 2 - w / 2) ** 2 + (y + dy / 2 - h * 0.48) ** 2
+            rank = (min(clearance, clear), -offset, x, y)
+            if not best or rank > best:
+                best = rank
+    return best[-2:] if best else None
+
+
+def estimate(f, n):
+    """Use rendered anchors for panning only. Never click an inferred pixel."""
+    anchors = [a for a in f.nodes.values() if a.screen]
+    slopes = []
+    for i, a in enumerate(anchors):
+        for b in anchors[:i]:
+            dx, dz = a.x - b.x, a.z - b.z
+            du, dv = a.screen[0] - b.screen[0], a.screen[1] - b.screen[1]
+            if abs(dx) > 40:
+                slopes.append(du / dx)
+            if abs(dz) > 40:
+                slopes.append(-dv / dz)
+    if slopes:
+        scale = median(slopes)
+        xs = [a.screen[0] - scale * a.x for a in anchors]
+        ys = [a.screen[1] + scale * a.z for a in anchors]
+        if scale > 0 and max(xs) - min(xs) < 12 and max(ys) - min(ys) < 12:
+            return round(median(xs) + scale * n.x), round(median(ys) - scale * n.z)
+    if n.projected and anchors and all(a.projected for a in anchors):
+        offsets = [(a.screen[0] - a.projected[0], a.screen[1] - a.projected[1]) for a in anchors]
+        return tuple(round(v + median(o[j] for o in offsets)) for j, v in enumerate(n.projected))
+    return n.projected
+
+
+def candidates(f, spot, recorded=None):
+    if (
+        f.mode != "map"
+        or f.scene != spot.world
+        or (f.world != spot.world and (not recorded or recorded not in transfer_nodes(spot.world)))
+    ):
+        raise RuntimeError("请切换至目标世界的大地图")
+    if not recorded and not (waypoints()[spot.world].keys() - BORDERS) <= f.nodes.keys():
+        raise RuntimeError("地图传送点不完整，请检查筛选和缩放")
+    n = f.nodes.get(recorded) if recorded else nearest(spot, f.nodes)
+    if recorded and not n:
+        # A distant boss icon may be absent until the map pans closer. Static
+        # coordinates are used for dragging only, never to click an unseen icon.
+        n = transfer_nodes(spot.world).get(recorded)
+        if n and recorded in BOSSES:
+            marker = BOSSES[recorded]
+            n = replace(n, x=marker.x, y=marker.y, z=marker.z)
+    if recorded and (not n or n.id in BORDERS):
+        raise RuntimeError("指定传送点不在地图中")
+    if not n:
+        raise RuntimeError("没有可用的传送节点")
+    if n.screen is None:
+        predicted = estimate(f, n)
+        if predicted is None:
+            raise RuntimeError("无法定位隐藏节点，未点击")
+        n = replace(n, projected=predicted)
+    return n
+
+
+class SiteUnknown(RuntimeError):
+    pass
+
+
+EMPTY_SWEEP = 12  # Scheduled workers distinguish a late empty check from a failed sweep.
+
+
+class SweepGroups:
+    """Bind combat slots to this world's actual roll without changing route geometry."""
+
+    def __init__(self, catalog, shared, policy):
+        self.policy = policy
+        self.shared = [(s, form) for s, form in shared if not policy.blocked(s)]
+        self.variants = {
+            (s.world, s.object_id, s.group_id, s.chain[-1]): s
+            for s in catalog.values()
+            if s.conditional and not policy.blocked(s)
+        }
+        self.ignored = {}
+
+    def active(self, spot, pet, frame):
+        if not spot.conditional or frame.mode != "play":
+            return spot
+        state = snapshot(spot, frame)
+        if not state or state[0] == spot.group_id:
+            return spot
+        other = self.variants.get((spot.world, spot.object_id, state[0], spot.chain[-1]))
+        if not other or len(state[1]) != other.capacity:
+            return spot
+        if pet is not None:
+            if pet not in other.forms:
+                return spot
+            # Family exclusions already cover the entire object. Per-name
+            # exclusions refer to the slots of each individual composition.
+            if pet not in self.ignored:
+                file = route_book.ignore_file(spot.world, route_book.NAME, pet)
+                self.ignored[pet] = route_book.read_ignored(file)
+            if sweep.member_ids(other, pet) <= self.ignored[pet]:
+                return spot
+        return other
+
+    def at(self, goal, pet, frame):
+        primary = self.active(goal, pet, frame)
+        shared = []
+        for s, form in self.shared:
+            other = self.active(s, form, frame)
+            if not self.policy.blocked(other, pet=goal.pet):
+                shared.append((other, form))
+        if shared and primary.conditional:
+            state = snapshot(primary, frame)
+            if state and primary.group_id != state[0]:
+                # The requested form can be absent while another queued target
+                # is present at this exact object. Never include a stale group.
+                for other, form in shared:
+                    if (
+                        other.world == primary.world
+                        and other.object_id == primary.object_id
+                        and other.group_id == state[0]
+                    ):
+                        return encounter(other, form, shared)
+        return encounter(primary, pet, shared)
+
+    def empty(self, spots, pet, frame):
+        """Only a complete current-world mask can skip a route or transfer segment."""
+        if (
+            not frame
+            or frame.mode != "play"
+            or not frame.groups_ready
+            or frame.scene not in (0, frame.world)
+        ):
+            return False
+        for goal in spots:
+            if goal.world != frame.world:
+                return False
+            stop = self.at(goal, pet, frame)
+            if site_count(stop, frame) != 0 or live_member(stop, frame):
+                return False
+        return bool(spots)
+
+
+def live_member(spot, frame):
+    """An on-site scan can confirm a spawn before the slower group refresh."""
+    if not frame.scanned:
+        return False
+    members = {(p.object_id, p.group_id, p.slot) for p in spot.sites}
+    return any(
+        frame.foes.get(m.entity) in members and math.hypot(frame.x - m.x, frame.z - m.z) <= 35
+        for m in frame.monsters.values()
+    )
+
+
+def confirm_spawn(driver, spot, frame):
+    """Do not land on a cached group bit without a matching local actor."""
+    if live_member(spot, frame):
+        return True
+    scans = set()
+
+    def checked(f):
+        if f.mode != "play" or f.mount < 0:
+            return False
+        if not f.mounted or not site_count(spot, f) or live_member(spot, f):
+            return True
+        if f.scanned:
+            scans.add(f.seq)
+        return len(scans) >= 3
+
+    try:
+        fresh = driver.wait(
+            checked, 2.4, "未读到现场成员", after=frame.seq, timeout_error=SiteUnknown
+        )
+    except SiteUnknown:
+        fresh = None
+    if fresh and fresh.mounted and site_count(spot, fresh) and live_member(spot, fresh):
+        return True
+    log(f"#{spot.object_id} · 未确认本站存活实体（现场扫描 {len(scans)} 次），不按 T，继续下一站")
+    return False
+
+
+def remaining(driver):
+    spot = driver.spot
+    boss = boss_site(spot)
+    # A cached pre-attack mask is not confirmation. Ignore global combat state:
+    # nearby groups can keep the character in combat after this stop is clear.
+    current = driver.wait()
+    if boss:
+        current = wait_boss_hud(driver, current, log)
+
+    # A live, matching actor is enough to resume aiming. Only a fresh group
+    # refresh can prove the opposite, so keep waiting for an empty mask.
+    def present(f):
+        return f.in_battle and live_member(spot, f) and site_count(spot, f)
+
+    if count := present(current):
+        return count
+    baseline = current.seq
+    try:
+        frame = driver.wait(
+            lambda f: (
+                f.mode == "play"
+                and (f.refreshed_after(baseline) or present(f))
+                and site_count(spot, f) is not None
+            ),
+            timeout=30 if boss else 3.5,
+            msg="点位状态暂不可用",
+            timeout_error=SiteUnknown,
+        )
+    except SiteUnknown:
+        if boss:
+            raise RuntimeError("BOSS 刷新数据长时间未恢复，保留现场，不跳站")
+        return None
+    return site_count(spot, frame)
+
+
+def delayed_clears(pending, frame):
+    """Reconcile prior fights from later group updates without revisiting them."""
+    confirmed = []
+    for station in pending:
+        if (
+            frame.mode == "play"
+            and frame.world == station.world
+            and frame.groups_ready
+            and site_count(station, frame) == 0
+            and not live_member(station, frame)
+        ):
+            log(f"刷新后确认已清空 #{station.object_id}")
+            confirmed.append(station)
+    for station in confirmed:
+        pending.remove(station)
+    return len(confirmed)
+
+
+def wait_landing(driver, first):
+    # OnMount clears at T, long before a high-altitude fall ends.
+    anchor = first
+
+    def stable(f):
+        nonlocal anchor
+        if f.mode != "play" or f.mount != 0 or f.motion_ms is None:
+            return False
+        if anchor.motion_ms is None or abs(f.y - anchor.y) > 0.12:
+            anchor = f
+            return False
+        return f.motion_ms - anchor.motion_ms >= 155
+
+    return driver.wait(stable, timeout=10, msg="下坐骑后未确认落地", timeout_error=RetrySegment)
+
+
+# Measured landings below the canopy/rock shelf. A vertical drop directly
+# over the spawn can leave the player on a different floor.
+LOWER_APPROACH = {
+    (100, 4500241): XYZ(436.3, 101.4, -251.8),
+    (100, 6101224): XYZ(-563, 133, 138),
+    (100, 6101225): XYZ(-563, 133, 138),
+    (100, 6101064): XYZ(110, 143, -289),
+}
+
+
+def leave_canopy(mover, spot, f, zones):
+    """Walk off a canopy only toward a verified nearby member on the lower floor."""
+    from boss_avoid import crosses
+
+    if not f.scanned:
+        f = mover.d.wait(lambda v: v.mode == "play" and v.scanned and v.mount >= 0)
+    if f.in_battle or f.mount != 0 or not live_member(spot, f):
+        return f
+    members = {(p.object_id, p.group_id, p.slot) for p in spot.sites}
+    actors = [
+        m
+        for m in f.monsters.values()
+        if f.foes.get(m.entity) in members and math.hypot(m.x - f.x, m.z - f.z) <= 15
+    ]
+    if not actors or any(f.y - m.y < 5 or f.y - m.y > 20 for m in actors):
+        return f
+    start = f
+    mob = max(actors, key=lambda m: math.hypot(m.x - f.x, m.z - f.z))
+    dx, dz = mob.x - f.x, mob.z - f.z
+    length = math.hypot(dx, dz)
+    if length < 0.3:
+        return f
+    log(f"疑似落在树冠或上层 · 目标低 {f.y - mob.y:.1f} m · 朝现场成员步行离开")
+    try:
+        for angle in (0, math.pi / 2, -math.pi / 2):
+            c, s = math.cos(angle), math.sin(angle)
+            edge = XYZ(
+                start.x + 10 * (c * dx - s * dz) / length,
+                mob.y,
+                start.z + 10 * (s * dx + c * dz) / length,
+            )
+            if any(crosses(f, edge, z) or crosses(edge, spot, z) for z in zones):
+                continue
+            end = time.monotonic() + 2.5
+            while time.monotonic() < end and math.hypot(f.x - edge.x, f.z - edge.z) > 1.5:
+                if f.mount != 0 or f.in_battle or not site_count(spot, f) or spot.dist(f) > 15:
+                    return f
+                if any(crosses(f, edge, z) for z in zones):
+                    break
+                mover.keys(toward(f, edge))
+                f = mover.next(f)
+                if start.y - f.y > 0.65:
+                    mover.keys()
+                    if f.motion_ms is not None:
+                        f = wait_landing(mover.d, f)
+                    log(
+                        f"复核脚下高度 · 已下降 {start.y - f.y:.1f} m · 距点位 {spot.dist(f):.1f} m"
+                    )
+                    if f.y - mob.y <= 3 or f.in_battle:
+                        return f
+                    start = f
+                    break
+            mover.keys()
+        return f
+    finally:
+        mover.keys()
+
+
+def lower_approach(mover, spot, f, avoid):
+    """After a wrong-floor landing, approach the spawn under the overhang."""
+    from boss_avoid import crosses, zones_for
+
+    entry = LOWER_APPROACH.get((spot.world, spot.object_id))
+    if (
+        f.in_battle
+        or f.mount != 0
+        or spot.y is None
+        or f.y - spot.y < 7
+        or spot.dist(f) > 12
+        or not site_count(spot, f)
+    ):
+        return f
+    zones = zones_for(spot.world) if avoid else ()
+    if not entry:
+        return leave_canopy(mover, spot, f, zones)
+    if any(crosses(f, entry, z) or crosses(entry, spot, z) for z in zones):
+        log("下层入口落入 BOSS 范围，放弃绕行")
+        return f
+    log(f"落在上层 · 高差 {f.y - spot.y:.1f} m · 经已测落点从地面接近 #{spot.object_id}")
+    try:
+        try:
+            f = mover.approach(f, entry, keep_mount=True)
+        except MountUnavailable:
+            f = mover.restart_leg(entry)
+        if f.mounted:
+            f = mover.dismount()
+            if f.mount != 0:
+                return f
+            if f.motion_ms is not None:
+                f = wait_landing(mover.d, f)
+        log(f"下层落点 · X {f.x:.1f} Y {f.y:.1f} Z {f.z:.1f}")
+        end = time.monotonic() + 18
+        best = math.inf
+        progress = time.monotonic()
+        while f.mount == 0 and not f.in_battle and site_count(spot, f):
+            now = time.monotonic()
+            dist = spot.dist(f)
+            if dist <= 5 or f.y - spot.y > 10 or now >= end:
+                break
+            if dist < best - 0.6:
+                best, progress = dist, now
+            elif now - progress > 1.3:
+                break
+            if any(crosses(f, spot, z) for z in zones):
+                break
+            mover.keys(toward(f, spot))
+            f = mover.next(f)
+        log(f"下层接近结束 · 剩余 {spot.dist(f):.1f} m · 高差 {f.y - spot.y:+.1f} m")
+        return f
+    finally:
+        mover.keys()
+
+
+class RouteCapture:
+    """Pause one travel segment for a nearby special, then return to that segment."""
+
+    def __init__(self, policy, completed, reserved=()):
+        self.policy = policy
+        self.completed = completed
+        self.reserved = reserved
+
+    def move(self, driver, f, point, *, battle_check=None):
+        mover = Travel(driver, log, transit=True)
+        mover.battle_check = battle_check
+        path = None
+        try:
+            if self.policy.avoid:
+                mover.zones = zones_for(f.world, driver.spot.pet if self.policy.include else None)
+                path = safe_route.flight(
+                    f,
+                    [f, point],
+                    f.world,
+                    False,
+                    pet=driver.spot.pet if self.policy.include else None,
+                )
+                if path:
+                    return mover.replay(path, f)
+            return mover.approach(f, point, keep_mount=True)
+        except MountUnavailable:
+            return mover.restart_leg(point, path)
+        finally:
+            mover.keys()
+
+    def __call__(self, mover, f):
+        candidates = list(field_specials(f, self.completed, self.reserved))
+        if not candidates:
+            return None
+        mover.keys()
+        driver = mover.d
+        start = time.monotonic()
+        checkpoint = XYZ(f.x, f.y, f.z)
+        mob, identity = min(candidates, key=lambda p: checkpoint.distance(p[0]))
+        log(
+            f"途中发现{catch_rules.target_name((catch_rules.family(mob.pet), identity[1]))} · 暂停赶路"
+        )
+        with Catcher(
+            driver, catch_rules.SPECIAL_TARGETS, log, transit=True, completed=self.completed,
+            reserved=self.reserved,
+        ) as catcher:
+            for actor, token in candidates:
+                if catcher.specials.setdefault(actor.entity, token) != token:
+                    raise RuntimeError("途中特殊奇波身份已变化，暂停扫荡")
+            current, scan = catcher.sample()
+            if not catch_rules.best_card(scan.stock):
+                raise RuntimeError("常规星结卡已用完，已暂停扫荡，不使用幻彩卡")
+            target = scan.targets.get(mob.entity)
+            if target:
+                mob = target
+            # On foot the capture loop owns the approach, including defensive inputs.
+            if current.mounted and math.dist(
+                (mob.x, mob.y, mob.z), (current.x, current.y, current.z)
+            ) > CATCH_RANGE:
+                self.move(driver, current, XYZ(mob.x, mob.y, mob.z))
+            landed = mover.dismount(capture=True)
+            if landed.motion_ms is not None:
+                wait_landing(driver, landed)
+            if not catcher.run(None) or catcher.specials:
+                raise RuntimeError("未确认途中目标全部捕获，已暂停扫荡")
+        log("途中目标已确认捕获，接回原扫荡路径")
+        current = driver.wait(lambda a: a.mode == "play" and a.forward and a.mount >= 0)
+        if current.mount == 0 and current.in_battle:
+            current = mover.finish_battle(current)
+        if checkpoint.distance(current) > 4:
+            current = self.move(driver, current, checkpoint, battle_check=mover.battle_check)
+        # The interrupted leg retains its own timeout and route position.
+        driver.deadline += time.monotonic() - start
+        return current
+
+
+def rainbow_monitor(options, completed, reserved=()):
+    """Only pause for live pure shinies covered by an enabled rainbow rule."""
+    protected = {key for key, rule in options.items() if rule.requires_rainbow(key[1])}
+    if not protected:
+        return None
+
+    def check(mover, frame):
+        if frame.cards.get(catch_rules.RAINBOW) != 0:
+            return
+        for mob, identity in field_specials(frame, completed, reserved):
+            key = catch_rules.family(mob.pet), identity[1]
+            if key in protected:
+                mover.keys()
+                raise RainbowEmpty(key)
+
+    return check
+
+
+def spread_out(spot):
+    return any(p.exact and p.dist(spot) > LOCK_RANGE for p in spot.sites)
+
+
+def member_positions(spot, frame):
+    positions = {frame.foes[k]: m for k, m in frame.monsters.items() if k in frame.foes}
+    members = []
+    for p in spot.sites:
+        m = positions.get((p.object_id, p.group_id, p.slot))
+        if m and m.pet == p.pet and spot.dist(m) <= 75:
+            p = replace(p, x=m.x, y=m.y, z=m.z)
+        members.append(p)
+    return members
+
+
+def station_parts(spot, frame, options):
+    """Visit widely separated live members without adding catalogue stops."""
+    if not spread_out(spot) or any(not p.exact or p.y is None for p in spot.sites):
+        return [spot]
+    live = [p for p in member_positions(spot, frame) if alive(p, frame)]
+    if not live or any(alive(p, frame) is None for p in spot.sites):
+        return [spot]
+    origin = frame
+    parts = []
+
+    def rank(p):
+        codes = frame.rarities.get(p.object_id, "")
+        code = codes[p.slot : p.slot + 1]
+        rarity = int(code) if code.isdigit() else None
+        wanted = (catch_rules.family(p.pet), rarity) in options
+        return not wanted, not (wanted and rarity), p.dist(origin)
+
+    while live:
+        anchor = min(live, key=rank)
+        members = tuple(
+            p for p in live if p.dist(anchor) <= LOCK_RANGE and abs(p.y - anchor.y) <= 5
+        )
+        parts.append(replace(spot, x=anchor.x, y=anchor.y, z=anchor.z, members=members))
+        live = [p for p in live if p not in members]
+        origin = anchor
+    return parts
+
+
+def fight_site(driver, steps, catcher=None, *, progress=None):
+    spot = driver.spot
+    boss = boss_site(spot)
+    arena = catcher.arena if boss and catcher else ArenaReturn(spot)
+    best = len(spot.sites) + 1
+    stalled = 0
+    lock_failures = 0
+    need_approach = False
+    if progress is None:
+        progress = RotationProgress()
+    while True:
+        if catcher and catcher.run(steps):
+            count = remaining(driver)
+            if count == 0:
+                log(f"捕捉结束 · 本站已清空 · #{spot.object_id}")
+                return True
+            if count is None:
+                log("捕捉后本站状态未知，跳过战斗")
+                return False
+        battle = Battle(driver, log, steps)
+        battle.arena = arena
+        battle.progress = progress
+        damage_before = progress.damage_events
+        if catcher:
+            battle.protect = catcher.check_battle
+        # A fresh site scan must not turn a failed approach into a blind click.
+        battle.need_approach = need_approach
+        try:
+            battle.run()
+        except CapturePending:
+            log("发现捕捉目标或数据更新，暂停战斗复核")
+            continue
+        need_approach = battle.need_approach
+        if battle.missing is True and not boss:
+            log("现场没有可锁定的本站成员，未确认清空，继续下一处")
+            return False
+        count = 0 if battle.cleared is True and not boss else remaining(driver)
+        if count == 0:
+            log(f"本站任务目标已清空 · #{spot.object_id} · 0/{len(spot.sites)}")
+            return True
+        if count is None:
+            log("无法确认本站目标数量，跳过本站，不计入清理")
+            return False
+        if boss:
+            # Phase changes can temporarily hide the actor and clear the lock.
+            # Only a refreshed empty spawn mask completes a boss station.
+            if battle.missing or battle.lock_failed or battle.lock_out_of_reach:
+                driver.pause(0.12)
+            continue
+        if battle.lock_failed is True:
+            lock_failures += 1
+            if lock_failures >= 5:
+                log("现场有目标但连续五次未能正确锁定，保留未清理状态")
+                return False
+            log(f"本站仍有 {count} 只目标，重新瞄准 · 锁定重试 {lock_failures}/5")
+            continue
+        lock_failures = 0
+        if count < best or progress.damage_events > damage_before:
+            best, stalled = count, 0
+        else:
+            stalled += 1
+        if stalled >= 2:
+            if battle.lock_out_of_reach is True:
+                raise RetrySegment(f"本站仍有 {count} 只目标，锁定后无法进入攻击范围")
+            log(f"本站仍有 {count} 只目标，多次补战无进展，跳过本站，不计入清理")
+            return False
+        log(f"本站仍有 {count}/{len(spot.sites)} 只目标，重新锁定补战")
+
+
+def finish_combat(driver, plan, options, completed, frame, *, chest=False, reserved=(),
+                  progress=None):
+    """Finish threats and nearby task members before mounting again."""
+    original = driver.spot
+    boss = not chest and boss_site(original)
+    arena = ArenaReturn(original if boss else None)
+    quiet = 0
+    attempts_by_enemy = {}
+    if progress is None:
+        progress = RotationProgress(opened=True)
+    choose = partial(active_attacker, spot=original, chest=chest)
+    missing_since = None
+    driver.deadline = time.monotonic() + 180
+    try:
+        while True:
+            driver.guard()
+            if boss and frame.world == original.world:
+                frame = wait_boss_hud(driver, frame, log)
+            if frame.world != original.world or frame.mode != "play":
+                raise CombatStalled("已经离开交战地图或大世界")
+            if frame.mount != 0:
+                if boss:
+                    return frame
+                raise RetrySegment("交战时骑乘状态变化，无法继续接敌")
+            quiet = quiet + 1 if frame.in_battle is False else 0
+            if quiet >= 2:
+                if frame.locked:
+                    driver.release_lock()
+                prepared = driver.prepare_opener(plan, frame, confirmed_idle=True)
+                if prepared.in_battle is True:
+                    frame = prepared
+                    quiet = 0
+                    progress = RotationProgress(opened=True)
+                    continue
+                log("已确认脱战，继续原扫荡路线")
+                return prepared
+            target = choose(frame)
+            if target:
+                missing_since = None
+                entity, driver.spot = target
+                boss = boss or boss_site(driver.spot)
+                if boss and not arena.zone:
+                    arena = ArenaReturn(driver.spot)
+                attempts = attempts_by_enemy.get(entity, 0) + 1
+                attempts_by_enemy[entity] = attempts
+                if attempts > 3 and not boss:
+                    raise RetrySegment(f"交战目标 #{entity} 三次无法接近或攻击")
+                unaware = entity not in frame.attackers
+                kind = "本站存活目标" if unaware else "交战敌人"
+                log(f"继续战斗 · {kind} #{entity} · 距离 {driver.spot.dist(frame):.1f} m")
+                with (
+                    Catcher(driver, options, log, completed=completed, monitor=True, reserved=reserved)
+                    if options
+                    else nullcontext()
+                ) as catcher:
+                    if catcher and boss:
+                        catcher.arena = arena
+                    if not catcher or not catcher.run(plan):
+                        battle = Battle(driver, log, plan)
+                        battle.arena = arena
+                        battle.boss_station = boss
+                        battle.sweep_station = None if chest else original
+                        battle.attacker = entity
+                        battle.attacker_choice = choose
+                        battle.unaware = unaware
+                        battle.need_approach = (
+                            attempts > 1 and driver.spot.dist(frame) > OPENING_RANGE
+                        )
+                        battle.progress = progress
+                        damage_before = progress.damage_events
+                        if catcher:
+                            battle.protect = catcher.check_battle
+                        try:
+                            battle.run()
+                        except CapturePending:
+                            catcher.run(plan)
+                        if progress.damage_events > damage_before:
+                            attempts_by_enemy.pop(entity, None)
+                driver.deadline = time.monotonic() + 180
+            elif boss and frame.in_battle and site_count(original, frame) != 0:
+                if missing_since is None:
+                    missing_since = time.monotonic()
+                    log("BOSS 暂时不可选中，留在场内等待下一阶段")
+                elif time.monotonic() - missing_since > 30 and frame.mount_controls is True:
+                    return frame
+            elif not chest and frame.scanned and frame.in_battle is True:
+                if frame.locked:
+                    driver.release_lock()
+                log("现场已无交战目标，按敌人脱战处理，继续前往下一处")
+                return frame
+            elif not quiet:
+                # Position frames can keep arriving without an enemy scan.
+                # A chest cannot be opened while the combat flag is active.
+                now = time.monotonic()
+                if missing_since is None:
+                    missing_since = now
+                    log("野生宝箱 · 等待确认交战敌人，暂停拾取" if chest else "等待更新交战目标")
+                elif now - missing_since >= 3 and not boss:
+                    raise RetrySegment("持续 3 秒无法确认交战敌人")
+            frame = driver.wait(after=frame.seq, timeout=1.2, msg="战斗状态更新中断")
+    finally:
+        driver.spot = original
+        driver.deadline = time.monotonic() + 180
+
+
+@contextmanager
+def sweep_session(driver, from_menu=False, *, pause_only=False, scheduled=False, pause_on_finish=True):
+    """Handle the menu only after the sweep has released keys and closed G."""
+    from world_map import MapLabels
+
+    def change(before, after):
+        labels = MapLabels()
+        try:
+            labels.start()
+            if before == "pageMainMenu" and labels.wait_page(driver, "pageGetPet", timeout=0.75):
+                # A prior capture may still be displaying its acquisition card.
+                # Use the same guarded dismissal as a capture in progress.
+                with Catcher(driver, catch_rules.active(catch_rules.load()), log) as catcher:
+                    f, scan = catcher.sample()
+                    if scan.result is None:
+                        return False
+                    catcher.dismiss_result(f, scan)
+                return labels.wait_page(driver, after)
+            if not labels.wait_page(driver, before):
+                return False
+            driver.key(wc.VK_ESCAPE)
+            return labels.wait_page(driver, after)
+        finally:
+            labels.close()
+
+    def pause_game():
+        page = driver.begin_pause()
+        # Only back out of known map layers. Never toggle an open pause menu.
+        for _ in range(3):
+            if page not in ("pageBigMap", "pageWorldAreaMap"):
+                break
+            driver.key(wc.VK_ESCAPE)
+            driver.pause(0.3)
+            page = driver.current_page()
+        if page == "pageMainMenu":
+            return True
+        if page == "pageMainCity":
+            driver.key(wc.VK_ESCAPE)
+            return driver.confirm_pause()
+        # Older connected readers do not report the topmost page.
+        return change("pageMainCity", "pageMainMenu")
+
+    if pause_only:
+        yield
+        if pause_game():
+            log("本轮结束，游戏已暂停" if scheduled else "已停止任务，游戏已暂停")
+        elif scheduled:
+            raise RuntimeError("未确认游戏暂停，任务已停止，请检查游戏画面")
+        else:
+            log("已停止任务，未确认游戏暂停，请检查游戏画面")
+        return
+    driver.skip_finish_pause = False
+    driver.finish_summary = ""
+    try:
+        if from_menu or scheduled:
+            driver.focus_game()
+        resume = from_menu or (scheduled and driver.current_page() == "pageMainMenu")
+        if resume and not change("pageMainMenu", "pageMainCity"):
+            raise RuntimeError("未确认从暂停菜单返回大世界，未开始扫荡")
+        yield
+    except Exception as exc:
+        # Never send another Escape if the first one opened the menu but
+        # confirmation timed out, even on a supervised run from the menu.
+        log(f"{exc}，正在暂停游戏")
+        try:
+            paused = pause_game()
+        except (RuntimeError, OSError, ValueError, pywintypes.error) as error:
+            raise RuntimeError(f"{exc}，未确认游戏暂停 · {error}") from error
+        status = "游戏已暂停" if paused else "未确认游戏暂停，请检查游戏画面"
+        raise RuntimeError(f"{exc}，{status}") from exc
+    else:
+        if from_menu or (pause_on_finish and not scheduled and not driver.skip_finish_pause):
+            driver.release_inputs()
+            if not pause_game():
+                raise RuntimeError("扫荡结束，未确认游戏暂停，请检查游戏画面")
+            summary = driver.finish_summary or "扫荡结束"
+            log("扫荡测试结束，已返回暂停菜单" if from_menu else f"{summary} · 游戏已暂停")
+
+
+class Driver:
+    pausing = False
+    sending_escape = False
+    user_escape = False
+    interrupted = 0
+    focus_pending = False
+    reset_at = None
+    replay_on_reset = False
+    dismissing_reset = False
+
+    def register(self, controls):
+        if not hasattr(self, "_controls"):
+            self._controls = WeakSet()
+        self._controls.add(controls)
+
+    def release_inputs(self):
+        for controls in list(getattr(self, "_controls", ())):
+            controls.clear()
+        self.interrupted += 1
+
+    def __init__(self, spot):
+        self.spot = spot
+        self.pid = game_pid()
+        from game_connection import game_window
+
+        self.h = game_window(self.pid)
+        if not self.h or win32process.GetWindowThreadProcessId(self.h)[1] != self.pid:
+            raise RuntimeError("游戏窗口和 Lua 会话不匹配")
+        self.deadline = time.monotonic() + 95
+        if any(flag in sys.argv for flag in ("--sweep", "--chests", "--resume")):
+            now = datetime.now()
+            started = (datetime.fromtimestamp(float(sys.argv[sys.argv.index("--task-started") + 1]))
+                       if "--task-started" in sys.argv else now)
+            boundary = now.replace(hour=4, minute=0, second=0, microsecond=0)
+            self.reset_at = boundary + timedelta(seconds=3)
+            self.reset_marker = DATA / "routes" / "monthly-popup.date"
+            self.reset_started = started
+            if now >= boundary and (
+                self.reset_marker.is_file() and self.reset_marker.read_text("utf8").strip() == str(now.date())
+            ):
+                self.reset_at += timedelta(days=1)
+            self.reset_poll = 0.0
+        api.GetAsyncKeyState(wc.VK_ESCAPE)  # Discard the press from before this run.
+
+    def check_daily_popup(self):
+        if (self.reset_at is None or self.pausing or self.sending_escape
+                or self.dismissing_reset or time.monotonic() < self.reset_poll):
+            return False
+        self.reset_poll = time.monotonic() + 0.35
+        now = datetime.now()
+        if now < self.reset_at:
+            return False
+        if now.date() > self.reset_at.date():
+            self.reset_at = now.replace(hour=4, minute=0, second=3, microsecond=0)
+            if now < self.reset_at:
+                return False
+        try:
+            f = read()
+        except (ValueError, OSError, ReaderStopped):
+            return False
+        page = (f.top_page or "").lower()
+        # Never click a map marker, capture result or a paused menu. A new
+        # worker launched later in the day requires a monthly-card page.
+        if (f.mode == "map" or page in ("pagebigmap", "pageworldareamap", "pagemainmenu", "pagegetpet")
+                or f.world not in WORLDS or not f.width or not f.height):
+            return False
+        monthly = "month" in page or "月卡" in page
+        if not monthly and self.reset_started > self.reset_at:
+            self.reset_poll = time.monotonic() + 2
+            return False
+        if not monthly and now - self.reset_at > timedelta(minutes=5) and "--resume" not in sys.argv:
+            self.reset_poll = time.monotonic() + 2
+            return False
+        if not monthly and now - self.reset_at > timedelta(minutes=5) and page in ("", "pagemaincity"):
+            return False
+        if not monthly and (f.capture_active or (not page and f.mode != "play")):
+            return False
+        self.focus_pending = False
+        self.dismissing_reset = True
+        self.release_inputs()
+        self.deadline = max(self.deadline, time.monotonic() + 45)
+        try:
+            log(f"凌晨 4 点月卡处理 · 当前页面 {f.top_page} · 连点游戏窗口中心")
+            for index in range(3):
+                if index:
+                    self.pause(0.5)
+                    try:
+                        latest = read()
+                    except (OSError, ValueError, ReaderStopped):
+                        break
+                    if (latest.world != f.world or latest.mode == "map" or latest.capture_active
+                            or latest.top_page in ("pageMainMenu", "pageBigMap", "pageWorldAreaMap", "pageGetPet")
+                            or (latest.top_page != f.top_page
+                                and "month" not in latest.top_page.lower() and "月卡" not in latest.top_page)):
+                        break
+                    f = latest
+                self.click(f, (f.width / 2, f.height / 2))
+                log(f"月卡处理 · 已点击窗口中心 {index + 1}/3")
+            log("中心点击结束，等待 5 秒后按两次 Esc")
+            self.pause(5.0)
+            for _ in range(2):
+                self.key(wc.VK_ESCAPE)
+                self.pause(0.8)
+            current = self.wait(
+                lambda v: v.top_page == "pageMainMenu" or (
+                    v.mode == "play" and v.top_page in ("", "pageMainCity")
+                ),
+                timeout=8, after=f.seq, any_world=True, msg="月卡处理后未确认返回游戏",
+            )
+            if current.top_page == "pageMainMenu":
+                # One Esc may have closed an overlay instead of toggling pause.
+                log("检测到仍在暂停菜单，恢复游戏")
+                self.key(wc.VK_ESCAPE)
+                self.wait(lambda v: v.mode == "play" and v.top_page == "pageMainCity",
+                          timeout=8, after=current.seq, any_world=True, msg="月卡处理后未能解除暂停")
+            self.reset_marker.parent.mkdir(parents=True, exist_ok=True)
+            self.reset_marker.write_text(str(now.date()), encoding="utf8")
+            self.reset_at = now.replace(hour=4, minute=0, second=3, microsecond=0) + timedelta(days=1)
+            log("月卡处理完成，已确认返回大世界")
+        finally:
+            self.dismissing_reset = False
+        if self.replay_on_reset:
+            raise DailyReplay()
+        return True
+
+    def current_page(self):
+        self.guard()
+        try:
+            f = read()
+            if f.top_page == "pageMainCity" and f.capture_active:
+                return "capture"
+            return f.top_page
+        except (OSError, ValueError):
+            return ""
+
+    def begin_pause(self):
+        # Movement and combat have unwound. Esc and the cancellation flag must
+        # not prevent this final menu action, even after a navigation timeout.
+        self.pausing = True
+        self.deadline = time.monotonic() + 12
+        if win32process.GetWindowThreadProcessId(self.h)[1] != self.pid:
+            raise RuntimeError("游戏窗口已变化")
+        if gui.GetForegroundWindow() != self.h:
+            if self.focus_pending:
+                raise RuntimeError("游戏仍在后台，不向其他窗口发送 Esc")
+            if gui.IsIconic(self.h):
+                gui.ShowWindow(self.h, wc.SW_RESTORE)
+            gui.SetForegroundWindow(self.h)
+            time.sleep(0.12)
+        self.guard()
+        # If the user pressed Esc, give that menu transition time to arrive.
+        if self.user_escape or api.GetAsyncKeyState(wc.VK_ESCAPE) & 0x8000:
+            self.pause(0.5)
+        page = self.current_page()
+        if page == "capture":
+            self.key(ord("G"))
+            self.pause(0.25)
+            page = self.current_page()
+        return page
+
+    def confirm_pause(self):
+        end = time.monotonic() + 10
+        while time.monotonic() < end:
+            self.pause(0.06)
+            if self.current_page() == "pageMainMenu":
+                return True
+        return False
+
+    def check_stop(self):
+        if not self.pausing:
+            if not self.sending_escape and api.GetAsyncKeyState(wc.VK_ESCAPE) & 0x8001:
+                self.user_escape = True
+                raise RuntimeError("Esc · 用户已停止")
+            if CANCEL.exists():
+                raise RuntimeError("用户已停止")
+
+    def guard(self, focus=True):
+        self.check_stop()
+        if time.monotonic() > self.deadline:
+            raise RuntimeError("操作超时")
+        if not focus:
+            return
+        if win32process.GetWindowThreadProcessId(self.h)[1] != self.pid:
+            raise RuntimeError("游戏窗口已变化")
+        if gui.GetForegroundWindow() == self.h:
+            self.check_daily_popup()
+            return
+        if self.pausing:
+            raise RuntimeError("游戏失去焦点，已停止输入")
+        self.focus_pending = True
+        self.release_inputs()
+        start = time.monotonic()
+        log(f"游戏暂时失焦，已松键，等待前台及数据恢复（最多 {RECOVERY_SECONDS} 秒）")
+        first = None
+        while time.monotonic() - start < RECOVERY_SECONDS:
+            time.sleep(0.08)
+            self.check_stop()
+            if win32process.GetWindowThreadProcessId(self.h)[1] != self.pid:
+                raise RuntimeError("游戏窗口已变化")
+            if gui.GetForegroundWindow() != self.h:
+                first = None
+                continue
+            try:
+                frame = read()
+            except (OSError, ValueError):
+                continue
+            if self.check_daily_popup():
+                self.focus_pending = False
+                return
+            if frame.mode == "busy":
+                continue
+            if frame.top_page == "pageMainMenu":
+                raise RuntimeError("游戏已进入暂停菜单")
+            if (
+                frame.mode == "play"
+                and self.spot is not None
+                and frame.world not in (self.spot.world, getattr(self, "map_origin", None))
+            ):
+                raise RuntimeError("恢复前台后所在地图发生变化，停止输入")
+            if first is not None and first != frame.seq and gui.GetForegroundWindow() == self.h:
+                self.focus_pending = False
+                elapsed = time.monotonic() - start
+                self.deadline += elapsed
+                log(f"前台和数据已恢复 · 等待 {elapsed:.1f} 秒，重新核对状态")
+                return
+            first = frame.seq
+        raise RuntimeError("等待游戏前台及数据恢复超时")
+
+    def pause(self, seconds):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            self.guard()
+            time.sleep(0.02)
+
+    def wait(
+        self,
+        predicate=lambda f: True,
+        timeout=4,
+        msg="没有收到有效地图数据",
+        after=-1,
+        focus=True,
+        timeout_error=RuntimeError,
+        any_world=False,
+    ):
+        start = time.monotonic()
+        end = start + timeout
+        stalled = False
+        stopped = False
+        while True:
+            before = time.monotonic()
+            self.guard(focus)
+            elapsed = time.monotonic() - before
+            if elapsed > 0.1:
+                end += elapsed
+                start += elapsed
+            try:
+                f = read()
+            except ReaderStopped:
+                stopped = True
+                f = None
+            except (OSError, ValueError):
+                f = None
+            now = time.monotonic()
+            if (
+                f is not None
+                and not any_world
+                and f.world != getattr(self, "map_origin", self.spot.world)
+            ):
+                raise RuntimeError("角色所在地图发生变化，已停止输入")
+            if f is not None and f.seq != after:
+                if stalled:
+                    self.deadline += now - start
+                    end += now - start
+                    log(f"坐标数据已恢复 · 等待 {now - start:.1f} 秒")
+                    stalled = stopped = False
+                start = now
+                if predicate(f):
+                    return f
+            elif not self.pausing and (stopped or now - start >= 0.35):
+                if not stalled:
+                    self.release_inputs()
+                    reason = "Lua 读取模块已停止" if stopped else "坐标更新延迟"
+                    log(f"{reason}，已松键，等待恢复（最多 {RECOVERY_SECONDS} 秒）")
+                    stalled = True
+                if now - start >= RECOVERY_SECONDS:
+                    raise timeout_error(msg)
+            if not stalled and now >= end:
+                break
+            time.sleep(0.06)
+        raise timeout_error(msg)
+
+    def prepare_opener(self, plan, frame, *, confirmed_idle=False):
+        """Select the first action's role while idle. Combat still verifies it before casting."""
+        if not confirmed_idle and frame.in_battle is False:
+            frame = self.wait(after=frame.seq, timeout=1.2, msg="离站战斗状态更新中断")
+        role = rotation.opener(plan, frame)
+        if role is None:
+            return frame
+        name = rotation.name(role)
+        end = time.monotonic() + 2.6
+        retry_at = 0
+        sent = 0
+        confirmed = None
+        while time.monotonic() < end:
+            if frame.in_battle is not False or frame.mode != "play" or frame.mount != 0:
+                return frame
+            target = rotation.roster(frame).get(role)
+            if not target or frame.capture_active or frame.top_page not in ("", "pageMainCity"):
+                return frame
+            hero = rotation.active(frame)
+            if frame.current == target.entity and not hero.switching:
+                if not sent or confirmed == frame.current:
+                    if sent:
+                        log(f"已确认起手角色 · {target.slot} 号 {name}")
+                    return frame
+                confirmed = frame.current
+            else:
+                confirmed = None
+                if not hero.switching and not target.switching and time.monotonic() >= retry_at:
+                    sent += 1
+                    log(f"脱战预切 · {target.slot} 号 {name} · 第 {sent} 次")
+                    self.key(ord(str(target.slot)))
+                    retry_at = time.monotonic() + SWITCH_RETRY
+            frame = self.wait(after=frame.seq, timeout=1.2, msg="脱战切人时角色数据中断")
+        log(f"预切 {name} 尚未确认，下次出招前继续核对")
+        return frame
+
+    def release_lock(self):
+        controls = Inputs(self)
+        controls.press("middle")
+        try:
+            self.pause(0.075)
+        finally:
+            controls.release("middle")
+
+    def turn(self, dx):
+        self.guard()
+        api.mouse_event(wc.MOUSEEVENTF_MOVE, dx, 0, 0)
+
+    def key(self, code):
+        self.guard()
+        controls = Inputs(self)
+        self.sending_escape = code == wc.VK_ESCAPE
+        try:
+            controls.press(code)
+            try:
+                self.pause(0.105)
+            finally:
+                controls.clear()
+        finally:
+            if self.sending_escape:
+                self.sending_escape = False
+                api.GetAsyncKeyState(wc.VK_ESCAPE)  # Consume the map/menu press.
+
+    def move(self, f, x, y):
+        self.guard()
+        _, _, w, h = gui.GetClientRect(self.h)
+        if min(f.width, f.height, w, h) <= 0 or abs(w / h - f.width / f.height) > 0.04:
+            raise RuntimeError("游戏视口比例发生变化")
+        pt = gui.ClientToScreen(self.h, (round(x * w / f.width), round(y * h / f.height)))
+        if not (0 < x < f.width and 0 < y < f.height) or gui.WindowFromPoint(pt) != self.h:
+            raise RuntimeError("目标被其他窗口遮挡或在屏幕外")
+        api.SetCursorPos(pt)
+
+    def click(self, f, point):
+        self.move(f, *point)
+        self.pause(0.12)
+        self.move(f, *point)
+        controls = Inputs(self)
+        controls.press("left")
+        try:
+            self.pause(0.09)
+        finally:
+            controls.clear()
+
+    def drag(self, f, dx, dy, previous=None):
+        for scale in (1, 0.7, 0.45):
+            vx, vy = round(dx * scale), round(dy * scale)
+            start = drag_start(f, vx, vy, previous)
+            if start:
+                break
+        else:
+            raise RuntimeError("地图图标过密，未找到可拖动的空白位置")
+        x, y = start
+        retry = previous is not None
+        self.move(f, x, y)
+        self.pause(0.12 if retry else 0.07)
+        controls = Inputs(self)
+        controls.press("left")
+        try:
+            self.pause(0.32 if retry else 0.14)
+            steps = max(14, min(24, math.ceil(math.hypot(vx, vy) / 48)))
+            for j in range(1, steps + 1):
+                t = 0.5 - 0.5 * math.cos(math.pi * j / steps)
+                self.move(f, x + t * vx, y + t * vy)
+                time.sleep(0.019 if retry else 0.01)
+            self.pause(0.15 if retry else 0.10)
+        finally:
+            controls.clear()
+        self.pause(0.28 if retry else 0.18)
+        return start
+
+    def settled(self, f, s, recorded):
+        prev = None
+        stable = 0
+        for _ in range(12):
+            f = self.wait(after=f.seq)
+            n = candidates(f, s, recorded)
+            pos = n.screen or n.projected
+            stable = stable + 1 if prev and math.dist(prev, pos) <= 4 else 0
+            if stable >= 2:
+                return f
+            prev = pos
+        raise RuntimeError("地图仍在移动，已停止拖拽")
+
+    def zoom(self, f, direction):
+        self.move(f, 0.48 * f.width, 0.45 * f.height)
+        self.pause(0.1)
+        api.mouse_event(wc.MOUSEEVENTF_WHEEL, 0, 0, direction * 120)
+        self.pause(0.55)
+
+    def prepare_segment_retry(self):
+        """Stop route inputs and hand off directly to the map, even in combat."""
+        self.release_inputs()
+        self.deadline = time.monotonic() + 45
+        self.guard()
+        return self.wait(lambda v: v.mode in ("play", "map"))
+
+    def finish_chest_battle(self, plan, frame):
+        if frame.motion_ms is not None and frame.grounded is not True:
+            frame = wait_landing(self, frame)
+        if reason := rotation.blocker(frame, plan):
+            raise RuntimeError(reason)
+        return finish_combat(self, plan, [], set(), frame, chest=True)
+
+    def open_map(self):
+        f = self.wait(lambda f: f.mode != "busy")
+        for attempt in range(3):
+            if f.mode != "play" or f.top_page not in ("", "pageMainCity"):
+                break
+            log("按 M 打开大地图" if not attempt else "确认仍在大世界，重新按 M 打开地图")
+            self.key(ord("M"))
+            try:
+                f = self.wait(
+                    lambda g: g.mode != "play" or g.top_page not in ("", "pageMainCity"),
+                    2.2,
+                    after=f.seq,
+                    timeout_error=SiteUnknown,
+                )
+                break
+            except SiteUnknown:
+                f = self.wait()
+        page = self.wait(
+            lambda g: g.mode == "map" and g.nodes and g.scene in waypoints(),
+            14,
+            "未检测到大地图，请检查 M 键绑定和当前界面",
+            f.seq,
+        )
+        if page.scene != self.spot.world:
+            from world_map import select_world
+
+            if page.detail:
+                self.key(wc.VK_ESCAPE)
+                page = self.wait(lambda g: g.mode == "map" and not g.detail, after=page.seq)
+            log(f"从地图 {page.scene} 切换至 {self.spot.world}")
+            page = select_world(self, page, self.spot.world)
+        return page
+
+    def run_sweep(
+        self,
+        lines,
+        pet,
+        drawing=None,
+        origin=None,
+        transfers=None,
+        family=False,
+        recorded=False,
+        shared=None,
+        system=False,
+        scheduled=False,
+        test_path=False,
+        avoid_boss=False,
+        include_boss=True,
+    ):
+        self.pet = None if family else pet
+        steps = (rotation.load_book().current or rotation.DEFAULT) if test_path else rotation.load()
+        self.mount_mode = steps.mount_mode
+
+        def ready(f):
+            return f.mode == "play" and f.scene in (0, f.world) and (test_path or f.groups_ready)
+
+        f = self.wait(ready, focus=False, msg="请回到大世界并等待刷新数据", any_world=True)
+        catalog = spawn_groups()
+        spots = [located(target(line, catalog), f) for line in lines]
+        policy = Policy(include=include_boss, avoid=avoid_boss)
+        if any(policy.blocked(s) for s in spots):
+            raise ValueError("路径包含被 BOSS 设置禁用的站点，请调整设置或重新规划")
+        extras = [(located(target(line, catalog), f), form) for line, form in shared or ()]
+        groups = SweepGroups(catalog, extras, policy)
+        if not test_path and groups.empty(spots, self.pet, f):
+            self.skip_finish_pause = True
+            log("全部子路径已扫荡完成，跳过本项")
+            return EMPTY_SWEEP
+        if not test_path and (reason := rotation.blocker(f, steps)):
+            raise RuntimeError(reason)
+        world = spots[0].world
+        if f.world not in WORLDS or world not in WORLDS:
+            raise ValueError("当前世界不支持跨图传送")
+        if any(
+            s.world != world or (s.chain[-1] != pet if family else pet not in s.forms)
+            for s in spots
+        ):
+            raise ValueError("扫荡路径与当前世界或奇波不匹配")
+        if system and (recorded or drawing != lines):
+            raise ValueError("默认路径与站点不匹配")
+        path = lines if drawing is None else drawing
+        # A roaming species has one active station. Its static Wiki positions
+        # have no altitude, and the source map cannot supply the missing Y.
+        remote_roaming = world != f.world and spots[0].roaming
+        if remote_roaming:
+            if len(lines) != 1 or path != lines:
+                raise ValueError("游荡奇波只能使用已确认的单个站点")
+        else:
+            route = sweep.resolve(path, spots)
+        if transfers is None and drawing is None and not remote_roaming:
+            # Callers without a preview supply an already ordered list of stops.
+            pool = transfer_nodes(world, f.nodes if world == f.world else None)
+            transfers = [
+                leg.node
+                for leg in sweep.plan(
+                    f,
+                    spots,
+                    preview_nodes=pool,
+                    fixed_order=True,
+                    avoid_boss=avoid_boss,
+                    include_boss=include_boss,
+                )
+            ]
+        if transfers is None:
+            transfers = [origin] + [None] * (len(lines) - 1)
+        if (
+            len(transfers) != len(lines)
+            or not transfers[0]
+            or [v for v in path if type(v) is int] != lines
+            or any(i is not None and (type(i) != int or i <= 0 or i in BORDERS) for i in transfers)
+            or (remote_roaming and transfers[0] not in transfer_nodes(world))
+        ):
+            raise ValueError("传送计划与扫荡路径不匹配")
+
+        def transfer_at(index, current):
+            goal, node = spots[index], transfers[index]
+            log(f"第 {index + 1} 站 · {'首领' if node in BOSSES else '节点'}传送 #{node}")
+            landed = self.transfer(goal, current, node)
+            if current.world != world:
+                log(f"已跨图到达{WORLDS[world]}，等待目标地图刷新")
+                current = self.wait(
+                    lambda v: (
+                        ready(v)
+                        and (test_path or v.groups)
+                        and v.world == world
+                        and v.forward
+                        and v.mount >= 0
+                        and (test_path or v.team)
+                    ),
+                    30,
+                    "跨图后角色或刷新状态尚未就绪",
+                )
+            elif landed is not None:
+                current = landed
+            return current
+
+        if remote_roaming:
+            self.spot = spots[0]
+            self.focus_game()
+            self.deadline = time.monotonic() + 180
+            f = transfer_at(0, f)
+            obj = self.spot.object_id
+            if obj not in f.groups or obj not in f.born:
+                try:
+                    f = self.wait(
+                        lambda v: ready(v) and obj in v.groups and obj in v.born,
+                        timeout=5,
+                        timeout_error=SiteUnknown,
+                    )
+                except SiteUnknown:
+                    log("游荡奇波出生位置未确认，跳过本站")
+                    return
+            spots[0] = located(self.spot, f)
+            if spots[0].y is None:
+                log("游荡奇波已不在所选位置，跳过本站")
+                return
+            if policy.blocked(spots[0]):
+                log("绕开其他 BOSS · 游荡奇波出生位置位于绕行范围内，跳过本站")
+                return
+            route = sweep.resolve(path, spots)
+        tracks = {}
+        if recorded:
+            file = sweep.drawing(world, pet, 3 if family else 0)
+            legacy = file.with_name(f"sweep-{world}-{pet}-0.json")
+            saved, tracks, planned = sweep.load_user(
+                file, spots, set(), None if family else legacy, recorded
+            )
+            if not tracks or saved != drawing or planned != transfers:
+                raise ValueError("用户路径已改变，请重新录制")
+        shape = None
+        if system:
+            nodes = transfer_nodes(world, f.nodes if world == f.world else None)
+            origins = {s.line: nodes[n] for s, n in zip(spots, transfers) if n}
+            shape = Shape(world, pet, 3 if family else 0, spots, origins)
+            if shape.error:
+                raise ValueError(shape.error)
+            tracks = {e.knots[-1].line: e for e in shape.edges if shape.changed(e)}
+        if avoid_boss:
+            nodes = transfer_nodes(world)
+            origins = {s.line: nodes[n] for s, n in zip(spots, transfers) if n}
+            legs = safe_route.legs(route, origins, tracks, shape, include_boss=include_boss)
+            samples = {s.line: pts for s, pts in legs}
+            route = spots
+        preview_nodes = transfer_nodes(world, f.nodes if world == f.world else None)
+        preview_origins = {s.line: preview_nodes.get(n) for s, n in zip(spots, transfers) if n}
+        navigation = route_preview.Navigation(
+            log, world, route, preview_origins, shape, tracks,
+            samples=samples if avoid_boss else None, include_boss=include_boss,
+        )
+        strict = STRICT_NAVIGATION.is_file()
+        strict_height = read_strict_height()
+        if strict:
+            log(f"严格导航已开启 · 跟随路径高度，允许上下 {strict_height:g} 米误差")
+        self.spot = route[0]
+        log(f"{'开始测试路径，不战斗、不捕捉' if test_path else '开始扫荡'} · {len(spots)} 处 · Esc 停止")
+        if not remote_roaming:
+            self.focus_game()
+        cleared = visited = skipped = blocked = 0
+        pending_clears = []
+        fought = False
+        completed = set()
+        # Route spawns belong to their own stop, including during opportunistic catches.
+        reserved = frozenset(p.object_id for area in spots for p in area.sites if p.object_id)
+        route_capture = None if test_path else RouteCapture(policy, completed, reserved)
+        skip_until = 0
+        station_cursors = [i for i, point in enumerate(route) if isinstance(point, Spot)]
+
+        def next_leg(index):
+            return next(
+                (i for i in range(index + 1, len(spots)) if transfers[i] is not None),
+                len(spots),
+            )
+
+        def visit(goal, replay_until, *, resume_boss=False):
+            nonlocal visited, skipped, skip_until, f, cleared, fought, arrived
+            self.deadline = time.monotonic() + 180
+            self.guard()
+            if visited < skip_until:
+                visited += int(isinstance(goal, Spot))
+                return
+            recovering = replay_until >= visited
+            if not test_path and isinstance(goal, Spot) and transfers[visited] is not None and not resume_boss:
+                end = next_leg(visited)
+                if visited and not recovering:
+                    f = self.wait(ready)
+                if groups.empty(spots[max(visited, replay_until):end], self.pet, f):
+                    if recovering and f.in_battle:
+                        # The last target may have died while an unrelated enemy
+                        # still holds aggro. Finish the requested escape anyway.
+                        self.spot = goal
+                        f = transfer_at(visited, f)
+                    log(f"第 {visited + 1} 至 {end} 站已清空，跳过本段剩余点位")
+                    skipped += end - max(visited, replay_until)
+                    skip_until = end
+                    visited += 1
+                    return
+            if test_path:
+                monitor = battle_check = None
+            else:
+                rules = catch_rules.load()
+                options = catch_rules.active(rules)
+                monitor = (
+                    route_capture
+                    if getattr(rules, "any_special", False)
+                    else rainbow_monitor(options, completed, reserved)
+                )
+                battle_check = partial(finish_combat, self, steps, options, completed, reserved=reserved)
+            if not isinstance(goal, Spot):
+                # Legacy hand-drawn routes visit each bend as its own goal.
+                first = station_cursors[visited - 1] + 1 if visited else 0
+                navigation.select(f"{spots[visited].line}:{cursor - first + 1}")
+                mover = Travel(self, log, transit=True)
+                mover.strict = strict
+                mover.strict_height = strict_height
+                mover.capture_check = monitor
+                mover.battle_check = battle_check
+                try:
+                    mover.approach(
+                        self.wait(lambda v: ready(v) and v.forward and v.mount >= 0),
+                        goal,
+                        keep_mount=True,
+                    )
+                except MountUnavailable:
+                    mover.restart_leg(goal)
+                finally:
+                    mover.keys()
+                return
+            self.spot = goal
+            navigation.begin(goal.line, passed_bends=cursor > 0 and not isinstance(route[cursor - 1], Spot))
+            node_id = transfers[visited]
+            # A resumed sweep can already be standing on the first live pack.
+            if (
+                not test_path and not recovering and not visited
+                and f.world == world
+                and (spread_out(goal) or (system and goal.dist(f) <= LOCK_RANGE and f.mount == 0))
+                and not f.scanned
+            ):
+                f = self.wait(lambda v: ready(v) and v.scanned, msg="无法核对首站现场成员")
+            on_site = (
+                not test_path and not recovering and visited == 0
+                and f.world == world
+                and (f.in_battle or (system and (spread_out(goal) or live_member(goal, f))))
+                and f.mount == 0
+                and any(
+                    p.dist(f) <= LOCK_RANGE
+                    and p.y is not None
+                    and (
+                        abs(f.y - p.y) <= 5
+                        or (system and live_member(goal, f) and 7 <= f.y - p.y <= 20)
+                    )
+                    for p in (goal, *member_positions(goal, f))
+                )
+                and site_count(goal, f)
+            )
+            if resume_boss:
+                on_site = True
+                log("BOSS 场内恢复 · 原地重新读取点位，不传送")
+            elif on_site:
+                log("已在首站范围内，原地复核目标")
+            elif node_id is not None and (not remote_roaming or recovering):
+                if visited and test_path and not recovering:
+                    f = self.wait(ready)
+                crossing = f.world != world
+                f = transfer_at(visited, f)
+                if not test_path and crossing and groups.empty(spots[visited:end], self.pet, f):
+                    log(f"跨图复核 · 第 {visited + 1} 至 {end} 站已清空，跳过本段移动")
+                    navigation.select("-")
+                    skipped += end - visited
+                    skip_until = end
+                    visited += 1
+                    return
+            self.spot = goal if test_path else groups.at(goal, self.pet, f)
+            visited += 1
+            log(f"{'测试路径' if test_path else '扫荡'} {visited}/{len(spots)} · {self.spot.title}")
+            mover = Travel(self, log, transit=True, after_battle=fought and node_id is None)
+            mover.capture_check = monitor
+            mover.battle_check = battle_check
+            fought = False
+            mover.departure = node_id is not None
+            mover.strict = strict
+            mover.strict_height = strict_height
+            mover.navigation = navigation
+            if avoid_boss:
+                mover.zones = zones_for(world, goal.pet if include_boss else None)
+            if not on_site:
+                path = tracks.get(goal.line)
+                # Keep the original edge until takeoff so its first authored
+                # vertex can be distinguished from the pad's curve samples.
+                if avoid_boss and not (mover.departure and path is not None):
+                    actual = self.wait(
+                        lambda v: ready(v) and v.mount >= 0 and v.forward, timeout=12
+                    )
+                    diversion = safe_route.flight(
+                        actual,
+                        samples[goal.line],
+                        world,
+                        node_id is not None,
+                        pet=goal.pet if include_boss else None,
+                        edited=system and path is not None,
+                    )
+                    if diversion:
+                        log(f"绕开其他 BOSS · 实际位置起算 · {len(diversion.points)} 个引导点")
+                        # A remount failure may turn a continuous leg into a
+                        # transfer. Keep its knots for the new approach.
+                        mover.retry_track = path
+                        path = diversion
+                if path:
+                    mover.run(path)
+                else:
+                    mover.direct_system_leg = system
+                    mover.run()
+            arrived = True
+            navigation.select("-")
+            if test_path or visited <= replay_until:
+                return
+            boss_here = boss_site(goal)
+            f = self.wait(ready, timeout=90 if boss_here else 4)
+            cleared += delayed_clears(pending_clears, f)
+            self.spot = groups.at(goal, self.pet, f)
+            # A cached mask alone can predate arrival. Accept a confirmed live
+            # member immediately, otherwise wait for a fresh group scan.
+            if (goal.conditional or site_count(self.spot, f)) and (
+                f.mount < 0 or not live_member(self.spot, f)
+            ):
+                scan = f.seq
+                f = self.wait(
+                    lambda v, scan=scan: (
+                        ready(v)
+                        and v.mount >= 0
+                        and (v.refreshed_after(scan) or live_member(self.spot, v))
+                    ),
+                    timeout=90 if boss_here else 4,
+                )
+                self.spot = groups.at(goal, self.pet, f)
+            station = self.spot
+            if spread_out(station) and not f.scanned:
+                f = self.wait(lambda v: ready(v) and v.scanned, msg="等待分散成员的位置超时")
+            parts = [station] if boss_here else station_parts(station, f, options)
+            transferring_next = visited < len(spots) and transfers[visited] is not None
+            progress = RotationProgress()
+            complete = True
+            for index, part in enumerate(parts, 1):
+                self.spot = part
+                if part is not station:
+                    f = self.wait(ready)
+                    if site_count(part, f) == 0:
+                        continue
+                    if not f.scanned:
+                        f = self.wait(lambda v: ready(v) and v.scanned)
+                    active = [p for p in member_positions(part, f) if alive(p, f)]
+                    if active:
+                        anchor = min(active, key=lambda p: p.dist(part))
+                        part = replace(
+                            part, x=anchor.x, y=anchor.y, z=anchor.z, members=tuple(active)
+                        )
+                        self.spot = part
+                    if policy.blocked(part, goal.pet):
+                        log("分散成员位于绕行范围，已跳过")
+                        complete = False
+                        continue
+                    if f.locked and not matches(part, f):
+                        self.release_lock()
+                        f = self.wait(ready)
+                    log(
+                        f"群居点成员分散 · 靠近第 {index}/{len(parts)} 组 · 距离 {part.dist(f):.1f} m"
+                    )
+                    mover = Travel(self, log, transit=True, after_battle=fought)
+                    mover.capture_check = monitor
+                    mover.battle_check = battle_check
+                    if not matches(part, f) and (part.dist(f) > 5 or (part.y - f.y) > 5):
+                        local_path = None
+                        if avoid_boss:
+                            mover.zones = zones_for(world, goal.pet if include_boss else None)
+                            local_path = safe_route.flight(
+                                f, [f, part], world, False, pet=goal.pet if include_boss else None
+                            )
+                        if local_path:
+                            mover.run(local_path)
+                        else:
+                            mover.run()
+                        f = self.wait(ready)
+                mover.spot = part
+                mover.confirm_spawn = confirm_spawn
+                with (
+                    Catcher(self, options, log, completed=completed, monitor=True, reserved=reserved)
+                    if options
+                    else nullcontext() as catcher
+                ):
+                    capturing = catcher and catcher.pending()
+                    if not site_count(self.spot, f) and not capturing:
+                        log("未刷新或状态未知，保持骑乘继续")
+                        complete = False
+                        continue
+                    if reason := rotation.blocker(f, steps):
+                        raise RuntimeError(reason)
+                    if f.mounted:
+                        if capturing:
+                            mover.dismount(capture=True)
+                        else:
+                            mover.dismount()
+                        landed = self.wait(ready, timeout=90 if boss_here else 4)
+                        if landed.mount == 0 and landed.motion_ms is not None:
+                            wait_landing(self, landed)
+                    f = self.wait(ready, timeout=90 if boss_here else 4)
+                    if system and not boss_here and not capturing and goal.line not in tracks:
+                        f = lower_approach(mover, self.spot, f, avoid_boss)
+                    if f.mount != 0 or (not site_count(self.spot, f) and not capturing):
+                        log("保持骑乘，未计入清理" if f.mounted else "目标已消失，继续下一处")
+                        complete = False
+                        continue
+                    eligible(f, self.spot)
+                    if part is not station:
+                        # Splitting a spread-out group changes approach points,
+                        # never the set of task members allowed for lock-on.
+                        self.spot = station
+                    complete = fight_site(self, steps, catcher, progress=progress) and complete
+                fought = True
+                f = self.wait(ready, timeout=90 if boss_here else 4)
+                log(f"离站复核 · 战斗状态 {f.in_battle} · 残留锁定 #{f.locked}")
+                if transferring_next and index == len(parts):
+                    continue
+                if f.mount == 0 and f.in_battle is False:
+                    if f.locked:
+                        self.release_lock()
+                    f = self.prepare_opener(steps, f)
+                if f.in_battle and f.mount == 0:
+                    # A nearby aggressor can keep the same fight alive after the
+                    # station clears. Keep its loop cursor until actual disengagement.
+                    mover.battle_check = partial(battle_check, progress=progress)
+                    f = mover.finish_battle(f)
+                elif f.in_battle is None and f.locked:
+                    self.release_lock()
+                if f.in_battle is False and part is not station:
+                    progress = RotationProgress()
+            self.spot = station
+            # A group can vanish on approach while an unrelated enemy attacks.
+            if not transferring_next and f.in_battle and f.mount == 0 and not fought:
+                f = mover.finish_battle(f)
+            if parts[0] is not station or (fought and not complete):
+                # Cleanup can defeat the final member after the main rotation
+                # lost its lock. Only a real zero mask can promote the result.
+                latest = self.wait(ready)
+                verified = site_count(station, latest) == 0 and not live_member(station, latest)
+                if verified and not complete:
+                    log(f"离站复核 · 已确认本站清空 #{station.object_id}")
+                complete = verified
+            if complete:
+                cleared += 1
+            elif fought:
+                pending_clears.append(station)
+
+        # Keep the original transfer, edited edges, recording and intermediate
+        # bends. Rejoin the failed station without fighting completed stops again.
+        cursor = leg_cursor = leg_start = 0
+        replay_until = -1
+        resume_boss = False
+        retries = {}
+        while cursor < len(route):
+            goal = route[cursor]
+            station_index = visited
+            arrived = False
+            if isinstance(goal, Spot) and transfers[visited] is not None:
+                leg_cursor, leg_start = cursor, visited
+            try:
+                self.replay_on_reset = True
+                local_resume, resume_boss = resume_boss, False
+                visit(goal, replay_until, resume_boss=local_resume)
+            except DailyReplay:
+                self.replay_on_reset = False
+                self.release_inputs()
+                self.deadline = time.monotonic() + 180
+                f = self.wait(ready, timeout=30, any_world=True, msg="月卡处理后地图数据未恢复")
+                replay_until = max(replay_until, station_index)
+                cursor, visited = leg_cursor, leg_start
+                fought = False
+                navigation.select("-")
+                log(f"月卡处理后返回本段传送点 #{transfers[leg_start]}，沿原路线重走至第 {replay_until + 1} 站")
+                continue
+            except (RetrySegment, MountUnavailable) as exc:
+                self.replay_on_reset = False
+                if arrived and not test_path and isinstance(goal, Spot) and boss_site(goal):
+                    # Recovery after arrival must never enter the route replay
+                    # branch, which would reopen M even while the boss is alive.
+                    self.release_inputs()
+                    self.deadline = time.monotonic() + 180
+                    log(f"BOSS 场内等待操作恢复，不回传 · {exc}")
+                    self.pause(0.35)
+                    f = self.wait(lambda v: ready(v) and v.mount >= 0, timeout=90)
+                    visited = station_index
+                    resume_boss = True
+                    continue
+                failed = max(replay_until, station_index)
+                attempts = retries.get(failed, 0) + 1
+                retries[failed] = attempts
+                f = self.prepare_segment_retry()
+                if attempts > 2:
+                    # A failed encounter need not strand the rest of its leg.
+                    # If the path itself is blocked, resume at the next transfer
+                    # rather than cutting across terrain or a recorded bend.
+                    resume = failed + 1 if arrived and station_index == failed else next_leg(failed)
+                    blocked += resume - failed
+                    log(f"回传重走两次仍受阻 · {exc} · 跳过第 {failed + 1} 至 {resume} 站，不计入清理")
+                    fought = False
+                    if resume == len(spots):
+                        if f.in_battle:
+                            log("没有可继续的站点，直接传送离开战斗，不再重走")
+                            self.spot = spots[leg_start]
+                            transfer_at(leg_start, f)
+                        visited = resume
+                        break
+                    if transfers[resume] is not None:
+                        cursor, visited, replay_until = station_cursors[resume], resume, -1
+                        continue
+                    failed = resume
+                    log(f"沿原路径接回第 {failed + 1} 站")
+                else:
+                    log(
+                        f"{exc} · 返回本段传送点 #{transfers[leg_start]} "
+                        f"重走至第 {failed + 1} 站 · {attempts}/2"
+                    )
+                cursor, visited, replay_until = leg_cursor, leg_start, failed
+                fought = False
+                continue
+            finally:
+                self.replay_on_reset = False
+            cursor += 1
+        blocked_note = f" · 受阻跳过 {blocked} 处" if blocked else ""
+        if test_path:
+            self.finish_summary = f"路径测试完成 · 经过 {visited - blocked} 处站点{blocked_note}"
+            log(self.finish_summary)
+            return
+        if pending_clears:
+            try:
+                latest = self.wait(
+                    lambda v: (
+                        ready(v)
+                        and v.scanned
+                        and any(site_count(p, v) == 0 for p in pending_clears)
+                    ),
+                    timeout=1.7,
+                    timeout_error=SiteUnknown,
+                )
+            except SiteUnknown:
+                pass
+            else:
+                cleared += delayed_clears(pending_clears, latest)
+        summary = f"扫荡结束 · 经过 {visited - skipped - blocked} 处 · 已清理 {cleared} 处{blocked_note}"
+        self.finish_summary = summary + (f" · 已跳过 {skipped} 处" if skipped else "")
+        log(self.finish_summary)
+        if skipped == len(spots):
+            return EMPTY_SWEEP
+
+    def focus_game(self):
+        try:
+            if gui.IsIconic(self.h):
+                gui.ShowWindow(self.h, wc.SW_RESTORE)
+            gui.SetForegroundWindow(self.h)
+        except (pywintypes.error, OSError, RuntimeError):
+            log("Windows 未允许切换前台，请手动切换到游戏")
+        if gui.GetForegroundWindow() != self.h:
+            log("请在 15 秒内切到游戏窗口")
+            end = time.monotonic() + 15
+            while gui.GetForegroundWindow() != self.h and time.monotonic() < end:
+                self.guard(False)
+                time.sleep(0.1)
+        self.pause(0.6)
+
+    def run_test(
+        self,
+        *,
+        defense_only=False,
+        counter_time=rotation.DEFAULT.counter_time,
+        auto_break=True,
+        break_time=rotation.DEFAULT.break_time,
+    ):
+        first = read()
+        if defense_only:
+            plan = replace(
+                rotation.DEFAULT,
+                defend=True,
+                counter_time=counter_time,
+                auto_break=auto_break,
+                break_time=break_time,
+            )
+            hero = rotation.active(first)
+            if not hero or hero.hp <= 0:
+                raise RuntimeError("请确认当前角色存活并等待 Lua 读取编队")
+        else:
+            if not TEST_PLAN.is_file():
+                raise RuntimeError("未找到测试方案")
+            plan = rotation.load(TEST_PLAN)
+            eligible(first, None)
+            if reason := rotation.blocker(first, plan):
+                raise RuntimeError(reason)
+        if first.mode != "play" or first.mount != 0 or first.world not in waypoints():
+            raise RuntimeError("请在可战斗的大世界下坐骑后测试")
+        self.test_world = first.world
+        self.guard(False)
+        log("正在切换到游戏，Esc 停止测试")
+        self.focus_game()
+        self.guard()
+        battle = Battle(self, log, plan)
+        with sweep_session(self, pause_on_finish=False):
+            if defense_only:
+                battle.run_defense_test()
+            else:
+                battle.run()
+
+    def transfer(self, s, first, recorded=None):
+        self.release_inputs()
+        if first.in_battle:
+            log("战斗中直接打开地图传送")
+        self.map_origin = first.world
+        try:
+            return self.transfer_from_map(s, first, recorded)
+        finally:
+            del self.map_origin
+
+    def transfer_from_map(self, s, first, recorded):
+        f = self.open_map()
+        self.pause(0.95)
+        f = self.settled(f, s, recorded)
+        n = candidates(f, s, recorded)
+        log(
+            f"{'指定节点' if recorded else '最近节点'}  {n.name}  #{n.id}  ·  距目标 {s.dist(n):.1f} m"
+        )
+        if f.detail and (f.selected != n.id or not f.button):
+            log("关闭其他节点详情")
+            self.key(wc.VK_ESCAPE)
+            self.pause(0.75)
+            f = self.open_map()
+            if f.detail:
+                raise RuntimeError("请先收起右侧详情")
+        stalled = 0
+        zooms = 0
+        previous = None
+        for step in range(24):
+            current = candidates(f, s, recorded)
+            if current.id != n.id:
+                raise RuntimeError("最近传送点已变化")
+            if f.selected == n.id and f.button:
+                break
+            plan = drag_plan(current, f.width, f.height)
+            if not plan and not current.screen:
+                if zooms >= 9:
+                    raise RuntimeError("已移至目标区域，但图标未显示，请检查地图筛选")
+                log("节点在视野内但图标尚未显示，调整缩放")
+                self.zoom(f, 1)
+                zooms += 1
+                f = self.wait(after=f.seq)
+                continue
+            if not plan:
+                self.pause(0.25)
+                g = self.wait(after=f.seq)
+                node = candidates(g, s, recorded)
+                if node.id != n.id or not node.screen or math.dist(current.screen, node.screen) > 6:
+                    f = g
+                    continue
+                log(f"选择图标 {node.screen}")
+                self.click(g, node.screen)
+                f = self.wait(
+                    lambda r: r.mode == "map" and r.selected == n.id and r.detail and r.button,
+                    5,
+                    "未核实目标节点和传送按钮，已停止",
+                    g.seq,
+                )
+                break
+            before = current.screen or current.projected
+            if (
+                stalled >= 2
+                and current.screen
+                and 0.06 * f.width < before[0] < 0.91 * f.width
+                and 0.09 * f.height < before[1] < 0.88 * f.height
+            ):
+                # At a hard map edge, a real icon can still be reachable.
+                self.click(f, before)
+                f = self.wait(
+                    lambda r: r.mode == "map" and r.selected == n.id and r.detail and r.button,
+                    5,
+                    "边界节点无法确认",
+                    f.seq,
+                )
+                break
+            if stalled >= 2:
+                if zooms >= 3:
+                    raise RuntimeError("地图连续无进展，已停止")
+                self.zoom(f, -1)
+                zooms += 1
+                stalled = 0
+                f = self.wait(after=f.seq)
+                continue
+            log(
+                f"拖动地图 {step + 1}  ·  {'图标' if current.screen else '投影'} {before}  位移 {plan}"
+            )
+            if stalled:
+                log("地图未移动，换空白位置慢速重试")
+                previous = self.drag(f, *plan, previous=previous)
+            else:
+                previous = self.drag(f, *plan)
+            f = self.settled(f, s, recorded)
+            if f.detail and f.selected != n.id:
+                self.key(wc.VK_ESCAPE)
+                f = self.wait(lambda r: r.mode == "map" and not r.detail, after=f.seq)
+                f = self.settled(f, s, recorded)
+            nxt = candidates(f, s, recorded)
+            after = nxt.screen or nxt.projected
+            delta = math.dist(before, after)
+            log(f"地图稳定  ·  实际位移 {delta:.0f} px")
+            stalled = stalled + 1 if delta < 6 else 0
+        else:
+            raise RuntimeError("地图定位超时，未点击传送")
+        # The panel slides in from the right. Only compare samples after settling.
+        self.pause(0.75)
+        stable = 0
+        for _ in range(12):
+            g = self.wait(after=f.seq)
+            if candidates(g, s, recorded).id != n.id or g.selected != n.id or not g.detail:
+                raise RuntimeError("选中的传送点已改变")
+            if (
+                g.button
+                and f.button
+                and math.dist(f.button, g.button) <= 3
+                and 0.55 * g.width < g.button[0] < 0.96 * g.width
+                and 0.48 * g.height < g.button[1] < g.height
+            ):
+                stable += 1
+                if stable >= 2:
+                    break
+            else:
+                stable = 0
+            f = g
+        else:
+            raise RuntimeError("传送详情未稳定，取消点击")
+        log(f"核实节点 #{n.id}  ·  点击「传送」{g.button}")
+        self.click(g, g.button)
+        return self.wait_for_arrival(s, first, n, g.seq)
+
+    def wait_for_arrival(self, s, first, n, seq):
+        # Boss markers identify the encounter, not the player's landing pad.
+        boss = n.id in BOSSES
+        radius = BOSS_ARRIVAL_RADIUS if boss else 25
+        log(f"已点击传送，等待回到大世界 · {n.name} · 水平范围 {radius} m")
+        last_distance = None
+        end = time.monotonic() + 45
+        streak = 0
+        last_hero = None
+        controls = first.mount_controls is not None
+        saw_loading = False
+        started = end - 45
+        first_ready = None
+        while time.monotonic() < end:
+            self.guard(False)
+            time.sleep(0.045 if boss else 0.09)
+            try:
+                r = read()
+            except (OSError, ValueError):
+                streak = 0
+                continue
+            if r.seq == seq:
+                continue
+            seq = r.seq
+            if r.mode == "busy":
+                saw_loading = True
+            px, _, pz = BOSS_LANDINGS.get(n.id, (n.x, n.y, n.z))
+            distance = math.hypot(r.x - px, r.z - pz)
+            if (
+                r.world != s.world
+                or r.mode != "play"
+                or (
+                    first.world != s.world
+                    and (r.mount < 0 or not r.groups_ready or not r.groups or not r.team)
+                )
+            ):
+                streak = 0
+                continue
+            last_distance = distance
+            moved = math.hypot(r.x - first.x, r.z - first.z)
+            # A repeat teleport can return to exactly the previous landing pad.
+            now = time.monotonic()
+            repeat = (boss or distance < 18) and (
+                now > end - 41 or (boss and saw_loading and r.mount_controls is True)
+            )
+            in_range = distance <= radius if boss else distance < radius
+            # Coordinates can be published during the fade, before input is enabled.
+            controls = controls or r.mount_controls is not None
+            if controls:
+                if (
+                    r.top_page != "pageMainCity"
+                    or not r.current
+                    or not r.forward
+                    or r.mount < 0
+                    or r.mount_controls is None
+                    or (
+                        not r.mounted
+                        and not r.in_battle
+                        and (not r.mount_controls or r.grounded is not True)
+                    )
+                ):
+                    streak = 0
+                    continue
+                if last_hero != r.current:
+                    streak = 0
+                last_hero = r.current
+            streak = streak + 1 if in_range and (moved > 3 or repeat) else 0
+            if streak == 1:
+                first_ready = now - started
+            if streak >= (3 if boss or not controls else 6):
+                log(
+                    f"到达 {n.name}  ·  X {r.x:.2f}  Z {r.z:.2f}  ·  距节点 {distance:.1f} m，距区域代表点 {s.dist(r):.1f} m"
+                    f" · 等待就绪 {first_ready:.2f} 秒 · 复核 {now - started - first_ready:.2f} 秒"
+                )
+                return r
+        if last_distance is not None:
+            raise RuntimeError(
+                f"未确认到达 {n.name} · 最后距离 {last_distance:.1f} m · 判定范围 {radius} m，未重试"
+            )
+        raise RuntimeError("已点击一次，未收到目标世界的有效落地数据，未重试")
+
+
+def resume_interval(driver):
+    """Leave a confirmed pause menu and wait for a fresh, uncached group scan."""
+    with sweep_session(driver, scheduled=True):
+        driver.wait(
+            lambda f: (
+                f.mode == "play" and f.top_page == "pageMainCity"
+                and f.world in WORLDS and f.scene in (0, f.world)
+                and f.seq % 12 == 1 and f.groups_ready and bool(f.groups)
+            ),
+            timeout=15,
+            msg="结束暂停后未收到新的奇波刷新数据",
+            any_world=True,
+        )
+        log("游戏已恢复，已重新读取奇波刷新数据")
+
+
+if __name__ == "__main__":
+    ctypes.windll.user32.SetProcessDpiAwarenessContext(-4)
+    try:
+        if "--pause" in sys.argv:
+            with sweep_session(Driver(None), pause_only=True, scheduled="--scheduled" in sys.argv):
+                pass
+        elif "--resume" in sys.argv:
+            resume_interval(Driver(None))
+        elif "--defense-test" in sys.argv:
+            Driver(None).run_test(
+                defense_only=True,
+                counter_time=float(sys.argv[sys.argv.index("--counter-time") + 1])
+                if "--counter-time" in sys.argv
+                else rotation.DEFAULT.counter_time,
+                auto_break="--no-auto-break" not in sys.argv,
+                break_time=float(sys.argv[sys.argv.index("--break-time") + 1])
+                if "--break-time" in sys.argv
+                else rotation.DEFAULT.break_time,
+            )
+        elif "--test" in sys.argv:
+            Driver(None).run_test()
+        elif "--chests" in sys.argv:
+            import chests
+
+            driver = Driver(None)
+            with sweep_session(driver):
+                driver.focus_game()
+                chests.execute(
+                    driver,
+                    sys.argv[sys.argv.index("--chests") + 1],
+                    "--avoid-boss" in sys.argv,
+                    log,
+                )
+        elif "--sweep" in sys.argv:
+            lines = [int(v) for v in sys.argv[sys.argv.index("--sweep") + 1].split(",")]
+            driver = Driver(target(lines[0]))
+            pet = int(sys.argv[sys.argv.index("--pet") + 1])
+            with sweep_session(
+                driver, from_menu="--from-menu" in sys.argv, scheduled="--scheduled" in sys.argv
+            ):
+                result = driver.run_sweep(
+                    lines,
+                    pet,
+                    json.loads(sys.argv[sys.argv.index("--drawing") + 1]),
+                    int(sys.argv[sys.argv.index("--origin") + 1]),
+                    json.loads(sys.argv[sys.argv.index("--transfers") + 1])
+                    if "--transfers" in sys.argv
+                    else None,
+                    family="--family" in sys.argv,
+                    system="--system-path" in sys.argv,
+                    scheduled="--scheduled" in sys.argv,
+                    test_path="--test-path" in sys.argv,
+                    avoid_boss="--avoid-boss" in sys.argv,
+                    include_boss="--exclude-boss" not in sys.argv,
+                    shared=json.loads(sys.argv[sys.argv.index("--shared") + 1])
+                    if "--shared" in sys.argv
+                    else None,
+                    recorded=sys.argv[sys.argv.index("--recorded-sweep") + 1]
+                    if "--recorded-sweep" in sys.argv
+                    else None,
+                )
+            if result == EMPTY_SWEEP and "--scheduled" in sys.argv:
+                sys.exit(EMPTY_SWEEP)
+        else:
+            raise ValueError("请选择扫荡路径或测试战斗方案")
+    except (OSError, ValueError, RuntimeError, LookupError, pywintypes.error) as exc:
+        log(f"停止 · {exc}")
+        sys.exit(1)
+    except (ImportError, ArithmeticError, TypeError) as exc:
+        log(f"停止 · {type(exc).__name__}  {exc}")
+        sys.exit(1)

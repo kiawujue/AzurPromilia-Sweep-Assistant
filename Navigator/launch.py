@@ -1,0 +1,159 @@
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import win32api
+import win32con
+import win32event
+import win32security
+from win32com.shell import shell, shellcon
+
+from model import BASE, DATA, ROOT, game_pid
+from tracker import CANCEL, LOG
+
+
+def reset_log():
+    """A schedule owns one log across all its child processes."""
+    LOG.with_suffix(".previous.log").unlink(missing_ok=True)
+    LOG.write_text("", encoding="utf8")
+
+
+def last_message():
+    """Bound reads even after many scheduled rounds."""
+    try:
+        with LOG.open("rb") as source:
+            source.seek(max(0, source.seek(0, os.SEEK_END) - 8192))
+            lines = source.read().decode("utf8", errors="replace").splitlines()
+        return lines[-1] if lines else ""
+    except OSError:
+        return ""
+
+
+def is_elevated(pid):
+    process = win32api.OpenProcess(0x1000, False, pid)
+    token = win32security.OpenProcessToken(process, win32con.TOKEN_QUERY)
+    return bool(win32security.GetTokenInformation(token, win32security.TokenElevation))
+
+
+def ensure_admin():
+    """Source entry point. The packaged launcher normally elevated before Python."""
+    if is_elevated(os.getpid()):
+        return
+    import pywintypes
+
+    try:
+        shell.ShellExecuteEx(
+            lpVerb="runas",
+            lpFile=str(Path(sys.executable).with_name("pythonw.exe")),
+            lpParameters=subprocess.list2cmdline(["-B", str(BASE / "app.py"), *sys.argv[1:]]),
+            lpDirectory=str(BASE),
+            nShow=win32con.SW_SHOWNORMAL,
+        )
+    except pywintypes.error as exc:
+        if exc.winerror != 1223:
+            raise
+        raise SystemExit(1223) from exc
+    raise SystemExit(0)
+
+
+def start(
+    line,
+    pet=None,
+    *,
+    sweep=None,
+    drawing=None,
+    origin=None,
+    transfers=None,
+    family=False,
+    recorded=False,
+    shared=None,
+    system=False,
+    scheduled=False,
+    task_started=None,
+    test_path=False,
+    chest_route=None,
+    avoid_boss=False,
+    include_boss=True,
+    from_menu=False,
+    pause_only=False,
+    resume_only=False,
+    defense_test=False,
+    counter_time=None,
+    auto_break=True,
+    break_time=None,
+):
+    pid = game_pid()
+    from route_preview import reset_navigation
+
+    reset_navigation()
+    CANCEL.unlink(missing_ok=True)
+    # Pausing, resuming and moving to another scheduled item all share a run.
+    if task_started is None:
+        reset_log()
+    args = ["-I", str(BASE / "tracker.py"), str(int(line)) if line is not None else "0"]
+    args.extend(["--lua-root", str(ROOT), "--user-data", str(DATA), "--game-pid", str(pid)])
+    if avoid_boss:
+        args.append("--avoid-boss")
+    if not include_boss:
+        args.append("--exclude-boss")
+    if system:
+        args.append("--system-path")
+    if scheduled:
+        args.append("--scheduled")
+    if task_started is not None:
+        args.extend(["--task-started", str(task_started)])
+    if test_path:
+        args.append("--test-path")
+    if chest_route is not None:
+        args.extend(["--chests", chest_route])
+    if from_menu:
+        args.append("--from-menu")
+    if shared:
+        args.extend(["--shared", json.dumps(shared, separators=(",", ":"))])
+    if recorded:
+        args.extend(["--recorded-sweep", recorded])
+    if family:
+        args.append("--family")
+    if pet:
+        args.extend(["--pet", str(int(pet))])
+    if drawing is not None:
+        args.extend(
+            [
+                "--drawing",
+                json.dumps(drawing, separators=(",", ":")),
+                "--origin",
+                str(origin),
+            ]
+        )
+    if transfers is not None:
+        args.extend(["--transfers", json.dumps(transfers, separators=(",", ":"))])
+    if sweep:
+        args.extend(["--sweep", ",".join(str(int(i)) for i in sweep)])
+    if pause_only:
+        args.append("--pause")
+    elif resume_only:
+        args.append("--resume")
+    elif line is None and chest_route is None:
+        args.append("--defense-test" if defense_test else "--test")
+        if defense_test:
+            if counter_time is not None:
+                args.extend(["--counter-time", str(counter_time)])
+            if not auto_break:
+                args.append("--no-auto-break")
+            if break_time is not None:
+                args.extend(["--break-time", str(break_time)])
+    result = shell.ShellExecuteEx(
+        fMask=shellcon.SEE_MASK_NOCLOSEPROCESS,
+        lpVerb="open",
+        lpFile=str(Path(sys.executable).with_name("pythonw.exe")),
+        lpParameters=subprocess.list2cmdline(args),
+        lpDirectory=str(BASE),
+        nShow=0,
+    )
+    return result["hProcess"]
+
+
+def finished(handle):
+    return win32event.WaitForSingleObject(handle, 0) == win32event.WAIT_OBJECT_0

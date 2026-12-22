@@ -1,0 +1,730 @@
+"""Calibrated local world maps with a shared transform for terrain and overlays."""
+
+from functools import lru_cache
+from math import hypot
+
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPolygonF
+from PySide6.QtWidgets import (
+    QAbstractButton,
+    QButtonGroup,
+    QDialog,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QToolTip,
+    QVBoxLayout,
+    QWidget,
+)
+
+from boss_avoid import HEIGHT as BOSS_HEIGHT
+from boss_avoid import RADIUS as BOSS_RADIUS
+from boss_avoid import same_family, zones_for
+from icons import portrait, transfer_icon
+from model import BASE, BOSSES, MAPS, WORLDS
+from region_bosses import REGION_BOSSES, get_icon
+from route_book import highest
+from route_view import RouteView
+
+
+@lru_cache(maxsize=1)
+def terrain(world):
+    image = QImage(str(BASE / "maps" / MAPS[world][0]))
+    if image.isNull():
+        return (image,)
+    return (
+        image.scaledToWidth(512, Qt.SmoothTransformation),
+        image.scaledToWidth(1024, Qt.SmoothTransformation),
+        image.scaledToWidth(2048, Qt.SmoothTransformation),
+        image,
+    )
+
+
+def normalized(world, x, z):
+    _, cx, cz, size = MAPS[world]
+    return QPointF(0.5 + (x - cx) / size, 0.5 - (z - cz) / size)
+
+
+class LocateButton(QAbstractButton):
+    """A separate hit target so locating cannot add or drag a route vertex."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setFixedSize(32, 32)
+        self.setAccessibleName("定位到玩家")
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        bg = "#0759a8" if self.isDown() else "#106ca2" if self.underMouse() and self.isEnabled() else "#da082029"
+        p.setBrush(QColor(bg))
+        p.drawRoundedRect(QRectF(0, 0, 32, 32), 8, 8)
+        p.setPen(QPen(QColor("#ffffff" if self.isEnabled() else "#8598a2"), 1.8))
+        p.setBrush(Qt.NoBrush)
+        center = QPointF(16, 16)
+        p.drawEllipse(center, 7.5, 7.5)
+        for d in (QPointF(0, 1), QPointF(0, -1), QPointF(-1, 0), QPointF(1, 0)):
+            p.drawLine(center + d * 7.5, center + d * 11)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#62eaff" if self.isEnabled() else "#8598a2"))
+        p.drawEllipse(center, 3, 3)
+        p.end()
+
+    def enterEvent(self, event):
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self.update()
+        super().leaveEvent(event)
+
+
+class Chart(QWidget, RouteView):
+    edited = Signal()
+    picked = Signal(int)
+
+    def __init__(self):
+        super().__init__()
+        self.init_view()
+        self.setMinimumSize(295, 235)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.world = 100
+        self.pet = None
+        self.marker_image = None
+        self.chest_numbers = {}
+        self.route_start = None
+        self.family = False
+        self.points = []
+        self.spots = []
+        self.hover = []
+        self.boss_hits = []
+        self.landing_hits = []
+        self.avoid_boss = False
+        self.include_boss = True
+        self.numbers = []
+        self.locate_button = LocateButton(self)
+        self.locate_button.clicked.connect(self.locate_player)
+        self.selected = self.node = self.hero = None
+        self.nodes = {}
+        self.transfers = {}
+        self.tracks = {}
+        self.trace = []
+        self.ignored = set()
+        self.route = []
+        self.fit_pending = False
+        self.expanded = None
+        self.press = None
+        self.reset()
+        self.setCursor(Qt.OpenHandCursor)
+        self.setMouseTracking(True)
+        self.boss_icon = QImage(str(BASE / "maps/boss.png"))
+        self.help_text = "点击头像或编号选区，滚轮缩放，左键、右键或中键拖动，左键双击还原全图。"
+        self.setToolTip(self.help_text)
+
+    def reset(self):
+        self.fit_pending = False
+        self.xzoom = 1
+        self.xoffset = 0
+        self.zoom = 1.0
+        self.pan = QPointF()
+        self.update()
+
+    def set_world(self, world):
+        if self.world != world:
+            self.hero = None
+        self.world = world
+        self.reset()
+
+    @property
+    def hero(self):
+        return self._hero
+
+    @hero.setter
+    def hero(self, frame):
+        self._hero = frame
+        available = frame is not None
+        self.locate_button.setEnabled(available)
+        self.locate_button.setToolTip("定位到玩家" if available else "当前地图没有玩家位置")
+
+    def set_profile(self, on):
+        super().set_profile(on)
+        self.locate_button.setVisible(not on)
+
+    def locate_player(self):
+        if self.hero is not None and not self.profile:
+            self.fit_pending = False
+            self.center_position(self.hero.x, self.hero.z, self.zoom)
+
+    @property
+    def showing_detours(self):
+        return self.avoid_boss and super().showing_detours
+
+    def redraw(self):
+        self.update()
+        if self.expanded:
+            if self.expanded.world != self.world:
+                self.expanded.set_world(self.world)
+            for attr in (
+                "shape",
+                "editing",
+                "spots",
+                "selected",
+                "node",
+                "nodes",
+                "transfers",
+                "avoid_boss",
+                "include_boss",
+                "detours",
+                "tracks",
+                "trace",
+                "ignored",
+                "hero",
+                "chest_numbers",
+                "route_start",
+                "marker_image",
+                "route",
+                "pet",
+                "family",
+            ):
+                setattr(self.expanded, attr, getattr(self, attr))
+            self.expanded.update()
+
+    def enlarge(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle(WORLDS[self.world] + "  ·  区域分布")
+        dlg.setStyleSheet("QDialog {background:#edf4fd;} QLabel {color:#2d4c75;padding:4px;}")
+        layout = QVBoxLayout(dlg)
+        layout.setContentsMargins(9, 9, 9, 6)
+        self.expanded = Chart()
+        self.expanded.set_world(self.world)
+        self.expanded.fit_pending = True
+        self.expanded.picked.connect(self.picked.emit)
+        self.expanded.edited.connect(self.edited.emit)
+        self.redraw()
+        self.expanded.set_profile(self.profile)
+        tools = QHBoxLayout()
+        layout.addLayout(tools)
+        views = QButtonGroup(dlg)
+        views.idClicked.connect(self.expanded.set_profile)
+        for text, mode in (("俯视图", False), ("高度图", True)):
+            btn = QPushButton(text)
+            btn.setCheckable(True)
+            btn.setChecked(mode == self.profile)
+            views.addButton(btn, int(mode))
+            tools.addWidget(btn)
+        tools.addStretch()
+        if self.editing:
+            tools.addWidget(
+                QLabel("点线加点 · 左键框选 · 右键/中键平移 · 手柄 Ctrl 单侧 / Shift 对称 · Ctrl+Z 撤销")
+            )
+            finish = QPushButton("返回编辑")
+            finish.clicked.connect(dlg.accept)
+            tools.addWidget(finish)
+            self.expanded.setFocus()
+        layout.addWidget(self.expanded, 1)
+        layout.addWidget(
+            QLabel(
+                "滚轮缩放   ·   俯视图右键或中键拖动   ·   左键双击还原   ·   Esc 关闭       底图 Azur Promilia Wiki"
+            )
+        )
+        self.redraw()
+        size = self.screen().availableGeometry()
+        edge = int(min(size.width(), size.height()) * 0.84)
+        dlg.resize(edge, edge + 36)
+        try:
+            dlg.exec()
+        finally:
+            self.expanded = None
+            dlg.deleteLater()
+            self.update()
+
+    def center_on(self, spot):
+        self.fit_pending = False
+        if self.profile:
+            self.focus_line = spot.line
+            self.update()
+            return
+        if self.shape:
+            spot = next((e.knots[-1] for e in self.shape.edges if e.knots[-1].line == spot.line), spot)
+        self.center_position(spot.x, spot.z, 4)
+
+    def center_position(self, x, z, minimum):
+        p = normalized(self.world, x, z)
+        w, h = self.width(), self.height()
+        side = max(1, min(w, h))
+        # Zoom only as far as needed to keep the map edges outside the viewport.
+        needed = (
+            max(w / max(0.01, 2 * min(p.x(), 1 - p.x())), h / max(0.01, 2 * min(p.y(), 1 - p.y())))
+            / side
+        )
+        self.zoom = max(self.zoom, min(64 if self.editing else 16, max(minimum, needed)))
+        self.pan = (QPointF(0.5, 0.5) - p) * (side * self.zoom)
+        self.update()
+
+    def resizeEvent(self, event):
+        self.locate_button.move(self.width() - self.locate_button.width() - 8, 8)
+        # Layout changes (especially the edit toolbar) must not move the route out of view.
+        old = event.oldSize()
+        new = event.size()
+        if old.width() > 0 and old.height() > 0:
+            self.pan = self.pan * (min(new.width(), new.height()) / min(old.width(), old.height()))
+            self.xoffset *= max(1, new.width() - 70) / max(1, old.width() - 70)
+        super().resizeEvent(event)
+
+    def bounds(self):
+        w, h = self.width(), self.height()
+        side = min(w, h) * self.zoom
+
+        def limit(value, span):
+            reach = max(0, (side - span) / 2)
+            return min(reach, max(-reach, value))
+
+        self.pan = QPointF(limit(self.pan.x(), w), limit(self.pan.y(), h))
+        return QRectF((w - side) / 2 + self.pan.x(), (h - side) / 2 + self.pan.y(), side, side)
+
+    def scale_at(self, point, factor):
+        center = QPointF(self.width() / 2, self.height() / 2)
+        anchor = point - center
+        new = min(64.0, max(1.0, self.zoom * factor))
+        self.pan = anchor - (anchor - self.pan) * (new / self.zoom)
+        self.fit_pending = False
+        self.zoom = new
+        self.bounds()
+        self.update()
+
+    def wheelEvent(self, event):
+        factor = 1.3 ** (event.angleDelta().y() / 120)
+        if self.profile:
+            self.scale_profile(event.position().x(), factor)
+        else:
+            self.scale_at(event.position(), factor)
+        event.accept()
+
+    def keyPressEvent(self, event):
+        if self.editing:
+            if event.key() == Qt.Key_Shift and not event.isAutoRepeat():
+                self.mirror_handle()
+                return
+            if event.key() == Qt.Key_Z and event.modifiers() & Qt.ControlModifier:
+                self.shape.undo()
+            elif event.key() in (Qt.Key_Delete, Qt.Key_Backspace):
+                self.shape.delete()
+            else:
+                return super().keyPressEvent(event)
+            self.drag = None
+            self.marquee = None
+            self.edit_changed()
+            return
+        super().keyPressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() != Qt.LeftButton:
+            self.mousePressEvent(event)
+            return
+        if self.profile:
+            self.enter_height(event.position())
+            return
+        if self.editing and self.hit(event.position()):
+            return
+        self.press = None
+        self.setCursor(Qt.OpenHandCursor)
+        self.reset()
+
+    def boss_at(self, pos):
+        for center, r, boss in reversed(self.boss_hits):
+            delta = pos - center
+            if hypot(delta.x(), delta.y()) <= r:
+                return boss
+
+    def boss_hint(self, pos):
+        if self.profile:
+            return ""
+        for point, node in self.landing_hits:
+            delta = pos - point
+            if hypot(delta.x(), delta.y()) <= 8:
+                boss = REGION_BOSSES[node.id]
+                return f"{boss.name} · 传送落点\n距首领 {boss.dist(node):.1f} 米"
+        boss = self.boss_at(pos)
+        if not boss:
+            return ""
+        text = f"{boss.name} · 地区首领"
+        if boss.id in BOSSES:
+            text += " · 可传送"
+        if self.avoid_boss:
+            if self.include_boss and same_family(boss, self.pet):
+                text += "\n与扫荡目标同族，可直接经过"
+            else:
+                text += (
+                    f"\n已开启「绕开其他 BOSS」 · 绕行半径 {BOSS_RADIUS:g} 米"
+                    f"\n高出首领 {BOSS_HEIGHT:g} 米可直飞"
+                )
+        return text
+
+    def event(self, event):
+        if event.type() == QEvent.ToolTip:
+            text = self.boss_hint(QPointF(event.pos()))
+            if text:
+                QToolTip.showText(event.globalPos(), text, self)
+                return True
+        return super().event(event)
+
+    def mousePressEvent(self, event):
+        if self.press is not None or self.drag:
+            return
+        # A right click on a vertex is a delete only once released without a drag.
+        pan = event.button() == Qt.RightButton or (not self.profile and event.button() == Qt.MiddleButton)
+        if not pan and self.route_press(event):
+            return
+        if pan or event.button() == Qt.LeftButton:
+            self.press = event.position()
+            self.pan_button = event.button()
+            self.pan_moved = False
+            self.start_pan = self.pan
+            self.start_offset = self.xoffset
+            self.setCursor(Qt.ClosedHandCursor)
+
+    def pan_to(self, pos):
+        delta = pos - self.press
+        if delta.manhattanLength() > 5:
+            self.pan_moved = True
+        if self.pan_moved:
+            if self.profile:
+                self.scroll_profile(self.start_offset - delta.x())
+                return
+            self.pan = self.start_pan + delta
+            self.update()
+
+    def mouseMoveEvent(self, event):
+        if self.route_move(event):
+            return
+        if self.press is not None:
+            self.pan_to(event.position())
+
+    def mouseReleaseEvent(self, event):
+        if self.drag:
+            self.drag = None
+            self.marquee = None
+            self.update()
+            return
+        if self.press is None or event.button() != self.pan_button:
+            return
+        self.setCursor(Qt.OpenHandCursor)
+        self.pan_to(event.position())
+        self.press = None
+        if self.pan_moved:
+            return
+        if event.button() == Qt.RightButton and self.editing:
+            self.route_press(event)
+            return
+        if not self.hover or event.button() != Qt.LeftButton:
+            return
+        for center, index in reversed(self.numbers):
+            delta = event.position() - center
+            if hypot(delta.x(), delta.y()) <= 10:
+                self.picked.emit(index)
+                return
+        distances = sorted(
+            (hypot(p.x() - event.position().x(), p.y() - event.position().y()), i)
+            for p, i in self.hover
+        )
+        if distances[0][0] <= 13:
+            hits = list(dict.fromkeys(i for d, i in distances if d <= distances[0][0] + 2))
+            current = self.spots.index(self.selected) if self.selected in self.spots else -1
+            i = hits[(hits.index(current) + 1) % len(hits)] if current in hits else hits[0]
+            self.picked.emit(i)
+
+    def fit_path(self):
+        self.fit_pending = False
+        points = list(self.transfers.values())
+        if self.marker_image:
+            points.extend(self.spots)
+        if (
+            getattr(self, "route_start", None)
+            and self.route
+            and self.route[0].line not in self.transfers
+        ):
+            points.append(self.route_start)
+        if self.showing_detours:
+            points.extend(v for v in self.route if hasattr(v, "line"))
+            for _, leg in self.detour_legs():
+                points.extend(leg)
+        else:
+            points.extend(self.route)
+            if self.shape:
+                for edge in self.shape.edges:
+                    points.extend(edge.points)
+            for track in self.tracks.values():
+                points.extend(track.points)
+        if not points:
+            return
+        coords = [normalized(self.world, p.x, p.z) for p in points]
+        xs = [v.x() for v in coords]
+        ys = [v.y() for v in coords]
+        mid = QPointF((min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2)
+        side = min(self.width(), self.height())
+        self.zoom = min(12, max(1, 0.78 / max(max(xs) - min(xs), max(ys) - min(ys), 0.05)))
+        self.pan = (QPointF(0.5, 0.5) - mid) * (self.zoom * side)
+
+    def paintEvent(self, _):
+        if self.fit_pending:
+            self.fit_path()
+        p = QPainter(self)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        w, h = self.width(), self.height()
+        clip = QPainterPath()
+        clip.addRoundedRect(QRectF(0, 0, w, h), 12, 12)
+        p.setClipPath(clip)
+        self.boss_hits = []
+        self.landing_hits = []
+        if self.profile:
+            self.paint_profile(p)
+            self.paint_marquee(p)
+            p.end()
+            return
+        p.fillRect(self.rect(), QColor("#dbe9fa"))
+        self.hover = []
+        self.numbers = []
+        box = self.bounds()
+        side = box.width()
+        levels = terrain(self.world)
+        image = next(
+            (v for v in levels if v.width() >= side * self.devicePixelRatioF()),
+            levels[-1],
+        )
+        if image.isNull():
+            p.setPen(Qt.white)
+            p.drawText(self.rect(), Qt.AlignCenter, "底图缺失，请检查 maps 目录")
+            p.end()
+            return
+        p.drawImage(box, image)
+        k = side / MAPS[self.world][3]
+
+        def xy(a):
+            return box.topLeft() + normalized(self.world, a.x, a.z) * side
+
+        def pen(color, width=1):
+            p.setPen(QPen(QColor(color), width))
+
+        def dot(q, r, c):
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(c))
+            p.drawEllipse(q, r, r)
+
+        p.save()
+        p.setClipRect(box, Qt.IntersectClip)
+        transfer_ids = {n.id for n in self.transfers.values()}
+        bosses = [b for b in REGION_BOSSES.values() if b.world == self.world]
+        if self.avoid_boss:
+            # The danger radius scales with the terrain, unlike the portrait badges.
+            p.save()
+            p.setPen(QPen(QColor("#ef7766"), 1.5, Qt.DashLine))
+            p.setBrush(QColor(239, 74, 50, 42))
+            for zone in zones_for(self.world, self.pet if self.include_boss else None):
+                radius = zone.radius * k
+                p.drawEllipse(xy(zone), radius, radius)
+            p.restore()
+        previous = getattr(self, "route_start", None)
+        detours = self.showing_detours
+        if detours:
+            self.segments = []
+            self.hit_items = []
+            for line, points in self.detour_legs():
+                self.paint_leg(p, xy, points, line in self.transfers)
+        elif self.trace:
+            path = QPolygonF([xy(v) for v in self.trace])
+            for color, width in [("#18374e", 4), ("#ffe483", 2)]:
+                pen(color, width)
+                p.drawPolyline(path)
+        elif self.shape:
+            self.paint_curves(p, xy)
+        for point in [] if detours or self.trace or self.shape else self.route:
+            node = self.transfers.get(getattr(point, "line", None))
+            track = self.tracks.get(getattr(point, "line", None))
+            if self.marker_image and hasattr(track, "knots"):
+                self.paint_leg(p, xy, track.points, track.transfer)
+            elif track:
+                path = QPolygonF([xy(v) for v in track.points])
+                if node:
+                    p.setPen(QPen(QColor("#86fff1"), 2, Qt.DashLine))
+                    p.drawLine(xy(node), path[0])
+                for color, width in [("#18374e", 4), ("#ffe483", 2)]:
+                    pen(color, width)
+                    p.drawPolyline(path)
+            elif node:
+                # A warp interrupts the polyline. Only draw its final approach.
+                for color, width in [("#103944", 4), ("#86fff1", 2)]:
+                    p.setPen(QPen(QColor(color), width, Qt.DashLine))
+                    p.drawLine(xy(node), xy(point))
+            elif previous is not None:
+                for color, width in [("#932f21", 4), ("#ffe483", 2)]:
+                    pen(color, width)
+                    p.drawLine(xy(previous), xy(point))
+            previous = point
+        for n in self.nodes.values():
+            if n.id in BOSSES:
+                continue
+            q = xy(n)
+            size = (37 if side >= 600 else 25) + (5 if n.id in transfer_ids else 0)
+            icon = transfer_icon("简易" in n.name)
+            center = q - QPointF(0, size * 0.29)
+            dot(center, size * 0.44, "#cfdbfcff" if n.id in transfer_ids else "#9c123139")
+            if n.id in transfer_ids:
+                pen("#8ffdf0", 2)
+                p.setBrush(Qt.NoBrush)
+                p.drawEllipse(center, size * 0.46, size * 0.46)
+            p.drawImage(QRectF(center.x() - size / 2, center.y() - size / 2, size, size), icon)
+            p.setOpacity(1)
+        for boss in bosses:
+            q = xy(boss)
+            active = boss.id in transfer_ids
+            r = (15 if side >= 600 else 10) + (3 if active else 0)
+            center = q - QPointF(0, r)
+            self.boss_hits.append((center, r + 2, boss))
+            dot(center, r + 2, "#87fff0" if active else "#551726")
+            dot(center, r, "#ff7560")
+            dot(center, r - 1, "#411f2a")
+            p.drawImage(
+                QRectF(center.x() - r, center.y() - r, 2 * r, 2 * r),
+                get_icon(boss) if boss.pet else self.boss_icon,
+            )
+            dot(q, 2.5, "#ff7560")
+            p.setOpacity(1)
+
+        # Every badge is anchored to one world point. Screen-space collision
+        # avoidance would move it to different sides of that point on zoom.
+        order = {}
+        for point in self.route:
+            if hasattr(point, "line"):
+                order[point.line] = len(order) + 1
+            elif not detours:
+                dot(xy(point), 4, "#fff8cd")
+        order.update(self.chest_numbers)
+        points = list(enumerate(self.spots))
+        anchors = {e.knots[-1].line: e.knots[-1] for e in self.shape.edges} if self.shape else {}
+        if self.family:
+            points.sort(key=lambda pair: pair[1].chain.index(highest(pair[1])))
+        p.setFont(QFont("Segoe UI", 8, 700))
+        offset_text = ""
+        for i, spot in points:
+            q = xy(anchors.get(spot.line, spot))
+            self.hover.append((q, i))
+            selected = spot == self.selected
+            collected = self.marker_image and spot.line in self.ignored
+            if spot.line in self.ignored and not collected:
+                dot(q, 7, "#ffe897" if selected else "#e3e7e8")
+                dot(q, 5, "#384b53")
+                pen("#d7e0de", 1.5)
+                p.drawLine(q - QPointF(3, 0), q + QPointF(3, 0))
+                continue
+            face = (
+                self.marker_image(spot)
+                if self.marker_image
+                else portrait(highest(spot) if self.family else self.pet)
+            )
+            anchor = anchors.get(spot.line)
+            focused = self.shape and (self.shape.active is anchor if self.editing else selected)
+            if anchor and (focused or getattr(self.shape, "originals", None)):
+                origin = self.shape.original_position(anchor)
+                if origin:
+                    source = xy(origin)
+                    p.save()
+                    p.setPen(QPen(QColor("#fff1a8"), 2 if focused else 1, Qt.DashLine))
+                    p.drawLine(source, q)
+                    p.setOpacity(0.48)
+                    dot(source, 14, "#16304e")
+                    dot(source, 12, "#ffffe5")
+                    if not face.isNull():
+                        p.drawImage(QRectF(source.x() - 11, source.y() - 11, 22, 22), face)
+                    p.restore()
+                    if focused:
+                        offset_text = (
+                            f"距图鉴 {origin.distance(anchor):.1f} m  ·  水平 {origin.flat(anchor):.1f} m"
+                            f"  ·  高差 {anchor.y - origin.y:+.1f} m"
+                        )
+            dot(q, 13 if selected else 11, "#ffba24" if selected else "#523c20")
+            dot(q, 10, "#fffdf0")
+            if not face.isNull():
+                p.drawImage(QRectF(q.x() - 9, q.y() - 9, 18, 18), face)
+            else:
+                dot(q, 4, "#cc8b20")
+            if spot.line in order:
+                near = min(
+                    (other for other in self.spots if other.line != spot.line),
+                    key=lambda v: (spot.dist(v), v.line),
+                    default=spot,
+                )
+                center = q + QPointF(
+                    10 if spot.x >= near.x else -10, -10 if spot.z >= near.z else 10
+                )
+                if collected:
+                    badge = q + (q - center)
+                    dot(badge, 7, "#566779")
+                    pen("#ffffff", 1.6)
+                    p.drawPolyline(QPolygonF([
+                        badge + QPointF(-4, 0), badge + QPointF(-1, 3), badge + QPointF(4, -3)
+                    ]))
+                self.numbers.append((center, i))
+                dot(center, 9, "#fffdf4")
+                dot(center, 8, "#596879" if collected else "#1764bb" if spot.line in self.transfers else "#075f59")
+                pen("#ffffff")
+                p.drawText(
+                    QRectF(center.x() - 9, center.y() - 9, 18, 18),
+                    Qt.AlignCenter,
+                    str(order[spot.line]),
+                )
+        for node in {n.id: n for n in self.transfers.values() if n.id in BOSSES}.values():
+            if BOSSES[node.id].world != self.world:
+                continue
+            q = xy(node)
+            self.landing_hits.append((q, node))
+            p.setBrush(QColor("#70ffed"))
+            pen("#123d46", 1.8)
+            p.drawPolygon(
+                QPolygonF([q + QPointF(dx, dy) for dx, dy in ((0, -7), (7, 0), (0, 7), (-7, 0))])
+            )
+            dot(q, 2.5, "#10464f")
+        if self.shape and not detours:
+            self.paint_controls(p, xy)
+        if self.hero:
+            q = xy(self.hero)
+            dot(q, 13, "#5548bfff")
+            dot(q, 8, "#10315b")
+            dot(q, 6, "#ffffff")
+            dot(q, 4.5, "#009fff")
+            if self.hero.forward:
+                x, _, z = self.hero.forward
+                if hypot(x, z) > 0.1:
+                    facing = QPointF(x, -z) / hypot(x, z)
+                    side_vec = QPointF(-facing.y(), facing.x())
+                    pen("#ffffff", 1.2)
+                    p.setBrush(QColor("#007bda"))
+                    p.drawPolygon(QPolygonF([
+                        q + facing * 18, q + facing * 9 - side_vec * 5, q + facing * 9 + side_vec * 5
+                    ]))
+        self.paint_marquee(p)
+        if offset_text:
+            p.setFont(QFont("Microsoft YaHei UI", 9))
+            width = p.fontMetrics().horizontalAdvance(offset_text) + 18
+            rect = QRectF(w - width - 48, 8, width, 26)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(8, 32, 41, 218))
+            p.drawRoundedRect(rect, 7, 7)
+            p.setPen(QColor("#fff1a8"))
+            p.drawText(rect, Qt.AlignCenter, offset_text)
+        p.restore()
+        step = next((v for v in (5, 10, 20, 50, 100, 200, 500, 1000) if v * k >= 38), 1000)
+        p.setFont(QFont("Segoe UI", 9, 600))
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(8, 32, 41, 190))
+        p.drawRoundedRect(QRectF(8, h - 29, step * k + 62, 22), 6, 6)
+        p.drawRoundedRect(QRectF(8, 8, 26, 26), 7, 7)
+        pen("#ffffff", 1.5)
+        p.drawText(QRectF(8, 8, 26, 26), Qt.AlignCenter, "N")
+        p.drawLine(QPointF(16, h - 16), QPointF(16 + step * k, h - 16))
+        for x in (16, 16 + step * k):
+            p.drawLine(QPointF(x, h - 20), QPointF(x, h - 15))
+        p.drawText(QPointF(22 + step * k, h - 14), f"{step} m")
+        p.end()

@@ -1,0 +1,496 @@
+"""Map pen gestures and distance/elevation projection shared by both map sizes."""
+
+import itertools
+from math import hypot
+
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QPen, QPolygonF
+from PySide6.QtWidgets import QInputDialog
+
+import sweep
+from model import MAPS
+from system_path import Knot
+
+
+def length(v):
+    return hypot(v.x(), v.y())
+
+
+def nearest_line(pos, segments):
+    best = None
+    limit = 9
+    for a, b, edge, index, t, u, y, h in segments:
+        d = b - a
+        dist2 = QPointF.dotProduct(d, d)
+        if not dist2:
+            continue
+        r = min(1, max(0, QPointF.dotProduct(pos - a, d) / dist2))
+        gap = length(pos - (a + d * r))
+        if gap <= limit:
+            limit = gap
+            best = edge, index, t + (u - t) * r, y + (h - y) * r
+    return best
+
+
+def disk(p, pos, r, color):
+    p.setBrush(QColor(color))
+    p.setPen(Qt.NoPen)
+    p.drawEllipse(pos, r, r)
+
+
+class RouteView:
+    def init_view(self):
+        self.shape = None
+        self.detours = {}
+        self.editing = False
+        self.profile = False
+        self.drag = None
+        self.marquee = None
+        self.last_handle = None
+        self.hit_items = []
+        self.segments = []
+        self.xzoom = 1
+        self.xoffset = 0
+        self.yrange = None
+
+    def set_profile(self, on):
+        self.profile = on
+        self.drag = self.press = None
+        self.marquee = None
+        self.hit_items = []
+        self.yrange = None
+        self.setToolTip(
+            "横轴为累计水平距离，纵轴为高度。滚轮横向缩放，拖动空白平移。"
+            "编辑时拖空白框选，右键或中键平移，上下拖动调整高度，双击输入高度。"
+            if on
+            else "左键框选或拖动，点线加点，右键或中键拖动平移。手柄 Ctrl 单侧，Shift 对称，右键单击删顶点。"
+            if self.editing
+            else self.help_text
+        )
+        self.update()
+
+    def edit_changed(self):
+        self.update()
+        self.edited.emit()
+
+    def mirror_handle(self):
+        if not self.last_handle or self.profile:
+            return
+        k, side = self.last_handle
+        if k is not self.shape.active or k.left == tuple(-v for v in k.right):
+            return
+        if not self.drag or not self.drag[3]:
+            self.shape.checkpoint()
+        k.move_handle(side, *getattr(k, side))
+        self.shape.update()
+        self.edit_changed()
+
+    @property
+    def showing_detours(self):
+        return bool(self.detours) and not self.editing
+
+    def detour_legs(self):
+        # Route order defines station numbers. Each polyline already starts at
+        # the previous stop or the actual warp landing, never at the boss pin.
+        for stop in self.route:
+            line = getattr(stop, "line", None)
+            if points := self.detours.get(line):
+                yield line, points
+
+    @staticmethod
+    def paint_leg(p, xy, points, transfer):
+        path = QPolygonF([xy(v) for v in points])
+        style = Qt.DashLine if transfer else Qt.SolidLine
+        p.setPen(QPen(QColor("#173d47"), 4))
+        p.drawPolyline(path)
+        p.setPen(QPen(QColor("#86fff1" if transfer else "#ffe483"), 2.4, style))
+        p.drawPolyline(path)
+
+    def paint_curves(self, p, xy):
+        self.segments = []
+        for edge in self.shape.edges:
+            self.paint_leg(p, xy, edge.points, edge.transfer)
+            if self.editing:
+                for i, part in enumerate(edge.samples):
+                    for (t, a), (u, b) in itertools.pairwise(part):
+                        self.segments.append((xy(a), xy(b), edge, i, t, u, a.y, b.y))
+
+    def paint_controls(self, p, xy):
+        self.hit_items = []
+        for edge in self.shape.edges:
+            if self.editing and self.shape.movable_stops:
+                end = edge.knots[-1]
+                self.hit_items.append((xy(end), end, "vertex"))
+            for k in edge.knots[1:-1]:
+                pos = xy(k)
+                disk(p, pos, 6, "#12343e")
+                disk(p, pos, 4, "#ffac52" if self.editing else "#ffe483")
+                self.hit_items.append((pos, k, "vertex"))
+        k = self.shape.active
+        if not self.editing:
+            return
+        for selected in self.shape.selection:
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(QColor("#17deff"), 2.5))
+            p.drawEllipse(
+                xy(selected), 9 if selected.vertex else 15, 9 if selected.vertex else 15
+            )
+        if not k or (not k.vertex and not self.shape.movable_stops):
+            return
+        center = xy(k)
+        for side in ("left", "right"):
+            pt = xy(k.point(side))
+            delta = pt - center
+            minimum = 15 if k.vertex else 26
+            if length(delta) < minimum:
+                pt = center + (
+                    delta * (minimum / length(delta))
+                    if length(delta) > 0.01
+                    else QPointF(minimum if side == "right" else -minimum, 0)
+                )
+            p.setPen(QPen(QColor("#17344a"), 3))
+            p.drawLine(center, pt)
+            p.setPen(QPen(QColor("#ffffff"), 1.4))
+            p.drawLine(center, pt)
+            disk(p, pt, 5, "#193c58")
+            disk(p, pt, 3.5, "#97eeff")
+            self.hit_items.append((pt, k, side))
+        if k.vertex:
+            disk(p, center, 7, "#ffffff")
+            disk(p, center, 5, "#ff883d")
+
+    def paint_marquee(self, p):
+        if self.marquee is not None:
+            p.setPen(QPen(QColor("#85edff"), 1.5, Qt.DashLine))
+            p.setBrush(QColor(36, 155, 248, 50))
+            p.drawRect(self.marquee)
+
+    def hit(self, pos):
+        return min(
+            (item for item in reversed(self.hit_items) if length(pos - item[0]) <= 9),
+            key=lambda item: length(pos - item[0]),
+            default=None,
+        )
+
+    def route_press(self, event):
+        pos = event.position()
+        item = self.hit(pos)
+        if self.editing and not self.profile and not item:
+            for center, index in reversed(self.numbers):
+                if length(pos - center) <= 10:
+                    line = self.spots[index].line
+                    item = next((hit for hit in self.hit_items if hit[1].line == line), None)
+                    break
+        if self.editing and event.button() == Qt.RightButton and item:
+            if len(self.shape.selection) > 1:
+                return True
+            self.shape.select([item[1]])
+            self.shape.delete()
+            self.edit_changed()
+            return True
+        if self.profile and event.button() == Qt.MiddleButton:
+            self.drag = ("pan", None, pos.x() + self.xoffset, False)
+            return True
+        if event.button() != Qt.LeftButton:
+            return False
+        if self.editing and item:
+            pt, k, side = item
+            if k in self.shape.selection:
+                self.shape.active = k
+            else:
+                self.shape.select([k])
+            if k.line:
+                self.select_line(k.line)
+            self.drag = (side, k, pos - pt, False)
+            self.edit_changed()
+            return True
+        if self.profile and not self.editing:
+            if item and item[1].line:
+                self.select_line(item[1].line)
+            else:
+                self.drag = ("pan", None, pos.x() + self.xoffset, False)
+            return True
+        if self.editing:
+            if not self.profile and any(length(pos - pt) < 11 for pt, _ in self.hover):
+                return False
+            found = None if self.profile else nearest_line(pos, self.segments)
+            if found:
+                edge, i, t, y = found
+                if 0.001 < t < 0.999:
+                    self.shape.checkpoint()
+                    k = edge.insert(i, t, y)
+                    self.shape.select([k])
+                    self.drag = ("vertex", k, QPointF(), True)
+                    self.edit_changed()
+                return True
+            self.shape.select([])
+            self.drag = ("box", None, pos, False)
+            self.edit_changed()
+            return True
+        return False
+
+    def select_line(self, line):
+        for i, s in enumerate(self.spots):
+            if s.line == line:
+                self.picked.emit(i)
+                break
+
+    def route_move(self, event):
+        if not self.drag:
+            return False
+        side, k, offset, started = self.drag
+        if side == "pan":
+            self.scroll_profile(offset - event.position().x())
+            return True
+        if side == "box":
+            self.marquee = QRectF(offset, event.position()).normalized()
+            self.shape.select(
+                [
+                    v
+                    for pt, v, role in self.hit_items
+                    if role in ("vertex", "height") and self.marquee.contains(pt)
+                ],
+                self.shape.active,
+            )
+            self.edit_changed()
+            return True
+        if not started:
+            self.shape.checkpoint()
+            self.drag = (side, k, offset, True)
+        pos = event.position() - offset
+        moved = self.shape.selection
+        if side == "height":
+            lo, hi = self.yrange
+            y = hi - (pos.y() - self.plot.top()) * (hi - lo) / self.plot.height()
+            dy = round(max(lo, min(hi, y)), 1) - k.y
+            for v in moved:
+                v.y += dy
+        else:
+            box = self.bounds()
+            _, cx, cz, size = MAPS[self.world]
+            rel = (pos - box.center()) / box.width()
+            x = cx + max(-0.5, min(0.5, rel.x())) * size
+            z = cz - max(-0.5, min(0.5, rel.y())) * size
+            if side == "vertex":
+                dx = max(
+                    cx - size / 2 - min(v.x for v in moved),
+                    min(x - k.x, cx + size / 2 - max(v.x for v in moved)),
+                )
+                dz = max(
+                    cz - size / 2 - min(v.z for v in moved),
+                    min(z - k.z, cz + size / 2 - max(v.z for v in moved)),
+                )
+                for v in moved:
+                    v.x += dx
+                    v.z += dz
+            else:
+                mods = event.modifiers()
+                single = bool(mods & Qt.ControlModifier) and not mods & Qt.ShiftModifier
+                k.move_handle(side, x - k.x, z - k.z, single=single)
+                self.last_handle = k, side
+                moved = {k}
+        self.shape.update(moved)
+        self.edit_changed()
+        return True
+
+    def enter_height(self, pos):
+        self.drag = None
+        item = self.hit(pos)
+        if self.editing and item:
+            k = item[1]
+            value, ok = QInputDialog.getDouble(
+                self, "设置高度", "高度（米）", k.y, -10000, 10000, 2
+            )
+            if ok and value != k.y:
+                self.shape.checkpoint()
+                moved = self.shape.selection if k in self.shape.selection else {k}
+                delta = value - k.y
+                for v in moved:
+                    v.y += delta
+                self.shape.update(moved)
+                self.edit_changed()
+        else:
+            self.xzoom = 1
+            self.xoffset = 0
+            self.update()
+
+    def scroll_profile(self, value):
+        self.xoffset = max(0, min(value, self.plot.width() * (self.xzoom - 1)))
+        self.update()
+
+    def scale_profile(self, x, factor):
+        if not hasattr(self, "plot"):
+            return
+        u = x - self.plot.left()
+        new = min(64, max(1, self.xzoom * factor))
+        offset = (self.xoffset + u) * new / self.xzoom - u
+        self.xzoom = new
+        self.scroll_profile(offset)
+
+    def profile_parts(self):
+        if self.showing_detours:
+            for line, points in self.detour_legs():
+                part = [(v, None) for v in points[:-1]]
+                if line in self.transfers:
+                    v = points[0]
+                    part[:1] = [(v, Knot(v.x, v.y, v.z, warp=True))]
+                v = points[-1]
+                part.append((v, Knot(v.x, v.y, v.z, line=line)))
+                yield part
+            return
+        if self.shape:
+            for edge in self.shape.edges:
+                part = [(edge.knots[0], edge.knots[0] if edge.transfer else None)]
+                for i, section in enumerate(edge.samples):
+                    part.extend((p, None) for t, p in section[1:-1])
+                    part.append((edge.knots[i + 1], edge.knots[i + 1]))
+                yield part
+            return
+        if self.trace:
+            yield [(p, None) for p in self.trace]
+            return
+        route = self.route
+        if not route:
+            return
+        path = [v.line if hasattr(v, "line") else [v.x, v.z] for v in route]
+        try:
+            route = sweep.resolve(path, self.spots)
+        except ValueError:
+            return
+        part = []
+        for v in route:
+            line = getattr(v, "line", None)
+            node = self.transfers.get(line)
+            if node:
+                if part:
+                    yield part
+                part = [(node, Knot(node.x, node.y, node.z, warp=True))]
+            if line in self.tracks:
+                samples = self.tracks[line].points
+                part.extend((p, None) for p in samples[:-1])
+                v = samples[-1]
+            part.append((v, Knot(v.x, v.y, v.z, line=line)))
+        if part:
+            yield part
+
+    def paint_profile(self, p):
+        self.hit_items = []
+        self.hover = []
+        self.numbers = []
+        self.plot = box = QRectF(48, 40, self.width() - 70, self.height() - 83)
+        p.fillRect(self.rect(), QColor("#122b4e"))
+        p.setFont(QFont("Microsoft YaHei UI", 9))
+        p.setPen(QColor("#c3e1e5"))
+        p.drawText(QPointF(12, 21), "高度 (m)")
+        p.drawText(QPointF(self.width() - 112, self.height() - 8), "累计距离 (m)")
+        total = 0.0
+        sections = []
+        heights = []
+        for part in self.profile_parts():
+            prev = None
+            points = []
+            for v, k in part:
+                if prev:
+                    total += hypot(v.x - prev.x, v.z - prev.z)
+                points.append((total, v.y, k))
+                heights.append(v.y)
+                prev = v
+            sections.append(points)
+        if not heights:
+            p.drawText(self.rect(), Qt.AlignCenter, "暂无路线")
+            return
+        origin = self.shape.original_position(self.shape.active) if self.editing and self.shape.active else None
+        if origin:
+            heights.append(origin.y)
+        if not self.drag or self.yrange is None:
+            padding = max(10, (max(heights) - min(heights)) * 0.16)
+            self.yrange = (min(heights) - padding, max(heights) + padding)
+        lo, hi = self.yrange
+        scale = box.width() * self.xzoom / max(total, 1)
+        if getattr(self, "focus_line", None):
+            for part in sections:
+                for d, y, k in part:
+                    if k and k.line == self.focus_line:
+                        self.xoffset = max(0, d * scale - box.width() / 2)
+            self.focus_line = None
+        self.xoffset = min(self.xoffset, box.width() * (self.xzoom - 1))
+        for i in range(5):
+            x = box.left() + box.width() * i / 4
+            y = box.bottom() - box.height() * i / 4
+            p.setPen(QPen(QColor("#34537a"), 1))
+            p.drawLine(QPointF(box.left(), y), QPointF(box.right(), y))
+            p.drawLine(QPointF(x, box.top()), QPointF(x, box.bottom()))
+            p.setPen(QColor("#a4c8d0"))
+            p.drawText(
+                QRectF(0, y - 9, 42, 18),
+                Qt.AlignRight | Qt.AlignVCenter,
+                f"{lo + (hi - lo) * i / 4:.0f}",
+            )
+            p.drawText(
+                QRectF(x - 25, box.bottom() + 5, 50, 16),
+                Qt.AlignCenter,
+                f"{(x - box.left() + self.xoffset) / scale:.0f}",
+            )
+        p.save()
+        p.setClipRect(box.adjusted(-12, -22, 12, 10))
+        markers = []
+        order = {
+            v.line: i
+            for i, v in enumerate((s for s in self.route if hasattr(s, "line")), 1)
+        }
+        order.update(getattr(self, "chest_numbers", {}))
+        for part in sections:
+            poly = QPolygonF()
+            for d, y, k in part:
+                pt = QPointF(
+                    box.left() + scale * d - self.xoffset,
+                    box.bottom() - (y - lo) * box.height() / (hi - lo),
+                )
+                poly.append(pt)
+                if k and box.left() - 4 <= pt.x() <= box.right() + 4:
+                    markers.append((pt, k))
+            if len(poly) > 1:
+                p.setPen(QPen(QColor("#68e2c1"), 2.2))
+                p.drawPolyline(poly)
+        labels = []
+        for pt, k in markers:
+            if k.warp:
+                disk(p, pt, 4, "#6abcdc")
+                continue
+            active = self.editing and k in self.shape.selection
+            selected = k.line and self.selected and k.line == self.selected.line
+            if origin and k is self.shape.active:
+                old = QPointF(pt.x(), box.bottom() - (origin.y - lo) * box.height() / (hi - lo))
+                p.setPen(QPen(QColor("#ffdc87"), 1.6, Qt.DashLine))
+                p.drawLine(old, pt)
+                disk(p, old, 7, "#8affd18a")
+            disk(
+                p,
+                pt,
+                7 if active or selected else 5,
+                "#ffffff" if active or selected else "#122f38",
+            )
+            disk(p, pt, 4, "#ffa448" if k.vertex or active else "#79e6c8")
+            if self.editing or k.line:
+                self.hit_items.append((pt, k, "height"))
+            if k.line:
+                p.setPen(QColor("#f4fffd"))
+                text = str(order[k.line])
+                width = p.fontMetrics().horizontalAdvance(text) + 4
+                for off in (-15, 15, -32, 32):
+                    label = QRectF(pt.x() - width / 2, pt.y() + off - 8, width, 16)
+                    if label.bottom() <= box.bottom() + 10 and not any(
+                        label.intersects(old) for old in labels
+                    ):
+                        break
+                labels.append(label)
+                p.drawText(label, Qt.AlignCenter, text)
+        p.restore()
+        if self.editing and self.shape.active:
+            p.setPen(QColor("#ffd18a"))
+            p.drawText(
+                QRectF(85, 4, self.width() - 100, 22),
+                Qt.AlignRight | Qt.AlignVCenter,
+                f"当前高度 {self.shape.active.y:.2f} m"
+                + (f"  ·  高差 {self.shape.active.y - origin.y:+.2f} m" if origin else ""),
+            )

@@ -1,0 +1,906 @@
+"""Sweep capture rules, target selection and live Starlink card inventory."""
+
+from dataclasses import replace
+from functools import lru_cache
+
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt
+from PySide6.QtGui import (
+    QColor,
+    QIcon,
+    QLinearGradient,
+    QPainter,
+    QPen,
+    QPixmap,
+    QPolygonF,
+)
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QCheckBox,
+    QDialog,
+    QDialogButtonBox,
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QSizePolicy,
+    QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+import catch_rules as rules
+from icons import portrait
+from model import FORMS, RARITIES, RARITY_ORDER
+from multi_check import CheckDrag
+from theme import icon
+
+ORDER = RARITY_ORDER
+STYLE = """
+QFrame#capturePanel, QFrame#specialBar {
+    background:white; border:1px solid #cddff1; border-radius:14px;
+}
+QFrame#specialBar {
+    background:qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #ffffff,stop:1 #f4f9ff);
+}
+QFrame#specialBar[active="true"] {
+    background:qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #f6faff,stop:1 #dfedff);
+    border-color:#97bdf6;
+}
+QDialog {background:white}
+QLabel, QCheckBox, QTableWidget, QPushButton, QLineEdit {
+    font:13px 'Microsoft YaHei UI'; color:#183453;
+}
+QLabel {background:transparent;border:none}
+QLabel#captureTitle {font-size:17px;font-weight:bold}
+QLabel#captureHint {color:#58728e}
+QLabel#captureStrong, QCheckBox#specialCheck {font-size:14px;font-weight:bold}
+QLabel#captureSub {color:#58728e;font-size:12px}
+QLabel#captureInfo {color:#2462ce;font-weight:bold}
+QLabel#captureNote {color:#b04c38}
+QLabel#captureBadge {color:#174fa9;background:#dfedff;border-radius:7px;padding:4px 8px;font-size:12px}
+QLabel#captureGood {color:#087963;font-weight:bold}
+QLabel#stockCount {font:bold 16px 'Segoe UI';color:#183453}
+QLabel#stockCount[empty="true"] {color:#b04c38}
+QFrame#stockLine {border:1px solid transparent;border-radius:9px;}
+QFrame#stockLine[preferred="true"] {background:#f0f6ff;border:1px solid #c9dcfb}
+QFrame#stockLine:hover {background:#f6f9ff}
+QPushButton {background:#e9f2ff;padding:8px 12px;border:none;border-radius:8px;color:#224e88;font-weight:bold}
+QPushButton:hover, QPushButton:focus {background:#dceaff}
+QPushButton:checked {background:#dfedff;color:#174fa9}
+QPushButton#primary {background:#2462ce;color:white}
+QPushButton#primary:hover,QPushButton#primary:focus {background:#184faa}
+QPushButton:disabled,QPushButton#primary:disabled {background:#eef3f8;color:#8398b0}
+QPushButton#capturePick {background:#f5f9ff;border:1px solid #e3edf8;padding:0}
+QPushButton#capturePick:hover,QPushButton#capturePick:focus {background:#eaf3ff;border-color:#98bdf2}
+QPushButton#capturePick:pressed {background:#dfedff}
+QPushButton#captureRemove {color:#b04c38;background:transparent;padding:7px}
+QPushButton#captureRemove:hover,QPushButton#captureRemove:focus {background:#ffefeb}
+QLineEdit{background:white;border:1px solid #cddff1;border-radius:8px;padding:8px;
+    placeholder-text-color:#647f99;selection-background-color:#2462ce;selection-color:white}
+QLineEdit:focus{border-color:#2462ce}
+QTableWidget {border:0;background:white;outline:0;gridline-color:transparent}
+QTableWidget::item {border:none;border-bottom:1px solid #f0f4fa;padding-left:4px}
+QTableWidget::item:hover {background:#f0f6ff}
+QHeaderView::section {border:none;background:#eff5fd;color:#466686;font-weight:bold;padding:8px 2px}
+QCheckBox:disabled {color:#8095af}
+QCheckBox#captureCard {spacing:12px;border-radius:8px;padding:4px 10px;border:1px solid #e3edf8;background:white}
+QCheckBox#captureCard:checked {background:#edf5ff;color:#174fa9;border-color:#c4dbfc}
+QCheckBox#captureCard:hover, QCheckBox#captureCard:focus {border-color:#8db8f6}
+QWidget#captureCell[active="true"] {background:#edf5ff}
+QWidget#captureCell:hover {background:#dfedff}
+"""
+
+# Original thumbnail palette, in gameplay grade order (IDs are non-monotonic).
+GRADE_COLORS = dict(
+    zip(
+        rules.NAMES,
+        (
+            "#6887a2",
+            "#22a17d",
+            "#1baeba",
+            "#3674db",
+            "#7354d6",
+            "#b051c5",
+            "#ec6597",
+            "#ed8947",
+            "#dcaa34",
+            "#6ac5f6",
+        ),
+        strict=True,
+    )
+)
+
+
+@lru_cache(maxsize=10)
+def card_image(card):
+    """Small, scalable card backs with a four-point compass ornament."""
+    image = QPixmap(96, 96)
+    image.fill(Qt.transparent)
+    with QPainter(image) as p:
+        p.setRenderHint(QPainter.Antialiasing)
+        p.translate(48, 48)
+        p.rotate(14)
+        base = QColor(GRADE_COLORS[card])
+        paint = QLinearGradient(-27, -36, 26, 36)
+        paint.setColorAt(0, base.lighter(150))
+        paint.setColorAt(0.49, base)
+        paint.setColorAt(1, base.darker(150))
+        if card == rules.RAINBOW:
+            paint.setColorAt(0.2, QColor("#51dcca"))
+            paint.setColorAt(0.48, QColor("#79a5ff"))
+            paint.setColorAt(0.75, QColor("#e982ea"))
+            paint.setColorAt(1, QColor("#efad66"))
+        p.setPen(QPen(base.darker(140), 3))
+        p.setBrush(paint)
+        p.drawRoundedRect(QRectF(-27, -37, 54, 74), 6, 6)
+        p.setPen(QPen(QColor("#ffefc5"), 2))
+        p.drawRoundedRect(QRectF(-22, -32, 44, 64), 3, 3)
+        p.setBrush(base.darker(124))
+        p.drawEllipse(QPointF(0, 0), 16, 16)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#fff7d4"))
+        star = [(0, -26), (5, -5), (20, 0), (5, 5), (0, 26), (-5, 5), (-20, 0), (-5, -5)]
+        p.drawPolygon(QPolygonF([QPointF(x, y) for x, y in star]))
+        for x in (-15, 15):
+            for y in (-25, 25):
+                p.drawEllipse(QPointF(x, y), 2.3, 2.3)
+    image.setDevicePixelRatio(3)
+    return image
+
+
+def avatars(ids, size=40, *, width=0):
+    portraits = [portrait(k) for k in ids if k in FORMS]
+    stride = size * 4 // 5
+    used = size + max(0, len(portraits) - 1) * stride
+    width = max(width, used)
+    pix = QPixmap(width * 2, size * 2)
+    pix.fill(Qt.transparent)
+    with QPainter(pix) as p:
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        for j, image in enumerate(portraits):
+            p.drawImage(QRectF(width - used + j * stride * 2, 0, size * 2, size * 2), image)
+    pix.setDevicePixelRatio(2)
+    return pix
+
+
+def set_flag(widget, key, on):
+    if widget.property(key) != on:
+        widget.setProperty(key, on)
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
+        widget.update()
+
+
+def label(text, style="captureHint"):
+    obj = QLabel(text)
+    obj.setObjectName(style)
+    return obj
+
+
+def picture(pixmap):
+    obj = QLabel()
+    obj.setPixmap(pixmap)
+    return obj
+
+
+def button(text, fun, style="select", glyph=None):
+    obj = QPushButton(text)
+    obj.setObjectName(style)
+    obj.setCursor(Qt.PointingHandCursor)
+    obj.setAutoDefault(False)
+    if glyph:
+        obj.setIcon(icon(glyph, "#fff" if style == "primary" else "#315b88"))
+    obj.clicked.connect(fun)
+    return obj
+
+
+def table(headings):
+    obj = QTableWidget(0, len(headings))
+    obj.setHorizontalHeaderLabels(headings)
+    obj.verticalHeader().hide()
+    obj.setSelectionMode(QAbstractItemView.NoSelection)
+    obj.setEditTriggers(QAbstractItemView.NoEditTriggers)
+    obj.setShowGrid(False)
+    obj.setFocusPolicy(Qt.NoFocus)
+    return obj
+
+
+def centered(box, *, check=False, fill=False):
+    w = QWidget()
+    row = QHBoxLayout(w)
+    row.setContentsMargins(4, 5, 4, 5)
+    if fill:
+        row.addWidget(box)
+    else:
+        row.addWidget(box, 0, Qt.AlignCenter)
+    if check:
+        w.setObjectName("captureCell")
+        w.setAttribute(Qt.WA_StyledBackground)
+        set_flag(w, "active", box.isChecked())
+        box.toggled.connect(lambda on: set_flag(w, "active", on))
+    return w
+
+
+def footer(dialog, layout, status):
+    actions = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+    ok = actions.button(QDialogButtonBox.Ok)
+    ok.setText("确定")
+    ok.setObjectName("primary")
+    ok.setIcon(icon("check", "#ffffff", 16))
+    ok.setDefault(True)
+    actions.button(QDialogButtonBox.Cancel).setText("取消")
+    for item in actions.buttons():
+        item.setCursor(Qt.PointingHandCursor)
+    actions.accepted.connect(dialog.accept)
+    actions.rejected.connect(dialog.reject)
+    row = QHBoxLayout()
+    row.addWidget(status, 1)
+    row.addWidget(actions)
+    layout.addLayout(row)
+
+
+class Targets(QDialog):
+    def __init__(self, parent, selected):
+        super().__init__(parent)
+        self.setStyleSheet(STYLE)
+        self.setWindowTitle("选择捕捉目标")
+        self.resize(848, min(564, self.screen().availableGeometry().height() - 50))
+        box = QVBoxLayout(self)
+        box.setContentsMargins(18, 16, 18, 16)
+        box.setSpacing(12)
+        bar = QHBoxLayout()
+        self.search = QLineEdit()
+        self.search.setClearButtonEnabled(True)
+        self.search.setPlaceholderText("搜索种族或任一进化形态")
+        self.search.addAction(icon("search"), QLineEdit.LeadingPosition)
+        bar.addWidget(self.search, 1)
+        self.only_selected = button("只看已选", self.filter_rows)
+        self.only_selected.setCheckable(True)
+        bar.addWidget(self.only_selected)
+        bar.addWidget(button("清空选择", self.clear))
+        box.addLayout(bar)
+        box.addWidget(
+            label("按住左键拖动可连续勾选。点击稀有度列名，可批量勾选或取消当前列表中的目标。")
+        )
+        self.grid = table(["奇波种族", *(RARITIES[k] for k in ORDER)])
+        header = self.grid.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.Stretch)
+        header.setSectionResizeMode(0, QHeaderView.Fixed)
+        header.setSectionsClickable(True)
+        header.sectionClicked.connect(self.toggle_column)
+        for col in range(1, len(ORDER) + 1):
+            self.grid.horizontalHeaderItem(col).setToolTip(
+                "选择或取消当前列表中的" + RARITIES[ORDER[col - 1]] + "奇波"
+            )
+        self.grid.setColumnWidth(0, 222)
+        self.grid.setIconSize(QSize(92, 36))
+        box.addWidget(self.grid, 1)
+        self.no_results = label("没有符合条件的种族，试试其他名称或取消「只看已选」。")
+        self.no_results.setAlignment(Qt.AlignCenter)
+        box.addWidget(self.no_results, 1)
+        self.checks = {}
+        self.drag = CheckDrag(self.grid, lambda *_: self.filter_rows())
+        self.names = []
+        self.families = sorted(
+            rules.FAMILIES, key=lambda p: (not any(k == p for k, _ in selected), FORMS[p]["dex"], p)
+        )
+        self.grid.setRowCount(len(self.families))
+        for i, p in enumerate(self.families):
+            name = rules.FAMILIES[p]
+            chain = " → ".join(FORMS[k]["name"] for k in FORMS[p]["chain"] if k in FORMS)
+            self.names.append(name + " " + chain)
+            title = QTableWidgetItem(QIcon(avatars(FORMS[p]["chain"], 36, width=92)), name)
+            title.setToolTip(chain)
+            self.grid.setItem(i, 0, title)
+            self.grid.setRowHeight(i, 50)
+            for j, k in enumerate(ORDER, 1):
+                cell = QCheckBox()
+                tip = rules.target_name((p, k))
+                cell.setAccessibleName(tip)
+                cell.setToolTip(tip)
+                cell.setChecked((p, k) in selected)
+                self.checks[p, k] = cell
+                self.grid.setCellWidget(i, j, centered(cell, check=True))
+                self.drag.add(cell, self.grid.cellWidget(i, j))
+                cell.toggled.connect(self.update_count)
+                cell.clicked.connect(self.filter_rows)
+        self.search.textChanged.connect(self.filter_rows)
+        self.count = label("", "captureInfo")
+        self.update_count()
+        self.filter_rows()
+        footer(self, box, self.count)
+
+    def toggle_column(self, column):
+        if not column:
+            return
+        cells = [
+            self.checks[p, ORDER[column - 1]]
+            for i, p in enumerate(self.families)
+            if not self.grid.isRowHidden(i)
+        ]
+        value = not all(c.isChecked() for c in cells)
+        for c in cells:
+            c.setChecked(value)
+        self.filter_rows()
+
+    def clear(self):
+        for c in self.checks.values():
+            c.setChecked(False)
+        self.filter_rows()
+
+    def update_count(self):
+        chosen = self.selected()
+        self.count.setText(f"已选 {len({p for p, _ in chosen})} 个种族 · {len(chosen)} 项")
+
+    def filter_rows(self):
+        keyword = self.search.text().strip()
+        show_selected = self.only_selected.isChecked()
+        selected = {p for p, _ in self.selected()}
+        visible = 0
+        for i, n in enumerate(self.names):
+            hide = keyword not in n or (show_selected and self.families[i] not in selected)
+            self.grid.setRowHidden(i, hide)
+            visible += int(not hide)
+        self.grid.setVisible(visible > 0)
+        self.no_results.setVisible(not visible)
+
+    def selected(self):
+        return tuple(k for k, c in self.checks.items() if c.isChecked())
+
+
+class Cards(QDialog):
+    def __init__(self, parent, selected):
+        super().__init__(parent)
+        self.setStyleSheet(STYLE)
+        self.setWindowTitle("选择星结卡")
+        self.setMinimumWidth(440)
+        box = QVBoxLayout(self)
+        box.setContentsMargins(18, 16, 18, 16)
+        compact = self.screen().availableGeometry().height() < 610
+        box.setSpacing(3 if compact else 6)
+        bar = QHBoxLayout()
+        bar.addWidget(label("常规星结卡", "captureTitle"))
+        bar.addStretch()
+        bar.addWidget(button("全选", lambda: self.select_all(rules.CARDS)))
+        stocked = button(
+            "仅选有库存", lambda: self.select_all(k for k in rules.CARDS if parent.stock.get(k, 0))
+        )
+        stocked.setEnabled(bool(parent.stock))
+        bar.addWidget(stocked)
+        bar.addWidget(button("清空", lambda: self.select_all(())))
+        box.addLayout(bar)
+        box.addWidget(label("从上到下依次使用，按住左键拖动可连续选择。"))
+        self.checks = {}
+        self.drag = CheckDrag(self)
+        self.count = label("", "captureInfo")
+        for k, name in rules.CARDS.items():
+            c = QCheckBox(name + "的星结卡")
+            c.setObjectName("captureCard")
+            c.setIcon(QIcon(card_image(k)))
+            icon_size = 22 if compact else 28
+            c.setIconSize(QSize(icon_size, icon_size))
+            c.setChecked(k in selected)
+            n = parent.stock.get(k)
+            c.setAccessibleName(f"{name}的星结卡，库存{n if n is not None else '未知'}")
+            inner = QHBoxLayout(c)
+            inner.setContentsMargins(0, 0, 12, 0)
+            inner.addStretch()
+            count = label(
+                f"库存  {n if n is not None else '—'}", "captureNote" if n == 0 else "captureHint"
+            )
+            count.setAttribute(Qt.WA_TransparentForMouseEvents)
+            inner.addWidget(count)
+            self.checks[k] = c
+            box.addWidget(c)
+            self.drag.add(c)
+            c.toggled.connect(self.update_count)
+        box.addWidget(
+            label(
+                "全局捕捉已开启，此处选卡仅用于普通奇波。"
+                if parent.any_special
+                else "勾选「幻彩抓闪光」后，纯闪光只用幻彩卡，缺卡按 Esc 暂停。"
+            )
+        )
+        self.update_count()
+        footer(self, box, self.count)
+
+    def select_all(self, keys):
+        selected = set(keys)
+        for k, c in self.checks.items():
+            c.setChecked(k in selected)
+
+    def update_count(self):
+        self.count.setText(f"已选 {len(self.selected())} 种")
+
+    def selected(self):
+        return tuple(k for k, c in self.checks.items() if c.isChecked())
+
+
+class SpecialBar(QFrame):
+    """Forward clicks on the title, description or blank space to the switch."""
+
+    def __init__(self, switch):
+        super().__init__()
+        self.switch = switch
+        self.setObjectName("specialBar")
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.switch.click()
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
+
+
+class Switch(QCheckBox):
+    """A switch still participates in CheckDrag and keyboard input."""
+
+    def __init__(self, name):
+        super().__init__()
+        self.setAccessibleName(name)
+        self.setFixedSize(40, 24)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def hitButton(self, point):
+        return self.rect().contains(point)
+
+    def paintEvent(self, event):
+        with QPainter(self) as p:
+            p.setRenderHint(QPainter.Antialiasing)
+            color = "#2462ce" if self.isChecked() else "#94abc4"
+            if not self.isEnabled():
+                color = "#d7e1ed"
+            elif self.underMouse():
+                color = "#184faa" if self.isChecked() else "#6585a8"
+            p.setPen(QPen(QColor("#184faa"), 1) if self.hasFocus() else Qt.NoPen)
+            p.setBrush(QColor(color))
+            p.drawRoundedRect(QRectF(1, 1, 38, 22), 11, 11)
+            p.setPen(Qt.NoPen)
+            p.setBrush(Qt.white)
+            p.drawEllipse(QPointF(28 if self.isChecked() else 12, 12), 8, 8)
+
+
+def pick_button(title, detail, graphic, tooltip, slot):
+    btn = button("", slot, "capturePick")
+    btn.setToolTip(tooltip)
+    btn.setAccessibleName(tooltip.replace("\n", "，"))
+    btn.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+    row = QHBoxLayout(btn)
+    row.setContentsMargins(8, 4, 9, 4)
+    row.setSpacing(7)
+    row.addWidget(picture(graphic))
+    lines = QVBoxLayout()
+    lines.setSpacing(2)
+    lines.addWidget(label(title, "captureStrong"))
+    lines.addWidget(label(detail, "captureSub"))
+    row.addLayout(lines, 1)
+    row.addWidget(picture(icon("edit", "#587ca9", 15).pixmap(15, 15)))
+    for child in btn.findChildren(QLabel):
+        child.setAttribute(Qt.WA_TransparentForMouseEvents)
+    return centered(btn, fill=True)
+
+
+def target_cell(rule, slot):
+    if not rule.targets:
+        return pick_button(
+            "选择种族",
+            "点击选择稀有度",
+            icon("target", size=29).pixmap(29, 29),
+            "选择种族和稀有度",
+            slot,
+        )
+    families = list(dict.fromkeys(k for k, _ in rule.targets))
+    names = "\n".join(rules.target_name(v) for v in rule.targets)
+    if len(families) == 1:
+        title = rules.FAMILIES[families[0]]
+        types = {kind for _, kind in rule.targets}
+        if len(types) == len(ORDER):
+            detail = "全部稀有度"
+        elif len(types) == len(ORDER) - 1 and 0 not in types:
+            detail = "全部特殊类型"
+        elif len(types) > 2:
+            detail = f"{len(types)} 种稀有度"
+        else:
+            detail = " · ".join(RARITIES[k] for k in ORDER if k in types)
+    else:
+        title = f"{len(families)} 个种族"
+        detail = f"{len(rule.targets)} 项目标"
+    image = avatars(families[:3], 32 if len(families) > 1 else 42)
+    return pick_button(title, detail, image, names, slot)
+
+
+def card_cell(rule, stock, any_special, slot):
+    chosen = [k for k in rules.CARDS if k in rule.cards]
+    card = next((k for k in chosen if stock.get(k)), None)
+    tooltip = " → ".join(rules.CARDS[k] for k in chosen)
+    kinds = {kind for _, kind in rule.targets}
+    if any_special and kinds and 0 not in kinds:
+        best = rules.best_card(stock)
+        detail = f"先用{rules.CARDS[best]}卡" if best else "缺少常规卡" if stock else "等待库存"
+        graphic = card_image(best) if best else icon("star", size=25).pixmap(25, 25)
+        return pick_button(
+            "跟随全局设置", detail, graphic, "原选卡顺序 · " + (tooltip or "未选择"), slot
+        )
+    protect_shiny = not any_special and rules.SHINY in kinds and rule.rainbow
+    if protect_shiny and kinds == {rules.SHINY}:
+        return pick_button(
+            "仅用幻彩卡",
+            "缺卡按 Esc 暂停",
+            card_image(rules.RAINBOW),
+            "纯闪光只用幻彩卡，缺卡按 Esc 暂停游戏。点击可配置其他目标使用的常规卡。",
+            slot,
+        )
+    if not chosen:
+        return pick_button(
+            "选择星结卡", "暂无常规卡", icon("plus", size=25).pixmap(25, 25), "选择常规星结卡", slot
+        )
+    title = (
+        "全部常规卡"
+        if len(chosen) == len(rules.CARDS)
+        else " → ".join(rules.CARDS[k] for k in chosen[:2])
+    )
+    if 2 < len(chosen) < len(rules.CARDS):
+        title = f"已选 {len(chosen)} 种卡"
+    detail = f"先用{rules.CARDS[card]}卡" if card else "所选卡已用完" if stock else "等待库存"
+    if any_special and kinds - {0}:
+        detail = "仅普通奇波使用"
+    elif protect_shiny:
+        detail = "仅其他目标使用"
+        tooltip = "纯闪光只用幻彩卡，缺卡按 Esc 暂停游戏。\n其他目标使用 " + tooltip
+    return pick_button(title, detail, card_image(card or chosen[0]), tooltip, slot)
+
+
+def rainbow_cell(rule, stock, any_special, index):
+    """Pure shiny protection stays selectable even when every card is depleted."""
+    box = QCheckBox()
+    box.setAccessibleName(f"第 {index + 1} 项使用幻彩卡抓闪光")
+    box.setChecked(rule.rainbow)
+    shiny = any(k == rules.SHINY for _, k in rule.targets)
+    box.setEnabled(not any_special and (rule.rainbow or shiny))
+    if any_special:
+        text, tip = "全局优先", "全局捕捉仅用常规卡。关闭「抓任意特殊奇波」后恢复单项设置。"
+    elif not shiny:
+        text, tip = "先选闪光", "请在稀有度中选择「闪光」。闪光异色和闪光星彩只使用常规卡。"
+    else:
+        count = stock.get(rules.RAINBOW)
+        text = "等待库存" if count is None else f"剩余 {count} 张"
+        if count == 0:
+            text = "缺卡按 Esc 暂停" if rule.rainbow else "0 张 · 可预选"
+        tip = "勾选后，遇到纯闪光只用幻彩卡，缺卡按 Esc 暂停游戏。闪光异色和闪光星彩仍用常规卡。"
+    cell = QWidget()
+    layout = QVBoxLayout(cell)
+    layout.setContentsMargins(2, 4, 2, 4)
+    layout.setSpacing(3)
+    layout.setAlignment(Qt.AlignCenter)
+    layout.addWidget(box, 0, Qt.AlignCenter)
+    hint = label(text, "captureSub")
+    hint.setAttribute(Qt.WA_TransparentForMouseEvents)
+    layout.addWidget(hint, 0, Qt.AlignCenter)
+    cell.setToolTip(tip)
+    box.setToolTip(tip)
+    return cell, box
+
+
+class CatchPage(QWidget):
+    def __init__(self, parent=None, path=rules.FILE):
+        super().__init__(parent)
+        self.setObjectName("catchPage")
+        self.setStyleSheet(STYLE)
+        self.path = path
+        self.stock = {}
+        self.removed = None
+        panes = QHBoxLayout(self)
+        panes.setContentsMargins(0, 0, 0, 0)
+        panes.setSpacing(12)
+        main = QVBoxLayout()
+        main.setSpacing(12)
+        panes.addLayout(main, 4)
+        self.special_check = Switch("抓任意特殊奇波")
+        self.special_bar = SpecialBar(self.special_check)
+        row = QHBoxLayout(self.special_bar)
+        row.setContentsMargins(16, 14, 16, 14)
+        row.setSpacing(12)
+        row.addWidget(picture(icon("star", "#c99740", 29).pixmap(29, 29)))
+        description = QVBoxLayout()
+        description.setSpacing(4)
+        description.addWidget(label("抓任意特殊奇波", "captureTitle"))
+        subtitle = label("用最高级常规卡捕捉附近的非普通奇波，不使用幻彩卡。确认捕获后继续扫荡。")
+        subtitle.setWordWrap(True)
+        description.addWidget(subtitle)
+        row.addLayout(description, 1)
+        self.special_card = label("", "captureBadge")
+        row.addWidget(self.special_card)
+        self.special_check.setObjectName("specialCheck")
+        self.special_check.clicked.connect(
+            lambda checked: self.commit(self.items, any_special=checked)
+        )
+        row.addWidget(self.special_check)
+        main.addWidget(self.special_bar)
+
+        panel = QFrame()
+        panel.setObjectName("capturePanel")
+        main.addWidget(panel, 1)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(14, 14, 14, 12)
+        layout.setSpacing(10)
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        head.addWidget(label("捕捉规则", "captureTitle"))
+        head.addWidget(label("捕捉boss最低保护血量", "captureStrong"))
+        self.protection_box = QSpinBox()
+        self.protection_box.setRange(1, 100)
+        self.protection_box.setSuffix("%")
+        self.protection_box.setMinimumWidth(108)
+        self.protection_box.setKeyboardTracking(False)
+        self.protection_box.setToolTip("仅比较最后一管的剩余百分比。低于此值时只用循环位普攻或重击。")
+        head.addWidget(self.protection_box)
+        self.count = label("", "captureHint")
+        head.addWidget(self.count)
+        head.addStretch()
+        self.undo_button = button("撤销删除", self.undo_remove)
+        head.addWidget(self.undo_button)
+        self.add_button = button("新建捕捉项", self.add, "primary", "plus")
+        head.addWidget(self.add_button)
+        layout.addLayout(head)
+
+        self.grid = table(["种族与稀有度", "星结卡优先级", "幻彩抓闪光", "操作", "自动捕捉"])
+        self.drag = CheckDrag(self.grid, self.apply_checks)
+        h = self.grid.horizontalHeader()
+        for i in (0, 1):
+            h.setSectionResizeMode(i, QHeaderView.Stretch)
+        for i, width in ((2, 116), (3, 56), (4, 84)):
+            h.setSectionResizeMode(i, QHeaderView.Fixed)
+            self.grid.setColumnWidth(i, width)
+        self.grid.verticalHeader().setDefaultSectionSize(72)
+        layout.addWidget(self.grid, 1)
+        self.empty = QWidget()
+        no_rules = QVBoxLayout(self.empty)
+        no_rules.addStretch()
+        no_rules.addWidget(picture(avatars([500002, 500518, 500001], 56)), 0, Qt.AlignCenter)
+        no_rules.addWidget(label("暂无单独的捕捉规则", "captureStrong"), 0, Qt.AlignCenter)
+        no_rules.addWidget(label("新建捕捉项，为不同种族和稀有度指定星结卡。"), 0, Qt.AlignCenter)
+        no_rules.addStretch()
+        layout.addWidget(self.empty, 1)
+
+        self.status = label("", "captureNote")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        help_row = QHBoxLayout()
+        help_row.addWidget(picture(icon("shield", "#58728e", 16).pixmap(16, 16)))
+        hint = label(
+            "BOSS 最后一管低于保护血量时仅用循环位普攻或重击。狂暴期间不投卡。",
+            "captureSub",
+        )
+        hint.setToolTip(
+            "最后一管之前按完整方案压血。单管 BOSS 从第一管开始判断保护血量。\n"
+            "进入保护阶段禁用 Q、E、R 和破防，只用循环位普攻或重击。未配置这两种动作时使用普攻。\n"
+            "达到该 BOSS 的捕捉线后停手瞄准。无法读取捕捉线时停止压血与投卡。\n"
+            "狂暴期间不投卡。仅在狂暴中连续三次锁定失败后，暂停锁定，只格挡、闪避，不反击。\n"
+            "捕捉时不反击。技能或狂暴禁捕时等待解除，已发出的技能仍可能造成伤害。\n"
+            "单项的幻彩卡仅用于纯闪光。开启「抓任意特殊奇波」后不使用幻彩卡。"
+        )
+        hint.setWordWrap(True)
+        help_row.addWidget(hint, 1)
+        layout.addLayout(help_row)
+        self.build_stock(panes)
+        self.error = ""
+        try:
+            saved = rules.load(path)
+        except (OSError, ValueError) as exc:
+            self.error = str(exc)
+            saved = []
+            self.add_button.setEnabled(False)
+        self.any_special = getattr(saved, "any_special", False)
+        self.items = list(saved)
+        self.boss_protection = getattr(saved, "boss_protection", rules.DEFAULT_BOSS_PROTECTION)
+        self.protection_box.setValue(self.boss_protection)
+        self.protection_box.setEnabled(not self.error)
+        self.protection_box.valueChanged.connect(self.save_protection)
+        self.render()
+
+    def save_protection(self, value):
+        try:
+            rules.save(self.items, self.path, any_special=self.any_special, boss_protection=value)
+        except (OSError, ValueError) as exc:
+            self.protection_box.blockSignals(True)
+            self.protection_box.setValue(self.boss_protection)
+            self.protection_box.blockSignals(False)
+            self.render(str(exc))
+            return
+        self.boss_protection = value
+
+    def set_frame(self, frame):
+        cards = frame.cards if frame else {}
+        if cards != self.stock:
+            self.stock = cards.copy()
+            if self.drag.last is None:
+                self.render()
+
+    def commit(self, items, note="", *, any_special=None):
+        if any_special is None:
+            any_special = self.any_special
+        try:
+            rules.save(items, self.path, any_special=any_special, boss_protection=self.boss_protection)
+        except (OSError, ValueError) as exc:
+            self.render(str(exc))
+            return
+        self.removed = None
+        self.items = items
+        self.any_special = any_special
+        self.render(note)
+        return True
+
+    def add(self):
+        self.commit([*self.items, rules.Rule()])
+        self.grid.scrollToBottom()
+
+    def remove(self, i):
+        before = self.items
+        if self.commit(before[:i] + before[i + 1 :]):
+            self.removed = before
+            self.undo_button.show()
+
+    def undo_remove(self):
+        if self.removed is not None:
+            self.commit(self.removed)
+
+    def update_item(self, i, **changes):
+        self.apply_updates([(i, changes)])
+
+    def apply_checks(self, keys, checked):
+        self.apply_updates([(i, {field: checked}) for i, field in keys])
+
+    def apply_updates(self, updates):
+        items = self.items.copy()
+        note = ""
+        for i, changes in updates:
+            value = replace(items[i], **changes)
+            reason = value.reason(self.stock, items[:i] + items[i + 1 :]) if value.enabled else ""
+            if reason:
+                note = note or reason
+                value = replace(value, enabled=False)
+            items[i] = value
+        self.commit(items, note)
+
+    def pick(self, i, kind):
+        rule = self.items[i]
+        dlg = Targets(self, rule.targets) if kind == "targets" else Cards(self, rule.cards)
+        if dlg.exec() == QDialog.Accepted:
+            changes = {kind: dlg.selected()}
+            if kind == "targets" and not any(k == rules.SHINY for _, k in dlg.selected()):
+                changes["rainbow"] = False
+            self.update_item(i, **changes)
+        dlg.deleteLater()
+
+    def build_stock(self, panes):
+        panel = QFrame()
+        panel.setObjectName("capturePanel")
+        panel.setMinimumWidth(214)
+        panel.setMaximumWidth(306)
+        panes.addWidget(panel, 1)
+        counts = QVBoxLayout(panel)
+        counts.setContentsMargins(14, 15, 14, 12)
+        counts.setSpacing(3)
+        head = QHBoxLayout()
+        head.addWidget(label("星结卡库存", "captureTitle"))
+        head.addStretch()
+        self.stock_state = label("", "captureSub")
+        head.addWidget(self.stock_state)
+        counts.addLayout(head)
+        counts.addSpacing(5)
+        self.counts = {}
+        self.stock_rows = {}
+        self.priority_marks = {}
+        for grade, (k, name) in enumerate(rules.NAMES.items(), 1):
+            row = QFrame()
+            row.setObjectName("stockLine")
+            usage = "仅用于单独配置的纯闪光目标" if k == rules.RAINBOW else f"常规卡第 {grade} 级"
+            row.setToolTip(f"{name}的星结卡 · {usage}")
+            inner = QHBoxLayout(row)
+            inner.setContentsMargins(6, 2, 10, 2)
+            inner.setSpacing(6)
+            inner.addWidget(picture(card_image(k)))
+            inner.addWidget(label(name, "captureStrong"))
+            mark = label("首选", "captureInfo")
+            inner.addWidget(mark)
+            inner.addStretch()
+            number = label("", "stockCount")
+            inner.addWidget(number)
+            self.counts[k] = number
+            self.priority_marks[k] = mark
+            self.stock_rows[k] = row
+            counts.addWidget(row, 1)
+
+    def update_stock(self, card):
+        self.stock_state.setText("已同步" if self.stock else "未连接")
+        for k in rules.NAMES:
+            n = self.stock.get(k)
+            number = self.counts[k]
+            number.setText(f"{n:,}" if n is not None else "—")
+            set_flag(number, "empty", n == 0)
+            preferred = card == k and self.any_special
+            set_flag(self.stock_rows[k], "preferred", preferred)
+            self.priority_marks[k].setVisible(preferred)
+
+    def render(self, note=""):
+        card = rules.best_card(self.stock)
+        self.special_check.setChecked(self.any_special)
+        self.special_check.setEnabled(not self.error and (self.any_special or card is not None))
+        self.special_bar.setCursor(
+            Qt.PointingHandCursor if self.special_check.isEnabled() else Qt.ArrowCursor
+        )
+        self.special_bar.setToolTip(
+            "所有特殊奇波都将使用最高级常规卡，不使用幻彩卡。开启需要背包内有常规星结卡。"
+        )
+        set_flag(self.special_bar, "active", self.any_special)
+        self.grid.horizontalHeaderItem(2).setText(
+            "幻彩已暂停" if self.any_special else "幻彩抓闪光"
+        )
+        self.special_card.setText(
+            f"首选 · {rules.CARDS[card]}卡"
+            if card is not None
+            else "缺少常规卡"
+            if self.stock
+            else "等待库存"
+        )
+        self.update_stock(card)
+        self.count.setText(f"已开启 {sum(r.enabled for r in self.items)} / {len(self.items)} 项")
+        self.undo_button.setVisible(self.removed is not None)
+        self.empty.setVisible(not self.items)
+        self.grid.setVisible(bool(self.items))
+        self.drag.clear()
+        scroll = self.grid.verticalScrollBar().value()
+        self.grid.setRowCount(0)
+        self.grid.setRowCount(len(self.items))
+        reasons = []
+        for i, r in enumerate(self.items):
+            self.grid.setCellWidget(i, 0, target_cell(r, lambda _, j=i: self.pick(j, "targets")))
+            self.grid.setCellWidget(
+                i,
+                1,
+                card_cell(r, self.stock, self.any_special, lambda _, j=i: self.pick(j, "cards")),
+            )
+            cell, rainbow = rainbow_cell(r, self.stock, self.any_special, i)
+            rainbow.clicked.connect(lambda checked, j=i: self.update_item(j, rainbow=checked))
+            self.grid.setCellWidget(i, 2, cell)
+            self.drag.add(rainbow, cell, (i, "rainbow"))
+            remove = button("", lambda _, j=i: self.remove(j), "captureRemove")
+            remove.setIcon(icon("trash", "#b04c38"))
+            remove.setIconSize(QSize(18, 18))
+            remove.setToolTip(f"删除第 {i + 1} 项")
+            remove.setAccessibleName(remove.toolTip())
+            self.grid.setCellWidget(i, 3, centered(remove))
+            reason = r.reason(self.stock, self.items[:i] + self.items[i + 1 :])
+            enable = Switch(f"第 {i + 1} 项自动捕捉")
+            enable.setChecked(r.enabled)
+            enable.setEnabled(r.enabled or not reason)
+            enable.setToolTip(reason or "下一个扫荡站点自动生效")
+            enable.clicked.connect(lambda checked, j=i: self.update_item(j, enabled=checked))
+            cell = centered(enable)
+            cell.setToolTip(enable.toolTip())
+            self.grid.setCellWidget(i, 4, cell)
+            self.drag.add(enable, cell, (i, "enabled"))
+            if reason:
+                reasons.append(f"第 {i + 1} 项 · {reason}")
+        self.grid.verticalScrollBar().setValue(scroll)
+        warning = self.error or note
+        if not self.stock:
+            status = "等待游戏背包数据"
+        elif self.any_special and card is None:
+            status = "常规卡已用完，遇到特殊奇波将暂停扫荡"
+            warning = warning or status
+        elif reasons:
+            status = ("单项设置 · " if self.any_special else "") + reasons[0]
+            warning = warning or status
+        elif self.any_special:
+            status = "全局捕捉已开启 · 特殊奇波不使用幻彩卡，单项选卡仅对普通奇波生效"
+        elif not self.items:
+            status = "可直接开启「抓任意特殊奇波」，无需新建捕捉项。"
+        else:
+            status = "更改自动保存，下一个扫荡站点生效。按住左键拖动可连续勾选。"
+        self.status.setStyleSheet("color:#b04c38" if warning else "color:#58728e")
+        self.status.setText(warning or status)
