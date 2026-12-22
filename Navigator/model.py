@@ -161,6 +161,7 @@ class Frame:
     camera: tuple[float, float, float] | None = None
     group_start: int | None = None
     walk_enabled: bool | None = None
+    mount_floor: bool | None = None
 
     def refreshed_after(self, previous):
         """All slices must be newer than the action being checked."""
@@ -561,6 +562,8 @@ def parse(text):
             f.walk_enabled = v[0] == "1"
         elif tag == "GROUND" and v in (["0"], ["1"]):
             f.grounded = v[0] == "1"
+        elif tag == "MOUNT_FLOOR" and v in (["0"], ["1"]):
+            f.mount_floor = v[0] == "1"
         elif tag == "RIDE" and len(v) in (2, 3):
             try:
                 speed, duration = map(float, v[:2])

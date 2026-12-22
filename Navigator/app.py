@@ -91,7 +91,7 @@ from scaled_window import ScaledWindow
 from region_bosses import boss_for
 from system_path import Shape
 from tasks import Tasks, route_empty
-from theme import ASSETS, STYLE, icon, nav_icon, paint_sky
+from theme import ASSETS, STYLE, ComboBox, icon, nav_icon, paint_sky, sync_scroll_widgets
 
 BOSS_SETTING = DATA / "routes" / "avoid-boss.json"
 
@@ -144,6 +144,7 @@ def table(columns):
     t.setSelectionMode(QAbstractItemView.SingleSelection)
     t.setEditTriggers(QAbstractItemView.NoEditTriggers)
     t.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+    sync_scroll_widgets(t)
     t.setShowGrid(False)
     t.verticalHeader().hide()
     t.verticalHeader().setDefaultSectionSize(40)
@@ -547,7 +548,7 @@ class App(QWidget):
         saved = QHBoxLayout(self.saved_panel)
         saved.setContentsMargins(0, 0, 0, 0)
         saved.addWidget(label("已存路径"))
-        self.picker = QComboBox()
+        self.picker = ComboBox()
         self.picker.setMinimumContentsLength(3)
         self.picker.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.picker.activated.connect(self.switch_record)

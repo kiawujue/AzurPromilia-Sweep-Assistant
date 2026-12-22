@@ -6,6 +6,23 @@ from pathlib import Path
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QIcon, QLinearGradient, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
+from PySide6.QtWidgets import QComboBox
+
+
+class ComboBox(QComboBox):
+    """Keep the field in the scaled page but open its list in screen coordinates."""
+
+    def __init__(self):
+        super().__init__()
+        # Set this on the owner before Qt creates or embeds the popup.
+        self.setWindowFlag(Qt.BypassGraphicsProxyWidget, True)
+
+
+def sync_scroll_widgets(view):
+    """Keep cell and item widgets aligned inside the scaled graphics proxy."""
+    for bar in (view.verticalScrollBar(), view.horizontalScrollBar()):
+        bar.valueChanged.connect(view.updateEditorGeometries)
+
 
 PATHS = {
     "search": "M17 10.5a6.5 6.5 0 1 1-13 0 6.5 6.5 0 0 1 13 0M15.6 15.6 21 21",

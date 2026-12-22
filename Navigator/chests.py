@@ -22,15 +22,17 @@ import sweep
 from aiming import Aim
 from boss_avoid import contains, crosses, zones_for
 from bridge import Endpoint
-from following import XYZ
+from following import PLUNGE_HEIGHT, XYZ
 from model import BASE, BOSSES, DATA, ROOT, WORLDS, Spot, transfer_nodes
 from travel import (
     DailyReplay,
     MountUnavailable,
     RetrySegment,
+    OpenerFailed,
     Travel,
     flight_keys,
     recovery_node,
+    short_ground_leg,
     toward,
 )
 
@@ -69,6 +71,8 @@ class Sample:
     remote: dict[int, Chest] | None = None
     floor: bool | None = None
     collected: dict | None = None
+    selected: int = -1
+    choices: tuple[int, ...] = ()
 
 
 def decode(line, f):
@@ -84,9 +88,15 @@ def decode(line, f):
         origin, *rows = other.split(";")
         if int(origin) in WORLDS and int(origin) != world:
             remote, _ = parse_boxes(int(origin), rows, collected)
+    selected = -1
+    choices = ()
+    if len(ground) > 1:
+        selected, choices = ground[1], tuple(ground[2:])
+        if not 0 <= selected < len(choices) or choices[selected] != ready:
+            selected, choices, ready = -1, (), 0
     return Sample(
         ms, ready, active, complete, remote, ground[0] == 1 if ground and ground[0] >= 0 else None,
-        collected,
+        collected, selected, choices,
     )
 
 
@@ -283,31 +293,30 @@ def freeze_layout(world, boxes, legs, origin):
     }
 
 
-def pickup_stages(legs, pending):
-    """Keep the approach through claimed boxes, dropping finished warp sections."""
-    chain = []
+def pending_legs(legs, pending):
+    """Keep the section's transfer, never a claimed chest as a waypoint."""
+    node = None
     for leg in legs:
         if leg.node is not None:
-            chain = []
-        chain.append(leg)
+            node = leg.node
         if leg.spot.line in pending:
-            yield chain
-            chain = []
+            yield replace(leg, node=node)
+            node = None
 
 
 def legs_for(world, active, history, avoid):
     boxes = {b.id: b for b in history.values() if b.world == world}
     boxes.update(active)
     legs, _ = route_layout(world, boxes, transfer_nodes(world), avoid)
-    return [leg for stage in pickup_stages(legs, remaining(active, history)) for leg in stage]
+    return list(pending_legs(legs, remaining(active, history)))
 
 
-PLUNGE_HEIGHT = 30.0
 SIDE_RADIUS = 5.0
 PICKUP_RADIUS = 2.1
 PICKUP_KEY_RANGE = 10.0
 PICKUP_KEY_HEIGHT = 5.0
-PICKUP_INTERVAL_MS = 180
+PICKUP_INTERVAL_MS = 1500
+SCROLL_INTERVAL_MS = 250
 PICKUP_FORWARD_SECONDS = 0.5
 
 
@@ -338,21 +347,55 @@ class PickupInput:
     number: int
     last_press: int | None = None
     presses: int = 0
+    last_scroll: int | None = None
+    last_menu: tuple = ()
+    scroll_attempts: int = 0
 
     def press(self, mover, sample):
-        if self.last_press is not None and sample.ms - self.last_press < PICKUP_INTERVAL_MS:
+        target = self.box.id
+        if sample.active.get(target) != self.box or target in sample.complete:
+            return
+        if self.presses >= 3 or (self.last_press is not None and sample.ms - self.last_press < PICKUP_INTERVAL_MS):
+            return
+        menu = (sample.choices, sample.selected)
+        if self.last_scroll is not None:
+            # A delayed UI refresh must not cause a second notch or an early F.
+            wait = 700 if menu == self.last_menu else SCROLL_INTERVAL_MS
+            if sample.ms - self.last_scroll < wait:
+                return
+        if sample.ready != target:
+            if target not in sample.choices or not 0 <= sample.selected < len(sample.choices):
+                return
+            if menu != self.last_menu:
+                self.scroll_attempts = 0
+            if self.scroll_attempts >= 3:
+                return
+            index = sample.choices.index(target)
+            mover.d.scroll_interaction(-1 if index > sample.selected else 1)
+            self.scroll_attempts += 1
+            self.last_scroll = sample.ms
+            self.last_menu = menu
+            mover.log(f"宝箱 #{self.number} · 滚轮选择交互项 {sample.selected + 1} → {index + 1}")
             return
         mover.d.key(ord("F"))
         self.last_press = sample.ms
         self.presses += 1
-        if self.presses == 1 or self.presses % 10 == 0:
-            mover.log(f"宝箱 #{self.number} · 已按 F {self.presses} 次 · 交互值 {sample.ready} · 等待领取确认")
+        mover.log(f"宝箱 #{self.number} · 已选中目标并按 F · 等待领取确认")
+
+
+class PickupReached(Exception):
+    """Hand off to the pickup loop without flying back to the map pin."""
+
+    def __init__(self, frame):
+        super().__init__()
+        self.frame = frame
 
 
 class ChestTravel(Travel):
     """Suspend movement and pickup until the party is back out of combat."""
 
     pickup = None
+    leg_goal = None
 
     def needs_battle(self, frame):
         return frame.in_battle is True
@@ -385,9 +428,13 @@ class ChestTravel(Travel):
 
     def fly(self, f, goal, zones, samples=None, *, edited=False):
         self.zones = zones
-        f = self.board(f)
-        if self.departure:
-            f = self.board(self.lift_off(f))
+        if f.in_battle is not False:
+            f = self.finish_battle(f)
+        targets = (samples[1:] or samples) if samples else [goal]
+        if f.mounted or not short_ground_leg(f, targets):
+            f = self.board(f)
+            if self.departure:
+                f = self.board(self.lift_off(f))
         self.direct_system_leg = True
         path = (
             safe_route.flight(
@@ -397,11 +444,15 @@ class ChestTravel(Travel):
             else None
         )
         try:
+            self.leg_goal = goal
             self.flying = True
             if path:
                 return self.replay(path, f)
             return self.approach(f, goal, keep_mount=True)
+        except PickupReached as reached:
+            return reached.frame
         finally:
+            self.leg_goal = None
             self.flying = False
             self.keys()
 
@@ -438,17 +489,16 @@ class ChestTravel(Travel):
         if not can_plunge(f, box, zones):
             return f
         self.log(f"宝箱侧面 {box.distance(f):.1f} 米，高差 {f.y - box.y:.1f} 米，核对下骑位置")
-        f = self.dismount(capture=True, only_if=lambda current: can_plunge(current, box, zones))
+        f = self.dismount(plunge=True, only_if=lambda current: can_plunge(current, box, zones))
         if f.mounted:
             return f
-        self.d.pause(0.40)
         f = self.next(f)
         attacked = False
         hero = f.current
         if (
             exploring(f)
             and not f.mounted
-            and f.grounded is not True
+            and f.grounded is False
             and f.y - box.y >= PLUNGE_HEIGHT - 5
             and 1.5 <= box.distance(f) <= 7
         ):
@@ -456,40 +506,44 @@ class ChestTravel(Travel):
             self.d.key("left")
             attacked = True
         # Let the descent finish before any approach or mount input.
-        start = time.monotonic()
-        until = start + 12
-        lowest, changed = f.y, start
-        while (
-            (f.y - box.y > 2 or (attacked and f.grounded is False))
-            and not f.mounted
-            and f.in_battle is False
-            and time.monotonic() < until
-        ):
+        until = time.monotonic() + 25
+        while not f.mounted and f.grounded is not True:
+            if time.monotonic() >= until:
+                raise RuntimeError("未确认下落着地，停止宝箱导航")
             f = self.next(f)
-            if f.y < lowest - 0.4:
-                lowest, changed = f.y, time.monotonic()
-            elif time.monotonic() - changed >= 1.2:
-                break
         if attacked:
             f = self.cancel_landing(f, box, hero)
         return f
 
+    def resume_leg(self, frame):
+        if self.leg_goal is not None:
+            if frame.in_battle is not False:
+                frame = self.finish_battle(frame)
+            if not frame.mounted and short_ground_leg(frame, [self.leg_goal]):
+                return frame
+        return self.board(frame)
+
     def next(self, f):
         frame = super().next(f)
-        # Start pressing on the final approach without skipping any route vertices.
+        # Stop steering as soon as interaction starts. collect() confirms the pickup.
         if getattr(self, "flying", False) and self.pickup and exploring(frame):
             box = self.pickup.box
             if frame.world == box.world and in_key_range(box, frame):
                 sample = self.pickup_feed.sample(frame)
-                if sample and box.id not in sample.complete and sample.active.get(box.id) == box:
+                if sample:
                     self.pickup.press(self, sample)
+                    if self.leg_goal is not None and (
+                        box.id in sample.complete or self.pickup.last_press is not None
+                        or self.pickup.last_scroll is not None
+                    ):
+                        raise PickupReached(frame)
         if getattr(self, "flying", False) and self.needs_battle(frame):
             self.flying = False
             try:
-                return self.board(frame)
+                return self.resume_leg(frame)
             finally:
                 self.flying = True
-        if getattr(self, "flying", False) and not frame.mounted:
+        if getattr(self, "flying", False) and f.mounted and not frame.mounted:
             self.keys()
             self.flying = False
             try:
@@ -499,7 +553,7 @@ class ChestTravel(Travel):
                     frame = super().next(frame)
                     if frame.mounted and frame.in_battle is False:
                         return frame
-                return self.board(frame)
+                return self.resume_leg(frame)
             finally:
                 self.flying = True
         return frame
@@ -623,7 +677,9 @@ class PickupApproach:
         return True
 
     def apply(self, mover, keys, f):
-        if f.mounted and self.step_distance and keys.intersection(map(ord, "WASD")):
+        if not f.mounted:
+            mover.sprint(f, keys, self.step_distance, time.monotonic())
+        elif self.step_distance and keys.intersection(map(ord, "WASD")):
             # Release before reading another frame so a delayed sample cannot
             # keep steering the mount through and past the landing column.
             try:
@@ -663,7 +719,7 @@ class PickupApproach:
             if dist > 0.85:
                 self.step_distance = dist
                 return toward(f, self.pad)
-            return {vk.VK_CONTROL} if height > 1.2 and f.mounted else set()
+            return {vk.VK_CONTROL} if height > 1.2 and f.mounted and not f.mount_floor else set()
 
         while (
             self.targets
@@ -673,7 +729,7 @@ class PickupApproach:
             self.targets.pop(0)
             self.reset()
         radius = self.box.distance(f)
-        descending = f.y - self.box.y > 1.6
+        descending = height > 1.6 and ((f.mounted and not f.mount_floor) or height > 3.5)
         if self.targets:
             target = self.targets[0]
         elif descending:
@@ -699,7 +755,8 @@ class PickupApproach:
                 keys.add(vk.VK_SPACE)
             return keys
         if not f.mounted:
-            return set()
+            self.step_distance = dist
+            return toward(f, target) if dist > 0.55 else set()
         self.step_distance = dist
         if descending and (radius < 1.5 or dist > 1.5):
             return toward(f, target)
@@ -809,25 +866,23 @@ class Collector:
                 raise ValueError(shape.error)
             tracks = {edge.knots[-1].line: edge for edge in shape.edges}
         numbers = self.daily.numbers(world, [leg.spot for leg in legs])
-        stages = pickup_stages(legs, stops)
-        carry = []
+        pending = pending_legs(legs, stops)
+        pending_node = None
         arrival_node = landed
-        for i, stage in enumerate(stages, 1):
+        opener_pending = True
+        for i, step in enumerate(pending, 1):
             driver.deadline = time.monotonic() + 180
             if i > 1:
                 f, sample = self.snapshot(driver)
-            if stage[0].node is not None:
-                carry = []
-            stage = carry + stage
-            carry = []
-            ident = stage[-1].spot.line
+            if step.node is not None:
+                pending_node = step.node
+            ident = step.spot.line
             box = stops[ident]
             if sample.active.get(ident) != box or (world, ident) in self.daily.read():
-                carry = stage
                 continue
             number = numbers.get(ident, ident)
-            node = stage[0].node
-            approach = [(step, tracks[step.spot.line]) for step in stage]
+            node, pending_node = pending_node, None
+            section = tracks[ident]
             just_landed = arrival_node
             arrival_node = None
             self.log(f"宝箱 {i}/{len(stops)} · #{number} · 距离 {box.distance(f):.1f} 米")
@@ -837,47 +892,43 @@ class Collector:
             for recovery in (False, True):
                 mover = self.mover(driver)
                 pickup = PickupInput(box, number)
-                first, first_track = approach[0]
-                mover.navigation = route_preview.Navigation.for_chest(first.spot.line, first_track)
+                mover.navigation = route_preview.Navigation.for_chest(ident, section)
                 mover.zones = zones
                 try:
+                    if opener_pending and f.mount == 0:
+                        f = driver.prepare_opener(self.plan, f, departure=True)
+                        opener_pending = False
                     if node is not None and (recovery or node != just_landed):
                         if node not in nodes:
                             raise ValueError("宝箱传送点已变化，请刷新路线")
-                        driver.transfer(first.spot, f, node)
+                        driver.transfer(step.spot, f, node)
                         f, sample = self.snapshot(driver)
                         if sample.active.get(ident) != box:
                             if ident in sample.complete and (world, ident) not in self.daily.read():
                                 self.daily.mark(box)
                                 done += 1
                             self.log(f"宝箱 #{number} 刷新状态已变化，跳过")
-                            carry = stage
                             arrival_node = node
                             break
+                    if opener_pending:
+                        f = driver.prepare_opener(self.plan, f, departure=True)
+                        opener_pending = False
                     mover.departure = node is not None or just_landed is not None
-                    for index, (step, section) in enumerate(approach):
-                        if index:
-                            mover.navigation = route_preview.Navigation.for_chest(step.spot.line, section)
-                        target = step.spot
-                        path = None
-                        if section is not None:
-                            path = section.points
-                            end = path[-1]
-                            target = replace(target, x=end.x, y=end.y, z=end.z)
-                            if mover.departure:
-                                path = [f, *safe_route.departure_targets(section)]
+                    target = step.spot
+                    path = None
+                    if section is not None:
+                        path = [f, *safe_route.departure_targets(section)]
+                        end = path[-1]
+                        target = replace(target, x=end.x, y=end.y, z=end.z)
+                    plain = section is None or (
+                        shape is not None and len(path) == 2 and not shape.changed(section)
+                    )
+                    nearby = (plain and not mover.departure and not self.strict
+                              and goal.dist(f) <= 7 and -PLUNGE_HEIGHT < goal.y - f.y <= 4)
+                    if not nearby:
                         segment_zones = approach_zones(target) if self.avoid else ()
-                        # A nearby pickup can proceed immediately only on a plain
-                        # final leg. Never skip a recorded approach or a bend.
-                        plain = section is None or (
-                            shape is not None and len(path) == 2 and not shape.changed(section)
-                        )
-                        if (plain and step.spot.line == ident and not mover.departure
-                                and not self.strict and goal.dist(f) <= 7 and goal.y - f.y <= 4):
-                            continue
-                        if step.spot.line == ident:
-                            mover.pickup = pickup
-                            mover.pickup_feed = self.feed
+                        mover.pickup = pickup
+                        mover.pickup_feed = self.feed
                         f = mover.fly(f, target, segment_zones, path, edited=hasattr(section, "knots"))
                         mover.departure = False
                     mover.navigation.select(f"{ident}:end")
@@ -887,6 +938,21 @@ class Collector:
                         picked = True
                         self.after_pickup(mover)
                     break
+                except OpenerFailed as exc:
+                    mover.keys()
+                    f = driver.prepare_segment_retry()
+                    driver.deadline = time.monotonic() + 180
+                    if node is None:
+                        node = recovery_node(nodes, f, goal, zones)
+                    self.log(f"{exc} · 返回宝箱传送点 #{node} 重新切人")
+                    driver.transfer(goal, f, node)
+                    f, sample = self.snapshot(driver)
+                    f = driver.confirm_after_return(self.plan, f)
+                    opener_pending = False
+                    if picked or recovery or sample.active.get(ident) != box:
+                        arrival_node = node
+                        break
+                    just_landed, node = node, None
                 except (MountUnavailable, RetrySegment) as exc:
                     mover.keys()
                     if recovery and not picked:
@@ -905,12 +971,12 @@ class Collector:
                                 self.daily.mark(box)
                                 done += 1
                             break
-                    restart = first.spot
-                    if first_track is not None:
-                        start = first_track.points[0]
+                    restart = step.spot
+                    if section is not None:
+                        start = safe_route.departure_targets(section)[0]
                         restart = replace(restart, x=start.x, y=start.y, z=start.z)
                     try:
-                        node = first.node if first.node is not None else recovery_node(
+                        node = node if node is not None else recovery_node(
                             nodes, f, restart, approach_zones(restart) if self.avoid else ()
                         )
                     except RetrySegment as unavailable:
@@ -995,18 +1061,16 @@ class Collector:
                 self.log(f"宝箱 #{number} 刷新位置或状态已变化，跳过")
                 return False
             missing = 0
-            # Multiple prompts (e.g. chest + shrub) return a negative count.
-            # Proximity alone permits F, even while braking or facing the box.
             dist = box.distance(f)
-            prompt = sample.ready == box.id
+            prompt = sample.ready == box.id or box.id in sample.choices
             level = -1.2 <= f.y - box.y <= 3.5
+            on_foot = not f.mounted and short_ground_leg(f, [box])
             near = dist <= 6.5 and level
-            if prompt or in_key_range(box, f):
+            if prompt:
+                mover.keys()
                 pickup.press(mover, sample)
-            if prompt or near:
-                # Keep polling while in range. Retain a timeout if we lose
-                # the chest, leave the area or stop receiving live samples.
-                end = max(end, now + 3)
+                f = mover.next(f)
+                continue
             if (
                 not level
                 or dist > 7
@@ -1017,10 +1081,6 @@ class Collector:
                 landing = Touchdown()
                 nearby_since = None
                 aim.reset()
-            if prompt and (not level or dist > 7):
-                mover.keys()
-                f = mover.next(f)
-                continue
             if f.mounted and approach.braking(f, now):
                 mover.keys()
                 f = mover.next(f)
@@ -1028,7 +1088,8 @@ class Collector:
             aligned = not approach.pad or approach.pad.distance(f) <= 0.85
             if (
                 level
-                and (prompt or near)
+                and near
+                and not approach.targets
                 and dist <= 7
                 and not approach.blocked
                 and (settled or not f.mounted or aligned)
@@ -1038,7 +1099,8 @@ class Collector:
                 if not settled:
                     settled = landing.check(f, sample)
                     if not settled and now - nearby_since < 2.5:
-                        mover.keys({vk.VK_CONTROL} if f.mounted and not landing.released else set())
+                        descend = f.mounted and not (f.mount_floor or sample.floor or landing.released)
+                        mover.keys({vk.VK_CONTROL} if descend else set())
                         f = mover.next(f)
                         continue
                 if settled and not faced and now - nearby_since < 4:
@@ -1049,9 +1111,9 @@ class Collector:
                     faced = True
                     nearby_since = now
                     if dist >= 0.65 and not any(crosses(f, box, z) for z in zones):
-                        self.log(f"宝箱 #{number} 已停稳，朝向宝箱按住 W 约 0.5 秒，同时连按 F")
+                        self.log(f"宝箱 #{number} 已停稳，朝向宝箱按住 W 约 0.5 秒，等待宝箱交互提示")
                         walking_until = time.monotonic() + PICKUP_FORWARD_SECONDS
-                if settled and faced and (prompt or now - nearby_since < 2.5):
+                if settled and faced and now - nearby_since < 2.5:
                     if time.monotonic() < walking_until:
                         mover.keys({ord("W")})
                     else:
@@ -1119,7 +1181,7 @@ class Collector:
                 nearby_since = None
                 approach.blocked = False
                 if not approach.retry(f):
-                    if near or prompt:
+                    if near:
                         mover.keys()
                         f = mover.next(f)
                         continue
@@ -1127,10 +1189,11 @@ class Collector:
                 self.log(
                     f"宝箱 #{number} 未匹配目标提示（读取值 {sample.ready}，水平 {dist:.1f} m，高差 {f.y - box.y:+.1f} m），从侧面靠近 · {approach.attempt}/4"
                 )
-                f = mover.board(f)
+                if not f.mounted and (not on_foot or (not level and approach.attempt > 1)):
+                    f = mover.board(f)
                 approach.reset()
                 continue
-            if not f.mounted and (approach.targets or not plunged or dist > 7):
+            if not f.mounted and not on_foot:
                 f = mover.board(f)
                 approach.reset()
                 continue
@@ -1188,12 +1251,12 @@ def run_worlds(driver, collector):
             legs, _ = route_layout(
                 dest, boxes, nodes, collector.avoid, frozen=collector.layouts.get(dest)
             )
-            preview = next(pickup_stages(legs, remaining(known or {}, history)), None)
-            if preview and preview[0].node is not None:
-                goal = preview[0].spot
-                landed = preview[0].node
+            preview = next(pending_legs(legs, remaining(known or {}, history)), None)
+            if preview and preview.node is not None:
+                goal = preview.spot
+                landed = preview.node
             elif preview:
-                goal = preview[0].spot
+                goal = preview.spot
                 landing, _ = sweep.best_transfer(
                     [n for n in nodes.values() if n.id not in sweep.BORDERS],
                     goal, approach_zones(goal) if collector.avoid else (),

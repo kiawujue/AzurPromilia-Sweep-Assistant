@@ -81,6 +81,7 @@ from travel import (
     DailyReplay,
     MountUnavailable,
     RetrySegment,
+    OpenerFailed,
     Travel,
     toward,
 )
@@ -738,7 +739,7 @@ def finish_combat(driver, plan, options, completed, frame, *, chest=False, reser
                 raise CombatStalled("已经离开交战地图或大世界")
             if frame.mount != 0:
                 if boss:
-                    return frame
+                    return driver.prepare_opener(plan, frame, departure=True)
                 raise RetrySegment("交战时骑乘状态变化，无法继续接敌")
             quiet = quiet + 1 if frame.in_battle is False else 0
             if quiet >= 2:
@@ -800,12 +801,12 @@ def finish_combat(driver, plan, options, completed, frame, *, chest=False, reser
                     missing_since = time.monotonic()
                     log("BOSS 暂时不可选中，留在场内等待下一阶段")
                 elif time.monotonic() - missing_since > 30 and frame.mount_controls is True:
-                    return frame
+                    return driver.prepare_opener(plan, frame, departure=True)
             elif not chest and frame.scanned and frame.in_battle is True:
                 if frame.locked:
                     driver.release_lock()
-                log("现场已无交战目标，按敌人脱战处理，继续前往下一处")
-                return frame
+                log("现场已无交战目标，确认起手角色")
+                return driver.prepare_opener(plan, frame, departure=True)
             elif not quiet:
                 # Position frames can keep arriving without an enemy scan.
                 # A chest cannot be opened while the combat flag is active.
@@ -1191,41 +1192,54 @@ class Driver:
             time.sleep(0.06)
         raise timeout_error(msg)
 
-    def prepare_opener(self, plan, frame, *, confirmed_idle=False):
-        """Select the first action's role while idle. Combat still verifies it before casting."""
-        if not confirmed_idle and frame.in_battle is False:
-            frame = self.wait(after=frame.seq, timeout=1.2, msg="离站战斗状态更新中断")
-        role = rotation.opener(plan, frame)
-        if role is None:
+    def prepare_opener(self, plan, frame, *, confirmed_idle=False, departure=False):
+        # Cooldown skipping belongs to combat, never to departure.
+        actions = plan.steps or plan.loop
+        if not actions:
             return frame
+        role = actions[0].role
         name = rotation.name(role)
-        end = time.monotonic() + 2.6
+        if not confirmed_idle:
+            frame = self.wait(after=frame.seq, timeout=1.2, msg="切人前角色数据中断",
+                              timeout_error=OpenerFailed)
+        end = time.monotonic() + 6.0
         retry_at = 0
         sent = 0
         confirmed = None
         while time.monotonic() < end:
-            if frame.in_battle is not False or frame.mode != "play" or frame.mount != 0:
+            if frame.in_battle is True and not departure:
                 return frame
             target = rotation.roster(frame).get(role)
-            if not target or frame.capture_active or frame.top_page not in ("", "pageMainCity"):
-                return frame
-            hero = rotation.active(frame)
-            if frame.current == target.entity and not hero.switching:
-                if not sent or confirmed == frame.current:
-                    if sent:
-                        log(f"已确认起手角色 · {target.slot} 号 {name}")
+            ready = ((frame.in_battle is False or (departure and frame.in_battle is True))
+                     and frame.mode == "play" and target
+                     and not frame.capture_active and frame.top_page in ("", "pageMainCity"))
+            if ready and frame.current == target.entity and not target.switching:
+                if confirmed == frame.current or (confirmed_idle and not sent):
+                    log(f"已确认起手角色 · {target.slot} 号 {name}")
                     return frame
                 confirmed = frame.current
             else:
                 confirmed = None
-                if not hero.switching and not target.switching and time.monotonic() >= retry_at:
+                now = time.monotonic()
+                if sent >= 4 and now >= retry_at:
+                    break
+                if (ready and frame.mount == 0 and not rotation.active(frame).switching
+                        and not target.switching and now >= retry_at):
                     sent += 1
-                    log(f"脱战预切 · {target.slot} 号 {name} · 第 {sent} 次")
+                    log(f"切换起手角色 · {target.slot} 号 {name} · 第 {sent}/4 次")
                     self.key(ord(str(target.slot)))
                     retry_at = time.monotonic() + SWITCH_RETRY
-            frame = self.wait(after=frame.seq, timeout=1.2, msg="脱战切人时角色数据中断")
-        log(f"预切 {name} 尚未确认，下次出招前继续核对")
-        return frame
+            frame = self.wait(after=frame.seq, timeout=1.2, msg="切人时角色数据中断",
+                              timeout_error=OpenerFailed)
+        raise OpenerFailed(f"未确认起手角色 {name}，已尝试切换 {sent} 次")
+
+    def confirm_after_return(self, plan, frame):
+        try:
+            if frame.mounted:
+                frame = Travel(self, log).dismount()
+            return self.prepare_opener(plan, frame, departure=True)
+        except OpenerFailed as exc:
+            raise RuntimeError(f"回传后仍{exc}，停止任务") from exc
 
     def release_lock(self):
         controls = Inputs(self)
@@ -1239,6 +1253,10 @@ class Driver:
         self.guard()
         api.mouse_event(wc.MOUSEEVENTF_MOVE, dx, 0, 0)
 
+    def scroll_interaction(self, direction):
+        self.guard()
+        api.mouse_event(wc.MOUSEEVENTF_WHEEL, 0, 0, direction * 120, 0)
+
     def key(self, code):
         self.guard()
         controls = Inputs(self)
@@ -1246,7 +1264,9 @@ class Driver:
         try:
             controls.press(code)
             try:
+                pressed = time.monotonic()
                 self.pause(0.105)
+                return pressed
             finally:
                 controls.clear()
         finally:
@@ -1534,6 +1554,7 @@ class Driver:
             self.focus_game()
         cleared = visited = skipped = blocked = 0
         pending_clears = []
+        cleared_stops = set()
         fought = False
         completed = set()
         # Route spawns belong to their own stop, including during opportunistic catches.
@@ -1541,6 +1562,8 @@ class Driver:
         route_capture = None if test_path else RouteCapture(policy, completed, reserved)
         skip_until = 0
         station_cursors = [i for i, point in enumerate(route) if isinstance(point, Spot)]
+        opener_pending = not test_path
+        returned_to = None
 
         def next_leg(index):
             return next(
@@ -1550,6 +1573,7 @@ class Driver:
 
         def visit(goal, replay_until, *, resume_boss=False):
             nonlocal visited, skipped, skip_until, f, cleared, fought, arrived
+            nonlocal opener_pending, returned_to
             self.deadline = time.monotonic() + 180
             self.guard()
             if visited < skip_until:
@@ -1584,6 +1608,8 @@ class Driver:
                 battle_check = partial(finish_combat, self, steps, options, completed, reserved=reserved)
             if not isinstance(goal, Spot):
                 # Legacy hand-drawn routes visit each bend as its own goal.
+                if visited in cleared_stops:
+                    return
                 first = station_cursors[visited - 1] + 1 if visited else 0
                 navigation.select(f"{spots[visited].line}:{cursor - first + 1}")
                 mover = Travel(self, log, transit=True)
@@ -1605,6 +1631,9 @@ class Driver:
             self.spot = goal
             navigation.begin(goal.line, passed_bends=cursor > 0 and not isinstance(route[cursor - 1], Spot))
             node_id = transfers[visited]
+            if opener_pending and not visited and f.world == world and f.mount == 0:
+                f = self.prepare_opener(steps, f, departure=True)
+                opener_pending = False
             # A resumed sweep can already be standing on the first live pack.
             if (
                 not test_path and not recovering and not visited
@@ -1629,7 +1658,9 @@ class Driver:
                 )
                 and site_count(goal, f)
             )
-            if resume_boss:
+            if returned_to == visited:
+                returned_to = None
+            elif resume_boss:
                 on_site = True
                 log("BOSS 场内恢复 · 原地重新读取点位，不传送")
             elif on_site:
@@ -1646,6 +1677,20 @@ class Driver:
                     skip_until = end
                     visited += 1
                     return
+            if opener_pending:
+                f = self.prepare_opener(steps, f, departure=True)
+                opener_pending = False
+            # A retry may need the segment's transfer, but never its cleared stops.
+            if not test_path and not resume_boss and (
+                visited in cleared_stops or groups.empty([goal], self.pet, f)
+            ):
+                if visited >= replay_until:
+                    skipped += 1
+                log(f"第 {visited + 1} 站已清空，从当前位置前往下一站")
+                navigation.select("-")
+                visited += 1
+                fought = False
+                return
             self.spot = goal if test_path else groups.at(goal, self.pet, f)
             visited += 1
             log(f"{'测试路径' if test_path else '扫荡'} {visited}/{len(spots)} · {self.spot.title}")
@@ -1654,6 +1699,7 @@ class Driver:
             mover.battle_check = battle_check
             fought = False
             mover.departure = node_id is not None
+            mover.live_start = not test_path and visited > 1 and node_id is None
             mover.strict = strict
             mover.strict_height = strict_height
             mover.navigation = navigation
@@ -1661,9 +1707,9 @@ class Driver:
                 mover.zones = zones_for(world, goal.pet if include_boss else None)
             if not on_site:
                 path = tracks.get(goal.line)
-                # Keep the original edge until takeoff so its first authored
-                # vertex can be distinguished from the pad's curve samples.
-                if avoid_boss and not (mover.departure and path is not None):
+                # Keep the edge intact until replay can replace its old origin
+                # and compute detours from the live position.
+                if avoid_boss and not ((mover.departure or mover.live_start) and path is not None):
                     actual = self.wait(
                         lambda v: ready(v) and v.mount >= 0 and v.forward, timeout=12
                     )
@@ -1794,12 +1840,13 @@ class Driver:
                 fought = True
                 f = self.wait(ready, timeout=90 if boss_here else 4)
                 log(f"离站复核 · 战斗状态 {f.in_battle} · 残留锁定 #{f.locked}")
-                if transferring_next and index == len(parts):
-                    continue
-                if f.mount == 0 and f.in_battle is False:
+                if f.in_battle is not True:
                     if f.locked:
                         self.release_lock()
                     f = self.prepare_opener(steps, f)
+                if transferring_next and index == len(parts) and f.in_battle:
+                    f = self.prepare_opener(steps, f, departure=True)
+                    continue
                 if f.in_battle and f.mount == 0:
                     # A nearby aggressor can keep the same fight alive after the
                     # station clears. Keep its loop cursor until actual disengagement.
@@ -1823,6 +1870,7 @@ class Driver:
                 complete = verified
             if complete:
                 cleared += 1
+                cleared_stops.add(visited - 1)
             elif fought:
                 pending_clears.append(station)
 
@@ -1842,6 +1890,20 @@ class Driver:
                 self.replay_on_reset = True
                 local_resume, resume_boss = resume_boss, False
                 visit(goal, replay_until, resume_boss=local_resume)
+            except OpenerFailed as exc:
+                self.release_inputs()
+                self.deadline = time.monotonic() + 180
+                self.spot = spots[leg_start]
+                navigation.select("-")
+                log(f"{exc} · 回传至本段传送点 #{transfers[leg_start]} 重新切人")
+                f = self.wait(ready, any_world=True)
+                f = self.confirm_after_return(steps, transfer_at(leg_start, f))
+                opener_pending = False
+                returned_to = leg_start
+                replay_until = max(replay_until, station_index)
+                cursor, visited = leg_cursor, leg_start
+                fought = False
+                continue
             except DailyReplay:
                 self.replay_on_reset = False
                 self.release_inputs()
@@ -2186,6 +2248,7 @@ class Driver:
                     f"到达 {n.name}  ·  X {r.x:.2f}  Z {r.z:.2f}  ·  距节点 {distance:.1f} m，距区域代表点 {s.dist(r):.1f} m"
                     f" · 等待就绪 {first_ready:.2f} 秒 · 复核 {now - started - first_ready:.2f} 秒"
                 )
+                self.mount_ready_at = time.monotonic() + 0.75
                 return r
         if last_distance is not None:
             raise RuntimeError(

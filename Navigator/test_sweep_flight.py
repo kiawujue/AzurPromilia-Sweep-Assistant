@@ -63,24 +63,56 @@ class SweepFlightTests(TestCase):
                 self.travel.sprint(replace(f, seq=3, x=x, z=z), keys, 30, 0.31)
                 self.assertEqual(self.events[-1], keys | {vk.VK_SHIFT})
 
-    def test_transfer_lifts_just_once_on_flat_replay_then_dismounts_immediately(self):
+    def test_sprint_holds_through_steering_and_taps_again_only_with_room(self):
+        f = replace(self.air, mount=0, grounded=True)
+        w, d, shift = ord("W"), ord("D"), vk.VK_SHIFT
+        t = self.travel
+        t.sprint(f, {w}, 30, 0)
+        t.sprint(replace(f, seq=2, z=1), {w}, 29, 0.25)
+        t.sprint(replace(f, seq=3, z=2), {w, d}, 28, 0.4)
+        self.assertEqual(self.events, [{w}, {w, shift}, {w, d, shift}])
+        t.sprint(replace(f, seq=4, z=6), {w}, 24, 0.95)
+        self.assertEqual(self.events[-2:], [{w}, {w, shift}])
+        self.driver.pause.assert_called_once_with(0.055)
+        t.sprint(replace(f, seq=5, z=24), {w}, 6, 3)
+        self.assertEqual(self.events[-1], {w, shift})
+        t.sprint(replace(f, seq=6, z=27), {w}, 3, 3.3)
+        self.assertEqual(self.events[-1], {w})
+        self.driver.pause.assert_called_once()
+
+    def test_short_transfer_uses_live_position_and_preserves_detours(self):
+        foot = replace(self.air, mount=0, in_battle=False)
+        self.travel.departure = True
+        self.driver.wait.return_value = foot
+        route = safe_route.Flight([XYZ(0, 100, -80), XYZ(0, 100, 20)], True)
+        with patch.object(self.travel, "lift_off") as lift, patch.object(
+            self.travel, "replay", return_value=foot
+        ) as replay, patch.object(self.travel, "report"):
+            self.travel.navigate(route)
+            lift.assert_not_called()
+            replay.assert_called_once_with(route, foot)
+            route.points.insert(1, XYZ(40, 100, 10))
+            self.travel.navigate(route)
+            lift.assert_called_once_with(foot)
+
+    def test_transfer_lifts_just_once_on_long_replay_then_dismounts_immediately(self):
         self.travel.departure = True
         self.driver.wait.return_value = replace(self.air, mount=0)
         high = replace(self.air, y=103)
-        end = replace(high, z=20, groups_ready=True, groups={2: (3, "1", "L")})
+        end = replace(high, z=45, groups_ready=True, groups={2: (3, "1", "L")})
         self.travel.next.side_effect = [
             replace(self.air, y=101.5),
             high,
-            *[replace(high, z=z) for z in [5, 10, 15]],
+            *[replace(high, z=z) for z in range(5, 45, 5)],
             end,
         ]
-        route = safe_route.Flight([XYZ(0, 100, 0), XYZ(0, 100, 20)], True)
+        route = safe_route.Flight([XYZ(0, 100, 0), XYZ(0, 100, 45)], True)
         with patch.object(self.travel, "restore_ride", return_value=self.air) as mount:
             self.travel.run(route)
         self.assertEqual(mount.call_count, 1)
         self.assertEqual(
             [keys for keys in self.events if keys],
-            [{vk.VK_SPACE}, {vk.VK_SPACE}, *[{ord("W")}] * 4],
+            [{vk.VK_SPACE}, {vk.VK_SPACE}, *[{ord("W")}] * 9],
         )
         self.driver.wait.side_effect = [end, replace(end, mount=0)]
         self.travel.dismount()

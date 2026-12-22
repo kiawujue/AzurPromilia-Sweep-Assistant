@@ -5,6 +5,7 @@ import json
 import os
 import runpy
 import sys
+import tempfile
 from pathlib import Path
 
 HOME = Path(__file__).resolve().parents[1]
@@ -130,17 +131,106 @@ def win32file_type(drive):
     return win32file.GetDriveType(drive)
 
 
-if __name__ == "__main__":
-    try:
+def check():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        os.environ["AZURLUA_ROOT"] = str(root / "data/AzurLua")
+        profile = Path(os.environ["KIBO_USER_DATA"])
+        assert profile.name == "UserData" and profile.parent != HOME
+        if "KIBO_CHECK_DIR" in os.environ:
+            assert profile.parent == Path(os.environ["KIBO_CHECK_DIR"])
+        # Running --check manually must never touch the actual profile.
+        os.environ["KIBO_USER_DATA"] = str(root / "UserData")
         from userdata import DATA, initialize
 
-        initialize(DATA, HOME / "Navigator")
-        runpy.run_path(str(HOME / "Navigator/app.py"), run_name="__main__")
-    except Exception:  # noqa: BLE001 - show startup errors from pythonw
-        import ctypes
-        import traceback
+        initialize(DATA)
+        from PySide6.QtWidgets import QApplication
+        from scipy.optimize import milp
 
-        ctypes.windll.user32.MessageBoxW(
-            None, traceback.format_exc(), "蓝色星原·扫荡助手 · 启动失败", 16
+        import app
+        import catch_page
+        import chest_page
+        import editor
+        import model
+        import tasks
+        import tracker
+
+        q = QApplication([])
+        assert model.spawn_groups() and model.transfer_nodes(100)
+        assert model.ROOT == root / "data/AzurLua"
+        assert all(
+            Path(m.__file__).resolve().is_relative_to(HOME)
+            for m in (app, tracker, chest_page, tasks, editor, catch_page, model)
         )
-        sys.exit(1)
+        assert q and milp
+        assert not any((HOME / "Navigator" / name).exists() for name in (
+            "tasks.json", "rotation.json", "catch_rules.json", "refresh.json"
+        ))
+        import catch_rules
+        import rotation
+        import sweep
+
+        assert rotation.FILE == DATA / "rotation.json"
+        assert catch_rules.FILE == DATA / "catch_rules.json"
+        assert tracker.LOG.parent == DATA and tracker.CANCEL.parent == DATA
+        assert sweep.drawing(100, 1, 0).parent == DATA / "routes"
+        content = app.App()
+        window = app.ScaledWindow(content)
+        window.show()
+        assert window.windowTitle() == "蓝色星原·扫荡助手"
+        for page in (1, 2, 3, 4, 5, 0):
+            content.switch_page(page)
+            q.processEvents()
+            assert content.stack.currentIndex() == page
+            if page == 3:
+                for picker in (catch_page.Targets, catch_page.Cards):
+                    dialog = picker(content.catch_page, ())
+                    dialog.open()
+                    q.processEvents()
+                    assert dialog.parentWidget() is window and dialog.isModal()
+                    assert dialog.graphicsProxyWidget() is None
+                    dialog.reject()
+                    dialog.deleteLater()
+        window.close()
+        assert not any(Path(p).is_absolute() and not Path(p).is_relative_to(HOME) for p in sys.path)
+        import bridge
+
+        lua = root / "data/AzurLua"
+        (lua / "runtime").mkdir(parents=True)
+        (lua / "runtime/bootstrap.lua").touch()
+        (lua / "mods").mkdir()
+        game = root / "AzurPromilia.exe"
+        game.touch()
+        host = lua / "AzurLuaHost.dll"
+        host.touch()
+        (root / "azurlua-bootstrap.ini").write_text(
+            f"[Loader]\nEnabled=1\nGame={game}\nLibrary={host}\n", encoding="utf16"
+        )
+        assert linked_root(root) == lua
+        session = bridge.Session(lua)
+        session.connect()
+        assert session.folder.name == model.READER_ID
+        assert (session.folder / "mod.ini").read_bytes() == session.manifest
+        assert (session.folder / "reader.lua").is_file()
+        assert not (lua / "mods/kibo.navigator").exists()
+        session.close()
+        assert not session.folder.exists()
+
+
+if __name__ == "__main__":
+    if "--check" in sys.argv:
+        check()
+    else:
+        try:
+            from userdata import DATA, initialize
+
+            initialize(DATA, HOME / "Navigator")
+            runpy.run_path(str(HOME / "Navigator/app.py"), run_name="__main__")
+        except Exception:  # noqa: BLE001 - show startup errors from pythonw
+            import ctypes
+            import traceback
+
+            ctypes.windll.user32.MessageBoxW(
+                None, traceback.format_exc(), "蓝色星原·扫荡助手 · 启动失败", 16
+            )
+            sys.exit(1)

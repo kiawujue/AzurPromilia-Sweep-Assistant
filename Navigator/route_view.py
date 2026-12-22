@@ -52,9 +52,16 @@ class RouteView:
         self.segments = []
         self.xzoom = 1
         self.xoffset = 0
+        self.focus_line = self.focus_knot = None
         self.yrange = None
 
     def set_profile(self, on):
+        if on and not self.profile and self.editing and self.shape:
+            self.focus_knot = self.shape.active
+        if not on or not self.editing:
+            self.focus_knot = None
+        if not on:
+            self.focus_line = None
         self.profile = on
         self.drag = self.press = None
         self.marquee = None
@@ -315,8 +322,13 @@ class RouteView:
             self.xoffset = 0
             self.update()
 
+    def profile_offset(self, value):
+        # Allow either endpoint to reach the center while editing.
+        margin = self.plot.width() / 2 if self.editing else 0
+        return max(-margin, min(value, self.plot.width() * (self.xzoom - 1) + margin))
+
     def scroll_profile(self, value):
-        self.xoffset = max(0, min(value, self.plot.width() * (self.xzoom - 1)))
+        self.xoffset = self.profile_offset(value)
         self.update()
 
     def scale_profile(self, x, factor):
@@ -408,13 +420,18 @@ class RouteView:
             self.yrange = (min(heights) - padding, max(heights) + padding)
         lo, hi = self.yrange
         scale = box.width() * self.xzoom / max(total, 1)
-        if getattr(self, "focus_line", None):
+        if self.focus_knot is not None or self.focus_line is not None:
             for part in sections:
                 for d, y, k in part:
-                    if k and k.line == self.focus_line:
-                        self.xoffset = max(0, d * scale - box.width() / 2)
-            self.focus_line = None
-        self.xoffset = min(self.xoffset, box.width() * (self.xzoom - 1))
+                    if k is None:
+                        continue
+                    match = k is self.focus_knot
+                    if self.focus_line is not None:
+                        match = k.line == self.focus_line
+                    if match:
+                        self.xoffset = d * scale - box.width() / 2
+            self.focus_line = self.focus_knot = None
+        self.xoffset = self.profile_offset(self.xoffset)
         for i in range(5):
             x = box.left() + box.width() * i / 4
             y = box.bottom() - box.height() * i / 4
@@ -427,10 +444,13 @@ class RouteView:
                 Qt.AlignRight | Qt.AlignVCenter,
                 f"{lo + (hi - lo) * i / 4:.0f}",
             )
+            distance = (x - box.left() + self.xoffset) / scale
+            if distance < 0 or distance > total + 1e-6:
+                continue
             p.drawText(
                 QRectF(x - 25, box.bottom() + 5, 50, 16),
                 Qt.AlignCenter,
-                f"{(x - box.left() + self.xoffset) / scale:.0f}",
+                f"{distance:.0f}",
             )
         p.save()
         p.setClipRect(box.adjusted(-12, -22, 12, 10))

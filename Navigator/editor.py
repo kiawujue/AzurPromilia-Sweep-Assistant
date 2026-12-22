@@ -55,7 +55,7 @@ import sharing
 from dialog_style import dialog_parent
 from model import BASE
 from multi_check import CheckDrag
-from theme import icon
+from theme import ComboBox, icon, sync_scroll_widgets
 from tracker import TEST_PLAN
 
 STYLE = """
@@ -202,7 +202,7 @@ class Count(NoWheel, QSpinBox):
         self.setAlignment(Qt.AlignCenter)
 
 
-class Choice(NoWheel, QComboBox):
+class Choice(NoWheel, ComboBox):
     def paintEvent(self, event):
         super().paintEvent(event)
         p = QPainter(self)
@@ -327,6 +327,7 @@ class Sequence(QTableWidget):
         self.setShowGrid(False)
         self.setMinimumHeight(76 if loop else 127)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        sync_scroll_widgets(self)
         self.currentCellChanged.connect(self.update_tools)
 
     def tools(self, layout):

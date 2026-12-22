@@ -35,7 +35,7 @@ from model import DATA, WORLDS, located, nearest, same_site, target
 from path_library import Library
 from region_bosses import boss_for
 from task_widgets import Queue, SavedTask, TargetGrid, avatar
-from theme import icon
+from theme import ComboBox, icon
 from tracker import EMPTY_SWEEP, SweepGroups
 
 
@@ -238,7 +238,7 @@ def column(widget, pad=0, gap=10):
     return box
 
 
-class Choice(QComboBox):
+class Choice(ComboBox):
     def __init__(self):
         super().__init__()
         self.setMinimumContentsLength(5)

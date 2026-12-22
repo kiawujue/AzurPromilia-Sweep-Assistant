@@ -392,6 +392,12 @@ if mode=='play' then
                 if status==0 then status=-1 end
                 local cd=m.dodgeCoolDown
                 if cd and cd:Ready() and not cd:InCD() then ready=1 end
+                -- Flying mounts can touch terrain without becoming grounded.
+                pcall(function()
+                    local floor=U.Physics.Raycast(player+U.Vector3(0,0.35,0),
+                        U.Vector3(0,-1,0),3.65,4097,U.QueryTriggerInteraction.Ignore)
+                    emit('MOUNT_FLOOR',floor and 1 or 0)
+                end)
                 -- Horizontal movement only. A vertical climb is not forward progress.
                 pcall(function()
                     local v=d.mountPetEntity.entity.characterMovement.velocity

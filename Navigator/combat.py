@@ -42,6 +42,10 @@ OPENING_RANGE = 7.0
 LOCK_STEPS = (LOCK_APPROACH, 5.0, 3.0)
 FACE_TAP = 0.085
 RELOCK_STEP = 1.5
+AIR_CHASE_HEIGHT = 3.0
+AIR_CHASE_STOP = 3.0
+AIR_CHASE_LIMIT = 12.0  # Same vertical search range as aiming.candidate.
+ABOVE_TARGET_HEIGHT = 1.2
 RELOCK_DELAY = 0.10
 LOCK_TAP = 0.045
 SWITCH_RETRY = 1.1
@@ -406,6 +410,7 @@ class Battle:
         self.break_count = 0
         self.pursuit_target = None
         self.pursuit_verified = False
+        self.rising_scans = 0
         self.facing = None
         self.reorient = False
         self.pursuit_seq = None
@@ -505,6 +510,9 @@ class Battle:
             )
         elif now >= self.next_relock_at:
             mob = self.live_target(f)
+            if self.needs_air_chase(f, mob):
+                # Leave the attack loop so acquisition can move with all skill keys released.
+                raise WrongLock()
             if self.spot is not None and (not mob or not self.in_range(f, mob)):
                 return
             if self.spot is not None and not self.capture_target:
@@ -901,11 +909,29 @@ class Battle:
                     if self.attacker
                     else candidate(f, self.spot, getattr(self.driver, "pet", None))
                 )
+        previous = self.pursuit_target
+        if (mob and previous and previous.entity == mob.entity and not f.locked
+                and now < self.pursuit_until and mob.y > previous.y + 0.05):
+            self.rising_scans += 1
+        else:
+            self.rising_scans = 0
         self.pursuit_target = mob
         # The camera may finish turning on an intermediate frame without FOE
         # rows. Keep ownership and position from the same scan, with one expiry.
         self.pursuit_verified = bool(mob and belongs_to(self.spot, f, mob.entity))
         self.pursuit_until = now + 0.55
+
+    def chase_above(self, f, mob):
+        if (not mob or f.locked or self.spot is None or self.capture_target
+                or not self.pursuit_verified or f.mount != 0):
+            return False
+        rise = mob.y - f.y
+        return rise <= AIR_CHASE_LIMIT and (
+            rise > AIR_CHASE_HEIGHT or (rise > ABOVE_TARGET_HEIGHT and self.rising_scans >= 2)
+        )
+
+    def needs_air_chase(self, f, mob):
+        return self.chase_above(f, mob) and math.hypot(mob.x - f.x, mob.z - f.z) > AIR_CHASE_STOP
 
     def stop_movement(self):
         for key in reversed(MOVE_KEYS):
@@ -995,12 +1021,14 @@ class Battle:
                     return f
                 if opening and not started_locked and f.locked:
                     return f
+                chasing_air = opening and self.chase_above(f, mob)
                 if (
                     not mob
                     or now >= self.pursuit_until
                     or not f.forward
                     or math.hypot(f.forward[0], f.forward[2]) < 0.1
-                    or (abs(mob.y - f.y) > 5 and not (downhill and 5 < f.y - mob.y <= 12))
+                    or (abs(mob.y - f.y) > AIRBORNE_HEIGHT and not chasing_air
+                        and not (downhill and 5 < f.y - mob.y <= 12))
                     or rot.active(f).switching
                     or (self.blocked_enemy == mob.entity and now < self.retry_at)
                 ):
@@ -1027,12 +1055,14 @@ class Battle:
                 ):
                     return f
                 distance = math.hypot(mob.x - f.x, mob.z - f.z)
+                if chasing_air:
+                    stop = min(stop, AIR_CHASE_STOP)
                 if entity is None:
-                    if relock:
+                    if relock and not chasing_air:
                         stop = max(0.7 if downhill else 2.0, min(LOCK_APPROACH, distance - RELOCK_STEP))
                         if downhill and f.y - mob.y > LOCK_HEIGHT:
                             stop = min(stop, 1.2)
-                    limit = stop if started_locked or relock else LOCK_RANGE
+                    limit = stop if started_locked or relock or chasing_air else LOCK_RANGE
                     if lock_radius is not None and not started_locked:
                         limit = stop = min(stop, lock_radius)
                     if distance <= limit:
@@ -1412,13 +1442,15 @@ class Battle:
             and (f.locked or abs(yaw_error(f, mob)) <= YAW_TOLERANCE)
         )
 
-    def face_target(self, f):
+    def face_target(self, f, *, before_approach=False):
         # Turn toward the same live entity used for walking. A timeout must
         # never be interpreted as a successful turn during a sweep.
         deadline = time.monotonic() + 1.0
         try:
             while not f.locked:
                 mob = self.live_target(f)
+                if before_approach and self.needs_air_chase(f, mob):
+                    break
                 if mob and self.aim.aligned(f, mob, self.inputs.turn, self.log):
                     break
                 if self.spot is None and not mob and (f.scanned or not f.forward):
@@ -1436,9 +1468,14 @@ class Battle:
 
     def lock_once(self, f, radius=None):
         def ready(v):
-            if not self.ready_to_fight(v):
-                return False
             mob = self.live_target(v)
+            if not mob:
+                return False
+            if not self.ready_to_fight(v):
+                # Permit a close middle-click attempt without extending attack range.
+                if not (self.chase_above(v, mob) and abs(yaw_error(v, mob)) <= YAW_TOLERANCE
+                        and math.hypot(mob.x - v.x, mob.z - v.z) <= AIR_CHASE_STOP + 1):
+                    return False
             return radius is None or math.hypot(mob.x - v.x, mob.z - v.z) <= radius
 
         if self.spot is not None and not ready(f):
@@ -1447,6 +1484,11 @@ class Battle:
             if f.locked:
                 return f
         if self.spot is not None and (not ready(f) or self.site_empty(f)):
+            mob = self.live_target(f)
+            if (radius is not None and mob and not self.site_empty(f)
+                    and mob.y - f.y > ABOVE_TARGET_HEIGHT and self.can_open_unlocked(f, mob)):
+                self.lock_attempt = mob.entity
+                return f
             raise NoTarget("目标距离或视角不符合要求，暂不锁定")
         self.lock_attempt = self.pursuit_target.entity if self.pursuit_target else 0
         self.log("中键锁定目标，核对奇波组与成员编号")
@@ -1490,7 +1532,7 @@ class Battle:
         ):
             self.log(f"交战敌人 #{self.attacker} 较远，先靠近再瞄准")
         else:
-            f = self.face_target(f)
+            f = self.face_target(f, before_approach=radius is not None)
         if f.locked:
             return f
         if self.spot is None:
@@ -1498,7 +1540,7 @@ class Battle:
         mob = self.live_target(f)
         if not mob:
             raise NoTarget("未找到本站目标")
-        if radius and mob.y > f.y + 1.2 and self.pursuit_verified:
+        if radius and mob.y > f.y + ABOVE_TARGET_HEIGHT and self.pursuit_verified:
             self.air_target = mob.entity
         downhill = bool(radius and f.y - mob.y >= 1.2 and self.pursuit_verified)
         # A ledge can reject the very first lock before a middle click is sent.
@@ -1507,7 +1549,10 @@ class Battle:
             self.need_approach = True
         x, z = f.x, f.z
         before = math.hypot(mob.x - x, mob.z - z)
-        if self.need_approach or before > (radius or LOCK_RANGE):
+        airborne = radius is not None and self.needs_air_chase(f, mob)
+        if airborne:
+            self.log(f"目标 #{mob.entity} 高出 {mob.y - f.y:.1f} 米，先追近再锁定")
+        if airborne or self.need_approach or before > (radius or LOCK_RANGE):
             # At point-blank range the 2 m approach stop leaves no room to
             # reduce distance further. Change the viewing angle instead.
             close_retry = self.need_approach and before <= 2.4 and not downhill
@@ -1678,13 +1723,24 @@ class Battle:
                 raise NoTarget("转身后重新核对目标，暂不出招")
         return f
 
+    def can_open_unlocked(self, f, mob):
+        if (f.locked or self.capture_target or not self.spot or not self.pursuit_verified
+                or f.mount != 0 or f.grounded is False):
+            return False
+        distance = math.hypot(mob.x - f.x, mob.z - f.z)
+        if ABOVE_TARGET_HEIGHT < mob.y - f.y <= AIR_CHASE_LIMIT:
+            return distance <= LOCK_APPROACH
+        return distance <= OPENING_RANGE and self.in_range(f, mob)
+
     def within_unlocked_reach(self, f, opening):
         mob = self.live_target(f)
         return (
             not f.locked
             and mob is not None
             and mob.entity == self.enemy
-            and self.ready_to_fight(f)
+            and self.pursuit_verified
+            and (self.in_range(f, mob) or self.can_open_unlocked(f, mob))
+            and abs(yaw_error(f, mob)) <= YAW_TOLERANCE
             and math.hypot(mob.x - f.x, mob.z - f.z) <= self.reach(opening)
         )
 
@@ -1699,17 +1755,16 @@ class Battle:
             mob = self.live_target(f)
             if (
                 not f.scanned or not mob or mob.entity != self.lock_attempt
-                or self.site_empty(f) or not self.in_range(f, mob)
-                or math.hypot(mob.x - f.x, mob.z - f.z) > OPENING_RANGE
+                or self.site_empty(f) or not self.can_open_unlocked(f, mob)
                 or not belongs_to(self.spot, f, mob.entity)
             ):
-                raise NoTarget("3 米锁定失败，无法复核原目标，停止出招")
+                raise NoTarget("锁定失败，无法复核原目标或距离，停止出招")
             self.enemy = mob.entity
             self.unlocked = True
             self.opening_pass = not self.entered and f.in_battle is not True
             if self.opening_pass and self.progress.loop_start is None:
                 self.reset_rotation()
-            self.log(f"3 米内仍未锁定 · 面向目标 #{self.enemy} 执行无锁定战斗方案")
+            self.log(f"未锁定 · 面向目标 #{self.enemy} 执行战斗方案 · 高差 {mob.y - f.y:+.1f} 米")
         self.need_approach = False
         self.check_battle(f)
         return f
@@ -1771,12 +1826,16 @@ class Battle:
             if staged:
                 if f.locked:
                     f = self.drop_wrong_lock(f)
-                elif not self.live_target(f) or self.site_empty(f):
+                    if f.locked:
+                        continue
+                mob = self.live_target(f)
+                if not mob or self.site_empty(f):
                     raise NoTarget("锁定时目标消失，重新核对现场")
-                else:
-                    self.need_approach = True
-                if radius == LOCK_STEPS[-1] and not f.locked:
+                if mob.entity == self.lock_attempt and self.can_open_unlocked(f, mob):
                     return self.start_unlocked()
+                if radius == LOCK_STEPS[-1]:
+                    return self.start_unlocked()
+                self.need_approach = True
         if f.locked and self.spot is not None and not matches(self.spot, f):
             self.drop_wrong_lock(f)
         raise NoTarget("未锁定本站目标，复核点位")

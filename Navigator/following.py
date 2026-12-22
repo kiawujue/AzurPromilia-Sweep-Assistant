@@ -10,6 +10,14 @@ from userdata import DEFAULT_STRICT_HEIGHT
 MOUNT_DISTANCE = 42
 FLIGHT_HEIGHT = 3.2
 EDITED_TURN_RADIUS = 3.0
+PLUNGE_HEIGHT = 30.0
+PLUNGE_RADIUS = 7.0
+FLOOR_TOLERANCE = 6.0
+
+
+def floor_limited(frame, height):
+    # Allow for the rider's offset above terrain, never a different floor far below.
+    return bool(getattr(frame, "mount_floor", False) and 0 <= frame.y - height <= FLOOR_TOLERANCE)
 
 
 @dataclass(frozen=True)
@@ -31,12 +39,13 @@ def mix(a, b, t):
 
 def project(a, b, p, *, cruise=False):
     dx, dy, dz = b.x - a.x, b.y - a.y, b.z - a.z
-    if cruise:
+    if cruise or getattr(p, "mount_floor", False):
         # Excess altitude is allowed. A climb above the guide should not
         # advance the rider past a bend, or pin them to a downhill segment.
         flat2 = dx * dx + dz * dz
         t = min(1, max(0, ((p.x - a.x) * dx + (p.z - a.z) * dz) / flat2)) if flat2 else 1
-        if p.y >= a.y + dy * t:
+        height = a.y + dy * t
+        if (cruise and p.y >= height) or floor_limited(p, height):
             return t
     square = dx * dx + dy * dy + dz * dz
     if not square:
@@ -53,6 +62,25 @@ def distinct(samples):
     if not pts:
         raise ValueError("没有录制坐标")
     return pts
+
+
+def vertical_runs(points, *, ascending=False):
+    """Group consecutive steep samples, bounding total lateral travel, not just endpoint drift."""
+    direction = 1 if ascending else -1
+    minimum = 8 if ascending else PLUNGE_HEIGHT
+    start = 0
+    lateral = 0.0
+    for i, (a, b) in enumerate(pairwise(points)):
+        distance = a.flat(b)
+        gain = (b.y - a.y) * direction
+        if gain > 0 and distance <= gain * 0.1:
+            lateral += distance
+            continue
+        if lateral <= PLUNGE_RADIUS and (a.y - points[start].y) * direction >= minimum:
+            yield start, i
+        start, lateral = i + 1, 0.0
+    if lateral <= PLUNGE_RADIUS and (points[-1].y - points[start].y) * direction >= minimum:
+        yield start, len(points) - 1
 
 
 def simplify(samples):
@@ -115,9 +143,13 @@ class Path:
             self.marks.append(self.marks[-1] + a.distance(b))
         self.length = self.marks[-1]
         self.end = self.points[-1]
+        self.drops = list(vertical_runs(self.points))
+        self.climbs = list(vertical_runs(self.points, ascending=True))
 
     def deviation(self, point, f):
-        return point.flat(f) if self.cruise and f.y >= point.y else point.distance(f)
+        if (self.cruise and f.y >= point.y) or floor_limited(f, point.y):
+            return point.flat(f)
+        return point.distance(f)
 
     def corner(self, i):
         if not 0 < i < len(self.points) - 1:
@@ -131,7 +163,7 @@ class Path:
     def at_turn(self, p, f, tolerance=1.5):
         if self.strict:
             radius = EDITED_TURN_RADIUS if self.edited else tolerance
-            return p.flat(f) <= radius and abs(p.y - f.y) <= self.strict_height
+            return p.flat(f) <= radius and (abs(p.y - f.y) <= self.strict_height or floor_limited(f, p.y))
         if self.edited and self.cruise:
             return p.flat(f) <= EDITED_TURN_RADIUS and p.y - f.y <= 1.5
         return self.deviation(p, f) <= tolerance
@@ -178,7 +210,7 @@ class Path:
             if joining and abs(q.y - self.points[0].y) > 2.5:
                 break
             error = self.deviation(q, f)
-            if error < dist or (self.cruise and error == dist and not a.flat(b)):
+            if error < dist or (error == dist and not a.flat(b) and (self.cruise or floor_limited(f, q.y))):
                 best, dist = candidate, error
         # At a hairpin the inbound and outbound projections can be equally close.
         # Consume the vertex once inside its arrival tolerance.

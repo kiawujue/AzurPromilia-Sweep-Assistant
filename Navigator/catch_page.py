@@ -38,7 +38,7 @@ from dialog_style import dialog_parent
 from icons import portrait
 from model import FORMS, RARITIES, RARITY_ORDER
 from multi_check import CheckDrag
-from theme import icon
+from theme import icon, sync_scroll_widgets
 
 ORDER = RARITY_ORDER
 STYLE = """
@@ -202,6 +202,7 @@ def button(text, fun, style="select", glyph=None):
 
 def table(headings):
     obj = QTableWidget(0, len(headings))
+    sync_scroll_widgets(obj)
     obj.setHorizontalHeaderLabels(headings)
     obj.verticalHeader().hide()
     obj.setSelectionMode(QAbstractItemView.NoSelection)

@@ -46,7 +46,8 @@ class ChestTests(TestCase):
 
     def test_decode_two_maps_and_reject_stale_or_unsynced_data(self):
         line = "101,101,1000,5,1;5,ChestSilver,0,100,1,1;9,Chest,0,0,0,0;3,Chest,1,0,0,-1;8,Ore,1,1,1,1|100;5,ChestSilver,0,100,1,1"
-        self.assertEqual(chests.decode(line, self.frame), replace(self.sample, complete={9}))
+        collected = {(101, 9): chests.Chest(101, 9, "Chest", 0, 0, 0)}
+        self.assertEqual(chests.decode(line, self.frame), replace(self.sample, complete={9}, collected=collected))
         for f in (
             replace(self.frame, world=100),
             replace(self.frame, current=9),
@@ -190,10 +191,10 @@ class ChestTests(TestCase):
             replace(self.sample, ms=ms, floor=False) for ms in (1000, 1250, 1500)
         ] + [replace(self.sample, ms=1700, active={}, complete={5})]
         self.assertTrue(self.collector.collect(self.mover, f, self.box, ()))
-        self.mover.keys.assert_any_call({vk.VK_CONTROL})
+        self.mover.keys.assert_any_call()
         self.mover.hold.assert_not_called()
         self.mover.d.turn.assert_not_called()
-        self.assertEqual([c.args for c in self.mover.d.key.call_args_list], [(ord("F"),)] * 3)
+        self.mover.d.key.assert_called_once_with(ord("F"))
         self.assertFalse(
             any(c.args and ord("W") in c.args[0] for c in self.mover.keys.call_args_list)
         )
@@ -212,7 +213,8 @@ class ChestTests(TestCase):
         driver = Mock(spot=self.box.point)
         mover = chests.ChestTravel(driver, Mock(), transit=True)
         high = replace(self.frame, mount=1, y=305, z=-4)
-        mover.dismount = Mock(return_value=replace(high, mount=0))
+        driver.wait.side_effect = [high, replace(high, mount=0, grounded=False)]
+        driver.key.return_value = 0.0
         mover.hold = Mock()
         mover.keys = Mock()
         mover.cancel_landing = Mock(side_effect=lambda f, *_: f)
@@ -235,10 +237,11 @@ class ChestTests(TestCase):
             replace(self.sample, ms=1150),
             replace(self.sample, ms=1300, complete={5}, active={}),
         ]
-        self.assertTrue(self.collector.collect(mover, high, self.box, ()))
-        mover.dismount.assert_called_once()
-        driver.pause.assert_called_once_with(0.4)
-        self.assertEqual([c.args[0] for c in driver.key.call_args_list], ["left", ord("F")])
+        with patch("travel.time.monotonic", return_value=0.105):
+            self.assertTrue(self.collector.collect(mover, high, self.box, ()))
+        driver.pause.assert_called_once()
+        self.assertAlmostEqual(driver.pause.call_args.args[0] + 0.105, 0.85)
+        self.assertEqual([c.args[0] for c in driver.key.call_args_list], [ord("T"), "left", ord("F")])
 
     def test_plunge_taps_only_after_ground_report_before_f(self):
         driver = Mock(spot=self.box.point)
@@ -446,7 +449,7 @@ class ChestTests(TestCase):
         mover.restore_ride.assert_called_once_with(self.frame, initial=True)
         self.assertTrue(mover.flying)
 
-    def test_turn_then_press_f_during_half_second_of_w(self):
+    def test_turn_then_release_w_when_prompt_appears(self):
         back = replace(self.frame, mount=6, forward=(0, 0, -1))
         aligned = replace(back, seq=back.seq + 1, forward=(0, 0, 1))
         events = []
@@ -462,7 +465,7 @@ class ChestTests(TestCase):
             clock[0] = ms / 1000
             if ms == 2000:
                 return replace(self.sample, ms=ms, active={}, complete={5})
-            return replace(self.sample, ms=ms, ready=0)
+            return replace(self.sample, ms=ms, ready=5 if ms >= 1300 else 0)
 
         stamps = iter([600, 850, 1000, 1100, 1300, 1500, 1620, 1700, 2000])
         self.feed.sample.side_effect = sample
@@ -474,7 +477,7 @@ class ChestTests(TestCase):
             self.assertTrue(self.collector.collect(self.mover, back, self.box, ()))
         self.assertEqual(
             events,
-            ["turn", (1.1, "F", True), (1.3, "F", True), (1.5, "F", True), (1.7, "F", False)],
+            ["turn", (1.3, "F", False)],
         )
         self.assertFalse(held)
 
@@ -486,17 +489,60 @@ class ChestTests(TestCase):
         ]
         self.assertTrue(self.collector.collect(self.mover, self.frame, self.box, ()))
         self.mover.keys.assert_any_call({ord("W")})
-        self.mover.d.key.assert_called_once_with(ord("F"))
+        self.mover.d.key.assert_not_called()
 
-    def test_repeat_f_near_chest_without_prompt_until_confirmed(self):
+    def test_near_chest_without_prompt_never_presses_f(self):
         self.feed.sample.side_effect = [
             *(replace(self.sample, ready=0, ms=t) for t in (1000, 1000, 1100, 1250, 1400, 1500)),
             replace(self.sample, ms=1800, active={}, complete={5}),
         ]
         self.assertTrue(self.collector.collect(self.mover, self.frame, self.box, ()))
-        self.assertEqual([c.args for c in self.mover.d.key.call_args_list], [(ord("F"),)] * 3)
+        self.mover.d.key.assert_not_called()
+        self.mover.d.scroll_interaction.assert_not_called()
         self.mover.board.assert_not_called()
         self.mover.keys.assert_any_call({ord("W")})
+
+    def test_final_approach_uses_the_selected_interaction_only(self):
+        driver = Mock(spot=self.box.point)
+        mover = self.collector.mover(driver)
+        mover.flying = True
+        mover.pickup = chests.PickupInput(self.box, 1)
+        mover.pickup_feed = self.feed
+        frame = replace(self.frame, mount=6)
+        with patch.object(chests.Travel, "next", return_value=frame):
+            for ready in (0, -2, 7):
+                self.feed.sample.return_value = replace(self.sample, ready=ready)
+                mover.next(frame)
+            driver.key.assert_not_called()
+            driver.scroll_interaction.assert_not_called()
+            self.feed.sample.return_value = replace(self.sample, selected=0, choices=(5, 0))
+            mover.next(frame)
+            driver.key.assert_called_once_with(ord("F"))
+            driver.scroll_interaction.assert_not_called()
+
+    def test_scroll_one_row_at_a_time_and_wait_for_selected_chest(self):
+        def menu(ms, index):
+            ready = 5 if index == 2 else 0
+            line = f"101,101,{ms},{ready},1,{index},0,0,5;5,ChestSilver,0,100,1,1"
+            return chests.decode(line, replace(self.frame, motion_ms=ms))
+
+        self.feed.sample.side_effect = [
+            menu(1000, 0), menu(1000, 0), menu(1300, 0), menu(1350, 1),
+            menu(1400, 2), menu(1650, 2), menu(1750, 2),
+            replace(self.sample, ms=1800, active={}, complete={5}),
+        ]
+        self.assertTrue(self.collector.collect(self.mover, self.frame, self.box, ()))
+        self.assertEqual([c.args for c in self.mover.d.scroll_interaction.call_args_list], [(-1,), (-1,)])
+        self.mover.d.key.assert_called_once_with(ord("F"))
+
+    def test_scroll_up_then_chest_disappears_or_selection_is_invalid(self):
+        pickup = chests.PickupInput(self.box, 1)
+        for header in ("1000,0,1,2,0,5,0", "1300,0,1,1,0,0", "1700,5,1,0,0,5", "2000,5,1,-1,5"):
+            line = f"101,101,{header};5,ChestSilver,0,100,1,1"
+            f = replace(self.frame, motion_ms=int(header.split(",")[0]))
+            pickup.press(self.mover, chests.decode(line, f))
+        self.mover.d.scroll_interaction.assert_called_once_with(1)
+        self.mover.d.key.assert_not_called()
 
     def test_repeat_stops_when_another_prompt_appears(self):
         self.feed.sample.side_effect = [
@@ -605,42 +651,66 @@ class ChestTests(TestCase):
 
     def test_two_misses_trigger_one_transfer_and_resume_same_box(self):
         driver = Mock()
-        target = replace(self.box, z=25)
+        target = replace(self.box, z=65)
         sample = replace(self.sample, active={5: target})
-        landing = replace(self.frame, x=15, z=25)
+        landing = replace(self.frame, x=15, z=target.z)
         self.collector.snapshot = Mock(
             side_effect=[(self.frame, sample), (self.frame, sample), (landing, sample)]
         )
         self.collector.collect = Mock(return_value=True)
         with (
+            patch("chests.transfer_nodes", return_value={333: landing}),
+            patch("chest_routes.library", return_value=SimpleNamespace(selected="recording")),
+            patch("chests.route_layout", return_value=([chests.sweep.Leg(target.point, 0, 333)], None)),
             patch.object(
                 chests.ChestTravel,
                 "mount",
-                side_effect=[self.frame] * 2 + [replace(landing, mount=6)],
+                side_effect=[self.frame] * 2,
             ) as mount,
             patch.object(chests.ChestTravel, "step_clear", return_value=self.frame) as walk,
             patch.object(
                 chests.ChestTravel, "lift_off", return_value=replace(landing, mount=6, y=landing.y + 3)
             ) as lift,
             patch.object(chests.ChestTravel, "next", return_value=self.frame),
-            patch.object(chests.ChestTravel, "approach", return_value=landing),
+            patch.object(chests.ChestTravel, "approach", return_value=landing) as approach,
             patch.object(chests.ChestTravel, "keys"),
         ):
-            self.assertEqual(self.collector.run(driver, 101, {5: target}), 1)
-        self.assertEqual(mount.call_count, 3)
-        lift.assert_called_once_with(replace(landing, mount=6))
+            self.assertEqual(self.collector.run(driver, 101, {5: target}, landed=333), 1)
+        self.assertEqual(mount.call_count, 2)
+        lift.assert_not_called()
+        approach.assert_called_once_with(landing, target.point, keep_mount=True)
         walk.assert_called_once()
         driver.transfer.assert_called_once()
         self.assertEqual(driver.transfer.call_args.args[0], target.point)
         self.assertEqual(self.collector.collect.call_args.args[2], target)
         self.assertEqual(self.daily.read(), {(101, 5): target})
 
-    def test_short_leg_mount_before_any_navigation(self):
+    def test_short_ground_leg_does_not_mount_even_after_transfer(self):
+        mover = chests.ChestTravel(Mock(spot=self.box.point), Mock(), transit=True)
+        mover.board = Mock(side_effect=AssertionError)
+        mover.lift_off = Mock(side_effect=AssertionError)
+        mover.approach = Mock(return_value=self.frame)
+        goal = replace(self.box.point, z=15)
+        for mover.departure in (False, True):
+            mover.fly(self.frame, goal, ())
+            mover.approach.assert_called_with(self.frame, goal, keep_mount=True)
+
+    def test_collect_on_foot_approaches_without_remount(self):
+        self.feed.sample.side_effect = [
+            replace(self.sample, ready=0), self.sample, replace(self.sample, complete={5}),
+        ]
+        start = replace(self.frame, z=-12, mount=0)
+        self.assertTrue(self.collector.collect(self.mover, start, self.box, ()))
+        self.mover.board.assert_not_called()
+        self.mover.sprint.assert_called_once()
+        self.mover.d.key.assert_called_once_with(ord("F"))
+
+    def test_short_steep_leg_mounts_before_navigation(self):
         mover = chests.ChestTravel(Mock(spot=self.box.point), Mock(), transit=True)
         idle = replace(self.frame, mount=6)
         mover.mount = Mock(return_value=idle)
         mover.approach = Mock(return_value=idle)
-        goal = replace(self.box.point, z=8)
+        goal = replace(self.box.point, z=8, y=self.frame.y + 12)
         mover.fly(self.frame, goal, ())
         mover.mount.assert_called_once_with(self.frame)
         mover.approach.assert_called_once_with(idle, goal, keep_mount=True)
@@ -660,6 +730,19 @@ class ChestTests(TestCase):
         driver.wait.side_effect = [self.frame, riding]
         self.assertEqual(mover.next(riding), riding)
         mover.board.assert_not_called()
+
+    def test_landing_near_chest_finishes_on_foot_after_mount_loss(self):
+        driver = Mock(spot=self.box.point)
+        mover = chests.ChestTravel(driver, Mock(), transit=True)
+        mover.flying = True
+        mover.leg_goal = replace(self.box.point, z=12)
+        mover.board = Mock(side_effect=AssertionError)
+        driver.wait.return_value = self.frame
+        self.assertEqual(mover.next(replace(self.frame, mount=6)), self.frame)
+        hit = replace(self.frame, in_battle=True)
+        mover.finish_battle = Mock(return_value=self.frame)
+        self.assertEqual(mover.resume_leg(hit), self.frame)
+        mover.finish_battle.assert_called_once_with(hit)
 
     def test_mount_loss_during_ascent_requires_remount_before_motion(self):
         riding = replace(self.frame, mount=6)

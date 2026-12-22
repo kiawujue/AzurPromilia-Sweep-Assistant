@@ -30,22 +30,32 @@ local function kind(id)
     return kinds[id]
 end
 
+local function chestId(mgr,data,item,boxes)
+    local o=mgr:GetWorldInteract(get(data,'sId'))
+    if not o or not o.IsEnabled or not o.CanTrigger or not o.IsPresentationVisible
+      or not o.IsPresentationAvailable or o.Data.press or not get(item,'CanClick')
+      or get(item,'bPress') or get(item,'isGray') or get(item,'bLock') then return 0 end
+    local id=tonumber(o.Host:GetHostName():match('%]%s*(%d+)%-'))
+    return boxes[id] and id or 0
+end
+
 local function interact(boxes)
     local mgr=W.InteractMgr
     local shown=mgr:GetShownInteractiveCount()
-    if shown~=1 then return -shown end
-    local it=get(mgr,'m_ActiveWorldInteracts'):GetEnumerator()
-    while it:MoveNext() do
-        local o=mgr:GetWorldInteract(it.Current)
-        if o and o.IsEnabled and o.CanTrigger and o.IsPresentationVisible
-          and o.IsPresentationAvailable and not o.Data.press then
-            local id=tonumber(o.Host:GetHostName():match('%]%s*(%d+)%-'))
-            -- The host id already identifies the active chest. Its interaction
-            -- anchor may be offset from its spawn position.
-            if boxes[id] then return id end
-        end
+    if shown<=0 then return 0 end
+    local page=C_UIMgr.GetPage('interactive')
+    if not page or not get(page,'bOpen') or not get(page,'bShow') then return 0 end
+    -- The page sorts its rows independently of the active world object set.
+    local list=get(page,'m_InteractDataShowList')
+    local items=get(page,'m_InteractItemDataList')
+    local selected=get(page,'SelectedIndex')
+    if list.Count~=shown or items.Count~=shown or selected<0 or selected>=shown then return 0 end
+    local ids={}
+    for i=0,shown-1 do
+        local ok,id=pcall(chestId,mgr,list[i],items[i],boxes)
+        ids[i+1]=ok and id or 0
     end
-    return -1
+    return ids[selected+1],selected,ids
 end
 
 local function remote(m,world)
@@ -96,14 +106,19 @@ return function()
             end
         end
     end
-    local ok,ready=pcall(interact,boxes)
+    local ok,ready,selected,ids=pcall(interact,boxes)
     local ms=math.floor(CS.UnityEngine.Time.realtimeSinceStartup*1000)
     local checked,floor=pcall(function()
         local U=CS.UnityEngine
         local p=player:GetPosition()
         return U.Physics.Raycast(p+U.Vector3(0,0.35,0),U.Vector3(0,-1,0),3.65,4097,U.QueryTriggerInteraction.Ignore)
     end)
-    table.insert(rows,1,table.concat({world,player.entityId,ms,ok and ready or -999,checked and (floor and 1 or 0) or -1},','))
+    local header={world,player.entityId,ms,ok and ready or -999,checked and (floor and 1 or 0) or -1}
+    if ids then
+        header[6]=selected
+        for i,id in ipairs(ids) do header[6+i]=id end
+    end
+    table.insert(rows,1,table.concat(header,','))
     local cached,other=pcall(remote,m,world)
     return table.concat(rows,';')..'|'..(cached and other or '')
 end

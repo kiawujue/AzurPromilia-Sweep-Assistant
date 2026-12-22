@@ -9,7 +9,9 @@ import win32api
 import win32con as vk
 
 from aiming import active_attacker
-from following import FLIGHT_HEIGHT, MOUNT_DISTANCE, XYZ, Path, mix
+from following import (
+    FLIGHT_HEIGHT, MOUNT_DISTANCE, PLUNGE_HEIGHT, PLUNGE_RADIUS, XYZ, Path, floor_limited, mix, vertical_runs,
+)
 from userdata import DEFAULT_STRICT_HEIGHT
 from model import Spot, alive, site_count, status_for
 
@@ -24,6 +26,10 @@ class CombatStalled(RuntimeError):
 
 class RetrySegment(RuntimeError):
     """Release local controls and let the sweep replay from its planned transfer."""
+
+
+class OpenerFailed(RuntimeError):
+    """Return to a transfer point before attempting another departure."""
 
 
 class DailyReplay(Exception):
@@ -68,12 +74,34 @@ MOUNT_RETRY_DELAY = 1.0
 MOUNT_RETRIES = 1
 TAKEOFF_CLEARANCE = 6.0
 TRANSFER_LIFT = 3.0
+PLUNGE_DELAY = 0.85  # Seconds from T key-down, including the dismount acknowledgement.
 XZ_WINDOW = 0.20
 RISE_STALL = 0.8
 RISE_STEP = 0.4
 
 DIRECTIONS = ("W", "WD", "D", "SD", "S", "SA", "A", "WA")
 MOVE_DIRECTIONS = frozenset(map(ord, "WASD"))
+
+
+def short_ground_leg(frame, targets):
+    """Check the route from the live position, including mandatory bends."""
+    prev = frame
+    distance = 0.0
+    for point in targets:
+        distance += math.hypot(point.x - prev.x, point.z - prev.z)
+        if distance > MOUNT_DISTANCE or abs(point.y - frame.y) > FLIGHT_HEIGHT:
+            return False
+        prev = point
+    return True
+
+
+def transfer_needs_lift(frame, goal, route):
+    from safe_route import departure_targets
+
+    if frame.mounted:
+        return True
+    targets = departure_targets(route) if route else [goal]
+    return not frame.in_battle and not short_ground_leg(frame, targets)
 
 
 def moved_along(f, keys, x, z):
@@ -145,7 +173,7 @@ def flight_keys(f, goal, keys, *, exact=False, launch_y=None, minimum=None):
     error = target_y - f.y - projected_rise
     if error > 1.6:
         keys.add(vk.VK_SPACE)
-    elif error < -1.6:
+    elif error < -1.6 and not f.mount_floor:
         keys.add(vk.VK_CONTROL)
     return keys
 
@@ -167,7 +195,7 @@ def recorded_flight(f, goal, keys):
     limit = 0.55
     if dy > 0.8 or (abs(dy) <= 0.8 and error > limit):
         keys.add(vk.VK_SPACE)
-    elif dy < -0.8 or error < -limit:
+    elif (dy < -0.8 or error < -limit) and not f.mount_floor:
         keys.add(vk.VK_CONTROL)
     return keys
 
@@ -216,8 +244,9 @@ def cruise_path(path, minimum, station=0, *, lowered=False):
     start = path.at(station)
     if lowered:
         start = XYZ(start.x, minimum, start.z)
-    points, references = [], []
-    for v in [start, *tail]:
+    points, references, indices = [], [], []
+    original = [start, *tail]
+    for v in original:
         minimum = max(minimum, v.y)
         point = XYZ(v.x, minimum, v.z)
         if points and point == points[-1]:
@@ -225,7 +254,10 @@ def cruise_path(path, minimum, station=0, *, lowered=False):
         else:
             references.append(v)
             points.append(point)
+        indices.append(len(points) - 1)
     guide = Path(points, preserve=True, cruise=True, edited=path.edited)
+    # Even a perfectly vertical leg collapses to one point at cruise altitude.
+    guide.drops = [(indices[a], indices[b]) for a, b in vertical_runs(original)]
     # Keep the real height of each bend even when cruising over a downhill leg.
     guide.references = references
     return guide
@@ -390,6 +422,7 @@ class Travel:
         self.strict = False
         self.strict_height = DEFAULT_STRICT_HEIGHT
         self.departure = False
+        self.live_start = False
         self.retry_track = None
         self.direct_system_leg = False
         self.capture_check = None
@@ -526,6 +559,9 @@ class Travel:
     def mount(self, f, *, jumped=False):
         if f.mount != 0 or f.in_battle:
             return require_flight(f)
+        remaining = vars(self.d).get("mount_ready_at", 0) - time.monotonic()
+        if remaining > 0:
+            self.d.pause(remaining)
         if not jumped and f.mount_controls is False:
             self.keys()
             self.log("等待角色恢复移动和跳跃操作")
@@ -652,6 +688,8 @@ class Travel:
         peak = start.y
         reversing = True
         while f.mounted:
+            if sign < 0 and f.mount_floor:
+                break
             now = time.monotonic()
             moved = math.hypot(f.x - start.x, f.z - start.z)
             at_height = sign * (f.y - start.y) >= height
@@ -752,7 +790,7 @@ class Travel:
             # clearance. Check that we can descend past the original height.
             if distance - remaining >= 1 or (distance > 1.5 and remaining <= 1.5):
                 break
-            if retry_down and (start.y - f.y >= RISE_STEP or f.y <= goal.y + 0.4):
+            if retry_down and (f.mount_floor or start.y - f.y >= RISE_STEP or f.y <= goal.y + 0.4):
                 break
             if now >= deadline:
                 raise RetrySegment("升降避障超时")
@@ -802,7 +840,7 @@ class Travel:
                 # Let the route follower choose the next heading at a bend.
                 break
             keys = toward(f, goal)
-            if sign > 0 or f.y > goal.y + 0.4:
+            if sign > 0 or (not f.mount_floor and f.y > goal.y + 0.4):
                 keys.add(key)
             self.keys(keys)
             f = self.next(f)
@@ -863,6 +901,10 @@ class Travel:
         if vertical:
             threshold = min(threshold, 0.8)
         sign = -1 if not takeoff and goal.y < f.y - threshold else 1
+        if sign < 0 and f.mount_floor:
+            if vertical:
+                raise RetrySegment("坐骑已贴地，目标仍在更低楼层，停止原地下降")
+            sign = 1
         if f.mounted and sign < 0 and self.zones:
             from boss_avoid import crosses
 
@@ -966,26 +1008,27 @@ class Travel:
         label = "用户路径终点" if recorded else self.spot.title
         self.log(f"已到达{label}  ·  距目标点 {dist:.1f} m  ·  {observed}")
 
-    def sprint(self, f, keys, dist, now, *, brake=12):
+    def sprint(self, f, keys, dist, now, *, brake=7):
         # Ground Shift starts a dash. Avoid consuming charges near a target.
         keys = set(keys) - {vk.VK_SHIFT}
         hero = next((h for h in f.team if h.entity == f.current), None)
         direction = MOVE_DIRECTIONS.intersection(keys)
-        if not direction or f.mount != 0 or (hero and hero.switching):
+        if not direction or f.mount != 0 or f.grounded is False or (hero and hero.switching):
             self.walk_start = None
             self.keys(keys)
             return
+        running = vk.VK_SHIFT in self.held
         if (
             not self.walk_start
-            or not direction.issubset(self.held)
-            or self.walk_start[2] != direction
+            or not direction.intersection(self.held)
             or self.walk_start[1].current != f.current
+            or (not running and self.walk_start[2] != direction)
         ):
             self.walk_start = now, f, direction
             self.keys(keys)
             return
         started, first, _ = self.walk_start
-        if (
+        if not running and (
             now - started < 0.20
             or f.seq == first.seq
             or moved_along(f, direction, first.x, first.z) < 0.45
@@ -994,16 +1037,20 @@ class Travel:
             return
         if self.dashes and now - self.dashes[-1] >= 1.55:
             self.dashes.clear()
-        if dist < brake:
+        # Keep Shift through steering corrections. Only a new key-down dashes.
+        if dist < (4 if running else brake):
             self.keys(keys)
             return
-        if not self.dashes or (dist > 24 and len(self.dashes) < 3 and now - self.dashes[-1] > 0.56):
-            if vk.VK_SHIFT in self.held:
+        if not running:
+            if self.dashes and (len(self.dashes) >= 3 or now - self.dashes[-1] < 0.56):
                 self.keys(keys)
-                self.d.pause(0.055)
+                return
             self.dashes.append(now)
-        if vk.VK_SHIFT in self.held or now - self.dashes[-1] < 0.18:
-            keys.add(vk.VK_SHIFT)
+        elif dist > 16 and (not self.dashes or (len(self.dashes) < 3 and now - self.dashes[-1] > 0.56)):
+            self.keys(keys)
+            self.d.pause(0.055)
+            self.dashes.append(now)
+        keys.add(vk.VK_SHIFT)
         self.keys(keys)
 
     def restart_leg(self, goal, route=None):
@@ -1013,9 +1060,10 @@ class Travel:
         self.keys()
         f = self.d.wait(lambda v: v.mode == "play" and v.mount >= 0 and v.forward)
         target = replace(self.spot, x=goal.x, y=goal.y, z=goal.z)
-        # The original start still identifies the recovery pad. It is never
-        # inserted as a waypoint after the transfer.
-        first = route.points[0] if route else target
+        # Recover toward the next waypoint, not toward a cleared station.
+        first = target
+        if route:
+            first = safe_route.departure_targets(route)[0] if self.live_start else route.points[0]
         start = replace(target, x=first.x, y=first.y, z=first.z)
         node = recovery_node(transfer_nodes(f.world), f, start, self.zones)
         self.d.deadline = time.monotonic() + 180
@@ -1030,7 +1078,7 @@ class Travel:
             lambda v: v.world == target.world and v.mode == "play" and v.forward and v.mount >= 0,
             timeout=12,
         )
-        if f.mounted or (target.dist(f) > 10 and not f.in_battle):
+        if transfer_needs_lift(f, target, route):
             f = self.lift_off(f)
         if route:
             return self.replay(route, f)
@@ -1050,9 +1098,9 @@ class Travel:
         finally:
             self.keys()
 
-    def dismount(self, *, capture=False, for_combat=False, only_if=None):
+    def dismount(self, *, capture=False, for_combat=False, plunge=False, only_if=None):
         self.keys()
-        if not self.transit:
+        if not self.transit and not plunge:
             self.d.pause(0.3)
         current = self.d.wait(
             lambda a: a.mode == "play" and a.mount >= 0,
@@ -1061,30 +1109,105 @@ class Travel:
         )
         if current.mount == 0 or (only_if and not only_if(current)):
             return current
-        if self.transit and not (capture or for_combat):
+        if self.transit and not (capture or for_combat or plunge):
             if not site_count(self.spot, current):
                 return current
             if self.confirm_spawn and not self.confirm_spawn(self.d, self.spot, current):
                 return current
         self.log("按 T 下坐骑")
-        self.d.key(ord("T"))
-        if not self.transit:
+        pressed = self.d.key(ord("T"))
+        if not self.transit and not plunge:
             self.d.pause(0.85)
 
         def on_foot(a):
             return a.mode == "play" and a.mount == 0
 
         try:
-            return self.d.wait(on_foot, 3, "下坐骑回执延迟", timeout_error=TimeoutError)
+            off = self.d.wait(on_foot, 3, "下坐骑回执延迟", timeout_error=TimeoutError)
         except TimeoutError:
             self.log("下坐骑回执延迟，等待状态恢复，不重复按 T")
-            return self.d.wait(on_foot, 17, "20 秒仍未确认下坐骑", timeout_error=RetrySegment)
+            off = self.d.wait(on_foot, 17, "20 秒仍未确认下坐骑", timeout_error=RetrySegment)
+        if plunge:
+            delay = pressed + PLUNGE_DELAY - time.monotonic()
+            if delay > 0:
+                self.d.pause(delay)
+        return off
+
+    def vertical_climb(self, f, top):
+        """Hold only space until level. Yield to the usual recovery if blocked."""
+        watch = MotionWatch()
+        tolerance = min(0.8, self.strict_height) if self.strict else 0.8
+        self.log(f"垂直爬升 · 仅按空格 · 目标高度 {top.y:.1f} 米")
+        try:
+            while f.mounted and top.y - f.y > tolerance:
+                if watch.stalled_vertical(f, time.monotonic(), True):
+                    return self.recover_slow(f, top, watch, vertical=True)
+                self.keys({vk.VK_SPACE})
+                f = self.next(f)
+                if self.capture_check and (resume := self.capture_check(self, f)) is not None:
+                    return resume
+            return f
+        finally:
+            self.keys()
+
+    def route_plunge(self, f, bottom):
+        """Brake, dismount once, tap attack in the air and suspend navigation until touchdown."""
+        from boss_avoid import crosses
+
+        def clear(v):
+            return (
+                v.mode == "play" and v.world == f.world and v.current == f.current
+                and v.top_page == "pageMainCity" and v.in_battle is False
+                and not (v.capture_active or v.locked or v.break_ready)
+                and bottom.flat(v) <= PLUNGE_RADIUS
+                and not any(crosses(v, XYZ(v.x, bottom.y, v.z), zone) for zone in self.zones)
+            )
+
+        def ready(v):
+            return v.mount == 6 and v.y - bottom.y >= PLUNGE_HEIGHT and clear(v)
+
+        if not ready(f):
+            return None
+        self.keys()
+        self.d.pause(0.15)
+        # Only attack after our own T, never after an unrelated mount loss.
+        requested = False
+
+        def confirm(v):
+            nonlocal requested
+            requested = ready(v)
+            return requested
+
+        off = self.dismount(plunge=True, only_if=confirm)
+        if not requested or off.mounted:
+            return off
+        # Use the driver directly. ChestTravel.next can remount or press F.
+        air = self.d.wait(after=off.seq, msg="下骑后未收到新位置")
+        if air.mount == 0 and air.grounded is False and air.y - bottom.y > 5 and clear(air):
+            self.log(f"垂直下降 · 落差 {f.y - bottom.y:.1f} 米 · 单击左键下落攻击")
+            self.d.key("left")
+
+        def landed(v):
+            if v.mode != "play" or v.world != f.world or v.mounted:
+                raise RetrySegment("下落中导航状态变化")
+            return v.mount == 0 and v.grounded is True
+
+        if not landed(air):
+            air = self.d.wait(landed, after=air.seq, timeout=25,
+                              msg="未确认下落着地，停止导航")
+        self.log(f"已确认落地 · 高度 {air.y:.1f} 米 · 距路径底部 {bottom.flat(air):.1f} 米")
+        self.walk_watch = WalkWatch()
+        return air
 
     def descend(self, f, goal):
         self.keys()
+        if f.y - goal.y >= PLUNGE_HEIGHT:
+            landed = self.route_plunge(f, XYZ(goal.x, goal.y, goal.z))
+            if landed is not None:
+                f = landed
         watch = MotionWatch()
         try:
-            while f.mounted and f.y - goal.y > 5:
+            while f.mounted and not f.mount_floor and f.y - goal.y > 5:
                 if watch.stalled_vertical(f, time.monotonic(), True, -1):
                     f = self.recover_slow(f, goal, watch, vertical=True)
                     if f.mounted:
@@ -1162,7 +1285,7 @@ class Travel:
 
     def replay_speed(self, f, keys, runway, now):
         if not f.mounted:
-            self.sprint(f, keys, runway, now, brake=8)
+            self.sprint(f, keys, runway, now)
             return
         self.walk_start = None
         self.keys(keys)
@@ -1181,16 +1304,16 @@ class Travel:
             self.boost_armed = False
 
     def replay(self, route, f, *, direct=False):
-        if self.departure and not direct:
+        from_here = (self.departure or self.live_start) and not direct
+        if from_here:
             import safe_route
 
-            # Start at the live XYZ after lift-off. Strict navigation applies
-            # from here to the next vertex, never back to the transfer marker.
+            # The previous stop is an origin, not a waypoint to revisit.
             targets = safe_route.departure_targets(route)
             samples = [XYZ(f.x, f.y, f.z), *targets]
             if self.zones:
                 samples = safe_route.guide(samples, f.world, zones=self.zones)
-            self.log("传送后从当前位置直达" + ("下一顶点" if len(targets) > 1 else "目标点"))
+            self.log("从当前位置前往" + ("下一顶点" if len(targets) > 1 else "目标点"))
         else:
             samples = route.points
         system = hasattr(route, "knots") and not getattr(route, "recorded", False)
@@ -1201,7 +1324,7 @@ class Travel:
         if self.strict and not vertices and not direct:
             vertices = getattr(self.navigation, "vertices", ())
         path = Path(
-            samples, preserve=diversion or self.strict or self.departure, edited=edited, strict=self.strict,
+            samples, preserve=diversion or self.strict or from_here, edited=edited, strict=self.strict,
             strict_height=self.strict_height,
             vertices=vertices,
         )
@@ -1212,10 +1335,10 @@ class Travel:
         if cruise and f.mounted:
             path = cruise_path(path, f.y)
         s = 0.0
-        if self.after_battle and not direct and not self.departure:
+        if self.after_battle and not direct and not from_here:
             s, f = self.rejoin(path, f)
         first = path.at(s)
-        if not self.departure and first.distance(f) > 18:
+        if not from_here and first.distance(f) > 18:
             self.log("先接回指定路线")
             f = self.align_route(f, first)
             f = self.approach(f, first, keep_mount=f.mounted or path.length - s > MOUNT_DISTANCE)
@@ -1261,13 +1384,58 @@ class Travel:
                 launch_y = None
                 best = math.inf
                 next_report = s + 25
+            previous = s
             s = path.locate(f, s)
+            if f.mounted and path.climbs:
+                for base, end in path.climbs:
+                    if path.marks[base] > s + 1.5:
+                        break
+                    if s >= path.marks[end] or path.points[base].flat(f) > 3:
+                        continue
+                    top = path.points[end]
+                    if top.y - f.y > 0.8:
+                        f = self.vertical_climb(f, top)
+                        best, progress, turns = math.inf, time.monotonic(), 0
+                        last_sector = None
+                        watch = MotionWatch()
+                    if f.mounted and top.y - f.y <= 0.8:
+                        s = path.marks[end]
+                    break
+            if f.mounted and path.drops:
+                # Look at the original heights even when cruising has flattened
+                # this column. Never skip an earlier bend on a stacked route.
+                refs = getattr(path, "references", path.points)
+                for top, end in path.drops:
+                    if path.marks[top] > s + 1.5:
+                        break
+                    if previous > path.marks[end] or path.points[top].flat(f) > 3:
+                        continue
+                    bottom = refs[end]
+                    landed = self.route_plunge(f, bottom)
+                    if landed is None:
+                        break
+                    path.drops.remove((top, end))
+                    f = landed
+                    if not f.mounted and f.grounded is True:
+                        if abs(f.y - bottom.y) > 7:
+                            raise RetrySegment("垂直下降落在其他高度，未跳过后续路点")
+                        if path.cruise:
+                            path = Path(refs[end:], preserve=True, edited=path.edited)
+                            s = next_report = 0
+                        else:
+                            s = path.marks[end]
+                    best, progress, turns = math.inf, time.monotonic(), 0
+                    last_sector = None
+                    watch = MotionWatch()
+                    break
             if self.navigation is not None and not direct:
                 self.navigation.advance(path, s)
             foot = path.at(s)
             remaining = path.length - s
             air = f.mounted
-            if self.strict:
+            if floor_limited(f, path.end.y):
+                altitude_ok = True
+            elif self.strict:
                 altitude_ok = abs(path.end.y - f.y) <= self.strict_height
             else:
                 altitude_ok = (self.transit and air and f.y >= path.end.y - 4.8) or abs(
@@ -1287,7 +1455,9 @@ class Travel:
                 settled_height = self.strict_height if self.strict else (
                     5 if diversion else 1.8 if f.mounted else 2.8
                 )
-                if path.end.flat(f) <= 2 and abs(path.end.y - f.y) <= settled_height:
+                if path.end.flat(f) <= 2 and (
+                    abs(path.end.y - f.y) <= settled_height or floor_limited(f, path.end.y)
+                ):
                     break
                 corrections += 1
                 if corrections > 2:
@@ -1321,7 +1491,7 @@ class Travel:
                 or (goal.flat(f) < 1.5 and abs(goal.y - f.y) > 2.8)
                 or (foot.flat(f) < 1.5 and abs(foot.y - f.y) > 2.8)
             )
-            long_run = remaining > (24 if summoned else MOUNT_DISTANCE)
+            long_run = remaining > MOUNT_DISTANCE
             deviation = path.deviation(foot, f) if air else foot.distance(f)
             if deviation > 25 and not (self.strict and air and foot.flat(f) <= 3):
                 if self.transit and not air and foot.y - f.y > 5:
@@ -1342,7 +1512,7 @@ class Travel:
                 # Keep tracking the next bend. A purely vertical waypoint
                 # cannot be climbed on foot, so look ahead along this leg.
                 ahead = goal if goal.flat(f) > 0.85 else path.at(s + 5)
-                self.keys(toward(f, ahead) if ahead.flat(f) > 0.85 else ())
+                self.sprint(f, toward(f, ahead) if ahead.flat(f) > 0.85 else (), path.straight(s), now)
                 f = self.next(f)
                 continue
             if not air and (climb or long_run):
@@ -1367,6 +1537,11 @@ class Travel:
                 target_y = height_gate.y
             elif cruise and air:
                 target_y = max(target_y, f.y)
+            if air and f.mount_floor and target_y < f.y and (
+                floor_limited(f, target_y) or (height_gate is None and goal.flat(f) > 1.2)
+            ):
+                target_y = f.y
+                height_gate = None
             dy = target_y - f.y
             steer = goal.flat(f) > (1.2 if air else 0.85)
             if air and (abs(dy) > (self.strict_height if self.strict else 2.4) or height_gate is not None):
@@ -1453,7 +1628,7 @@ class Travel:
                     sector = last_sector
                 last_sector = sector
                 keys = {ord(k) for k in DIRECTIONS[sector]}
-                if sector == 0 and foot.flat(f) < 1.6 and abs(dy) < 1.5:
+                if not air or (sector == 0 and foot.flat(f) < 1.6 and abs(dy) < 1.5):
                     runway = path.straight(s)
             if air:
                 # Don't pulse Ctrl/Space inside the accepted height band.
@@ -1463,7 +1638,7 @@ class Travel:
                 elif not (self.strict and steer):
                     height_goal = XYZ(goal.x, target_y, goal.z)
                     keys = recorded_flight(f, height_goal, keys)
-                if cruise:
+                if cruise or f.mount_floor:
                     keys.discard(vk.VK_CONTROL)
                 if system:
                     # While advancing on level or rising ground, allow a
@@ -1487,6 +1662,9 @@ class Travel:
         start = f.y
         if not f.mounted:
             f = self.restore_ride(f, initial=True)
+        # Strict routes use the actual post-mount height, including on retries.
+        if self.strict:
+            return f
         end = time.monotonic() + 2.3
         watch = MotionWatch()
         try:
@@ -1510,7 +1688,7 @@ class Travel:
             msg="未收到方向数据，请重连新版 Lua 模块",
         )
         require_flight(f)
-        if self.departure and (f.mounted or (self.spot.dist(f) > 10 and not f.in_battle)):
+        if self.departure and transfer_needs_lift(f, self.spot, route):
             if self.capture_check:
                 f = self.capture_check(self, f) or f
             f = self.lift_off(f)
@@ -1529,6 +1707,9 @@ class Travel:
             return self.replay(Flight([f, goal], False), f, direct=True)
         # Dismount as before, then close the last few metres on foot for a calibrated slot.
         precision = isinstance(goal, Spot) and goal.exact and not goal.members
+        line = [XYZ(f.x, f.y, f.z), XYZ(goal.x, goal.y, goal.z)]
+        vertical = any(vertical_runs(line))
+        climb = any(vertical_runs(line, ascending=True))
         long_leg = math.hypot(goal.x - f.x, goal.z - f.z) > 52 or abs(goal.y - f.y) > 7
         launch_y = f.y
         want_ride = long_leg or f.mounted
@@ -1564,6 +1745,8 @@ class Travel:
             dist = math.hypot(dx, dz)
             dy = goal.y - f.y
             flying = f.mounted
+            if flying and floor_limited(f, goal.y):
+                dy = 0
             if self.needs_battle(f) and (dist > 5 or abs(dy) > 5):
                 f = self.finish_battle(f)
                 progress = time.monotonic()
@@ -1576,9 +1759,27 @@ class Travel:
                 watch = MotionWatch()
                 continue
             if self.leaving_combat and (dist > 5 or abs(dy) > 5):
-                self.keys(toward(f, goal) if dist > 1 else ())
+                self.sprint(f, toward(f, goal) if dist > 1 else (), dist, now)
                 continue
-            if not dismounted and want_ride and not flying and (dist > 5 or abs(dy) > 5):
+            if flying and climb and dy > 0.8:
+                climb = False
+                f = self.vertical_climb(f, line[-1])
+                progress = time.monotonic()
+                best, last_sector, watch = math.inf, None, MotionWatch()
+                continue
+            if flying and vertical:
+                landed = self.route_plunge(f, line[-1])
+                if landed is not None:
+                    vertical = False
+                    f = landed
+                    dismounted = not f.mounted
+                    if dismounted and abs(f.y - goal.y) > 7:
+                        raise RetrySegment("垂直下降未到达目标高度")
+                    progress = time.monotonic()
+                    best, last_sector, watch = math.inf, None, MotionWatch()
+                    continue
+            if (not dismounted and want_ride and not flying and (dist > 5 or abs(dy) > 5)
+                    and not short_ground_leg(f, [goal])):
                 launch_y = max(launch_y, f.y)
                 f = self.restore_ride(f, goal)
                 progress = time.monotonic()

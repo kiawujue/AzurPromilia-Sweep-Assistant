@@ -100,6 +100,47 @@ class SystemPathTests(TestCase):
         reopened.save(saved)
         self.assertEqual(sweep.load_user(lib.file, stops, set())[1], raw)
 
+    def test_profile_centers_overhead_edits_once_at_current_zoom(self):
+        q = QApplication.instance() or QApplication([])
+        c = Chart()
+        self.addCleanup(c.close)
+        c.setAttribute(Qt.WA_DontShowOnScreen)
+        c.resize(700, 700)
+        c.spots = c.route = [self.a, self.b]
+        c.pet = 500001
+        c.shape = self.shape()
+        c.transfers = {self.a.line: self.node}
+        c.editing = True
+        edge = c.shape.edges[-1]
+        c.center_position((self.a.x + self.b.x) / 2, (self.a.z + self.b.z) / 2, 16)
+        c.show()
+        q.processEvents()
+        QTest.mouseClick(c, Qt.LeftButton, pos=c.rect().center())
+        vertex = c.shape.active
+        self.assertIn(vertex, edge.knots[1:-1])
+
+        def marker(knot):
+            return next(pt for pt, k, _ in c.hit_items if k is knot)
+
+        for knot, zoom in ((vertex, 4), (edge.knots[-1], 1)):
+            if knot is not vertex:
+                c.set_profile(False)
+                c.center_on(self.b)
+                q.processEvents()
+                pos = marker(knot).toPoint()
+                QTest.mousePress(c, Qt.LeftButton, pos=pos)
+                QTest.mouseMove(c, pos + QPoint(12, 5))
+                QTest.mouseRelease(c, Qt.LeftButton, pos=pos + QPoint(12, 5))
+            self.assertIs(c.shape.active, knot)
+            c.xzoom = zoom
+            c.set_profile(True)
+            q.processEvents()
+            self.assertEqual(c.xzoom, zoom)
+            self.assertAlmostEqual(marker(knot).x(), c.plot.center().x())
+            c.scroll_profile(c.xoffset - 30)
+            q.processEvents()
+            self.assertAlmostEqual(marker(knot).x(), c.plot.center().x() + 30)
+
     def test_right_drag_on_height_chart_pans_without_deleting(self):
         q = QApplication.instance() or QApplication([])
         c = Chart()
@@ -415,6 +456,11 @@ class SystemPathTests(TestCase):
                 drag(right.toPoint(), QPoint(4, 8))
                 self.assertEqual(v.left, tuple(-x for x in v.right))
                 u.map_views.button(1).click()
+                q.processEvents()
+                focused = next(pt for pt, k, _ in c.hit_items if k is v)
+                self.assertAlmostEqual(focused.x(), c.plot.center().x())
+                # Restore the full route before checking every marker.
+                QTest.mouseDClick(c, Qt.LeftButton, pos=QPoint(10, 10))
                 q.processEvents()
                 self.assertEqual(len(c.hit_items), len(u.path) + 1)
                 for target in (v, c.shape.edges[0].knots[-1]):

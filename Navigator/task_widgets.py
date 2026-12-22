@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
 
 import route_book as book
 from icons import portrait
-from theme import icon
+from theme import icon, sync_scroll_widgets
 
 
 @lru_cache(maxsize=384)
@@ -167,6 +167,7 @@ class Queue(QListWidget):
     def __init__(self):
         super().__init__()
         self.setObjectName("queue")
+        sync_scroll_widgets(self)
         self.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 

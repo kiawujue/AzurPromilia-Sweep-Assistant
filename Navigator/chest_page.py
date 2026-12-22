@@ -17,7 +17,6 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
     QCheckBox,
-    QComboBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -40,7 +39,7 @@ import sharing
 from chart import Chart
 from dialog_style import dialog_parent
 from model import WORLDS, transfer_nodes
-from theme import icon
+from theme import ComboBox, icon
 
 
 @lru_cache(maxsize=8)
@@ -223,7 +222,7 @@ class ChestPage(QWidget):
             return b
 
         self.view = button("高度图", self.change_view)
-        self.picker = QComboBox()
+        self.picker = ComboBox()
         self.picker.setMinimumWidth(110)
         self.picker.activated.connect(self.choose)
         row.addWidget(self.picker, 1)
