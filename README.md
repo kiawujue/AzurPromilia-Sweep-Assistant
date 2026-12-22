@@ -4,6 +4,8 @@
 
 **[下载 Windows x64 版](https://github.com/kiawujue/AzurPromilia-Sweep-Assistant/releases/latest) · [详细使用手册](Navigator/README.md) · [奇波进化与捕捉索引](Navigator/奇波进化与捕捉.md)**
 
+**QQ 群 1121961344**　有什么问题，欢迎进群反馈。
+
 > **必需依赖**
 >
 > 请自行下载带有 **AzurLua** 功能的 **Mod 管理器**，在管理器内启用 AzurLua，再启动游戏。本项目不提供管理器安装包或下载链接。运行助手时，游戏必须已加载 AzurLua，管理器无需常驻。
