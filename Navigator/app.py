@@ -253,8 +253,6 @@ class App(QWidget):
             tab.setObjectName("navTab")
             tab.setCheckable(True)
             tab.setCursor(Qt.PointingHandCursor)
-            tab.setToolTip(f"{title}  ·  Ctrl+{index + 1}")
-            tab.setShortcut(QKeySequence(f"Ctrl+{index + 1}"))
             self.pages.addButton(tab, index)
             buttons.addWidget(tab)
         self.pages.button(0).setChecked(True)

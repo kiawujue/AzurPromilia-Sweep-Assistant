@@ -181,7 +181,11 @@ class WindowTests(TestCase):
         u.pages.button(0).setFocus()
         QTest.keyClick(u, Qt.Key_F, Qt.ControlModifier)
         self.assertTrue(u.search.hasFocus())
-        QTest.keyClick(u.search, Qt.Key_3, Qt.ControlModifier)
+        for index in range(6):
+            self.assertTrue(u.pages.button(index).shortcut().isEmpty())
+            QTest.keyClick(u.search, Qt.Key_1 + index, Qt.ControlModifier)
+            self.assertEqual(u.stack.currentIndex(), 0)
+        QTest.mouseClick(u.pages.button(2), Qt.LeftButton)
         QTest.qWait(135)
         self.assertEqual(u.stack.currentIndex(), 2)
         t = u.tasks
