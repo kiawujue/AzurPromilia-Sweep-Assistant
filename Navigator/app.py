@@ -233,6 +233,7 @@ class App(QWidget):
         self.kibo = KiboCache(self.catalog, self.history)
         self.pet = None
         self.session = Session()
+        self.isolation = background.RunIsolation()
         self.route_publisher = route_preview.Publisher()
         self.connect_started = None
         self.frame = None
@@ -1621,11 +1622,17 @@ class App(QWidget):
 
     def begin_run(self, owner, title):
         self.run_log.begin(title, worker=owner != 2)
+        if background.enabled:
+            try:
+                self.isolation.start(self.game_pid)
+            except (OSError, ValueError, pywintypes.error) as exc:
+                self.run_log.add("提醒", f"后台输入隔离未完全启用 · {exc}")
         for tab in self.pages.buttons():
             tab.setEnabled(self.pages.id(tab) in (owner, 5))
         self.switch_page(5)
 
     def end_run(self, message=None, failed=False):
+        self.isolation.close()
         self.run_log.finish(message, failed)
         for tab in self.pages.buttons():
             tab.setEnabled(True)
@@ -1784,7 +1791,10 @@ class App(QWidget):
         warning.setIcon(QMessageBox.Warning)
         warning.setWindowTitle("后台模式风险提示")
         warning.setText("使用后台模式会提高账号风险。")
-        warning.setInformativeText("请了解并自行评估风险后再决定是否继续。取消后不会连接游戏。")
+        warning.setInformativeText(
+            "任务期间会暂时忽略游戏内的手动键鼠输入，并关闭任务栏悬停大图预览。"
+            "按 Ctrl+F5 停止任务后恢复。请评估风险后再决定是否连接。"
+        )
         proceed = warning.addButton("继续使用后台模式", QMessageBox.AcceptRole)
         cancel = warning.addButton("取消", QMessageBox.RejectRole)
         warning.setDefaultButton(cancel)
@@ -1799,6 +1809,7 @@ class App(QWidget):
                 or (self.editor and self.editor.test_handle is not None)):
             return
         self.disconnect_pending = False
+        self.isolation.close()
         try:
             self.route_publisher.close()
             if self.chest_page:
@@ -2068,6 +2079,10 @@ class App(QWidget):
     def poll(self):
         self.run_log.drain()
         try:
+            self.isolation.refresh()
+        except OSError as exc:
+            self.message.setText(f"后台输入隔离更新失败 · {exc}")
+        try:
             self.session.poll_recovery()
             self.game_pid = game_pid()
             f = read()
@@ -2227,6 +2242,7 @@ class App(QWidget):
                 event.ignore()
                 return
             self.chest_page.poll.stop()
+        self.isolation.close()
         self.hotkey.stop()
         self.timer.stop()
         self.preview_timer.stop()

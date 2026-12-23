@@ -47,6 +47,27 @@ class SweepFlightTests(TestCase):
         t.sprint(replace(f, seq=7, z=5), {w}, 30, 2.5)
         self.assertEqual(self.events[-1], {w})
 
+    def test_background_turn_blocks_shift_even_with_forward_momentum(self):
+        run = travel.ForwardRun()
+        keys = {ord("W")}
+        with (patch.object(travel.background, "enabled", True),
+              patch.object(travel.background.channel, "last_turn", 0.4)):
+            for i in range(9):
+                f = replace(self.air, seq=i+1, mount=0, grounded=True, z=i*.42)
+                self.assertEqual(run.ready(f, i/10, keys, keys), i == 8)
+
+    def test_background_ground_dash_checks_recent_progress_and_never_retaps(self):
+        w, shift = ord("W"), vk.VK_SHIFT
+        with patch.object(travel.background, "enabled", True):
+            for i, z in enumerate((0, .4, .8, 1.2, 1.2, 1.1, 1.5, 1.9, 2.3, 2.7, 3.1, 5, 7, 9, 11, 13, 15)):
+                f = replace(self.air, mount=0, grounded=True, seq=i+1, motion_ms=i*100, z=z)
+                self.travel.sprint(f, {w}, 35, i/10)
+                self.assertEqual(self.events[-1], {w} if i < 9 else {w, shift})
+            self.assertEqual(len(self.events), 17)
+            self.assertEqual(len(self.travel.dashes), 1)
+            self.travel.sprint(replace(f, seq=18), {ord("S")}, 35, 1.7)
+            self.assertEqual(self.events[-1], {ord("S")})
+
     def test_each_direction_and_diagonal_must_start_before_shift(self):
         for direction in travel.DIRECTIONS:
             with self.subTest(direction=direction):
@@ -391,6 +412,72 @@ class SweepFlightTests(TestCase):
         self.assertAlmostEqual(watch.horizontal, 5)
         self.assertAlmostEqual(watch.average, 10)
 
+    @patch.object(travel.background, "enabled", True)
+    def test_background_drive_recovers_without_interrupting_input(self):
+        watch = travel.MotionWatch()
+        for i, z in enumerate((0, 2, 4, 4.8, 5, 5, 5.4, 7, 9)):
+            f = replace(self.air, motion_ms=200*i, z=z)
+            self.assertFalse(watch.slow(f, i, advancing=True))
+
+    @patch.object(travel.background, "enabled", True)
+    def test_background_obstacle_requires_sustained_loss_of_progress(self):
+        watch = travel.MotionWatch()
+        for i, z in enumerate((0, 2, 4, 4, 4, 4, 4)):
+            f = replace(self.air, motion_ms=200*i, z=z, mount_floor=False)
+            self.assertEqual(watch.slow(f, i, advancing=True), i == 6)
+
+    @patch.object(travel.background, "enabled", True)
+    def test_background_stall_rechecks_forward_flight_before_climbing(self):
+        t = self.travel
+        air = replace(self.air, motion_ms=1000, mount_speed=0)
+        watch = travel.MotionWatch()
+        watch.slow_start = air, 0
+        t.held = {ord("W")}
+        t.next.side_effect = [replace(air, motion_ms=1200, z=0.2), replace(air, motion_ms=1400, z=1.1)]
+        with patch.object(travel.background, "channel", held=t.held) as channel:
+            frame, resumed = t.check_flight_input(air, watch)
+            self.assertEqual([c.args for c in channel.send.call_args_list], [("probe",), ("buttons",)])
+        self.assertTrue(resumed)
+        self.assertEqual(frame.z, 1.1)
+        self.assertIsNone(watch.slow_start)
+        self.assertEqual(watch.attempts, 0)
+        self.assertEqual(self.events, [{ord("W")}])
+
+    @patch.object(travel.background, "enabled", True)
+    def test_background_still_blocked_or_sliding_sideways_allows_avoidance(self):
+        t = self.travel
+        air = replace(self.air, motion_ms=1000, mount_speed=0)
+        watch = travel.MotionWatch()
+        watch.slow_start = air, 0
+        t.held = {ord("W")}
+        t.next.side_effect = [replace(air, motion_ms=1400), replace(air, motion_ms=1800, x=0.9)]
+        with patch.object(travel.background, "channel", held=t.held):
+            frame, resumed = t.check_flight_input(air, watch)
+        self.assertFalse(resumed)
+        self.assertEqual(frame.motion_ms, 1800)
+
+    @patch.object(travel.background, "enabled", True)
+    def test_background_no_device_reset_on_short_dip_or_vertical_move(self):
+        t = self.travel
+        watch = travel.MotionWatch()
+        with patch.object(travel.background, "channel") as channel:
+            t.held = {ord("W")}
+            self.assertFalse(t.check_flight_input(self.air, watch)[1])
+            watch.slow_start = self.air, 0
+            t.held = {vk.VK_SPACE}
+            self.assertFalse(t.check_flight_input(self.air, watch)[1])
+            t.held = {ord("W")}
+            with self.assertRaises(travel.RetrySegment):
+                t.check_flight_input(replace(self.air, walk_enabled=False), watch)
+            channel.send.assert_not_called()
+
+    @patch.object(travel.background, "enabled", True)
+    def test_background_pitch_reversal_counts_real_descent(self):
+        watch = travel.MotionWatch()
+        for now, y in ((0, 106.1), (0.3, 107.6), (0.7, 106.8), (1.3, 106.7)):
+            self.assertFalse(watch.stalled_vertical(replace(self.air, y=y), now, True, -1))
+        self.assertTrue(watch.stalled_vertical(replace(self.air, y=106.7), 2.1, True, -1))
+
     def test_live_mount_speed_with_legacy_reader_fallback(self):
         packet = "1\nP\t100\t0\t100\t0\t1920\t1080\tplay\n{}END\t100"
         f = parse(packet.format("RIDE\t9.7\t2.4\n"))
@@ -731,6 +818,8 @@ class SweepFlightTests(TestCase):
 
     def test_strict_follows_downhill_and_preserves_vertical_turn(self):
         self.travel.strict = True
+        # The last sample is 3 m below the goal. Require a correction here.
+        self.travel.strict_height = 2.0
         route = safe_route.Flight([XYZ(0, 100, 0), XYZ(0, 94, 10), XYZ(0, 100, 20)], False, edited=True)
         turn = replace(self.air, z=10)
         end = replace(self.air, z=20)
@@ -743,11 +832,21 @@ class SweepFlightTests(TestCase):
 
     def test_strict_cannot_skip_a_straight_edited_vertex_from_above(self):
         points = [XYZ(0, 100, z) for z in (0, 5, 15)]
-        path = Path(points, strict=True, preserve=True, edited=True, vertices=points[1:2])
+        path = Path(points, strict=True, preserve=True, edited=True, vertices=points[1:2],
+                    strict_height=2.0)
         station = path.locate(replace(self.air, z=6, y=103), 0)
         self.assertLess(station, path.marks[1])
         corrected = replace(self.air, z=6, y=101.5)
         self.assertGreaterEqual(path.locate(corrected, station), path.marks[1])
+
+    def test_strict_height_boundary_is_inclusive(self):
+        points = [XYZ(0, 100, z) for z in (0, 5, 15)]
+        path = Path(points, strict=True, preserve=True, edited=True, vertices=points[1:2],
+                    strict_height=3.0)
+        for offset in (-3.0, 3.0):
+            f = replace(self.air, z=6, y=100 + offset)
+            self.assertGreaterEqual(path.locate(f, 0), path.marks[1])
+        self.assertLess(path.locate(replace(self.air, z=6, y=103.1), 0), path.marks[1])
 
     def test_blocked_transfer_takeoff_rises_after_backing_away(self):
         raised = replace(self.air, z=-4, y=107)

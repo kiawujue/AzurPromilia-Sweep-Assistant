@@ -156,6 +156,27 @@ class MotionTests(TestCase):
             t.d.turn.assert_called_once_with(60)
             keys.assert_not_called()
 
+    @patch.object(travel.background, "enabled", True)
+    def test_background_curves_do_not_pan_while_moving(self):
+        t = travel.Travel(Mock(), Mock())
+        target = XYZ(4, 0, 12)
+        with patch.object(t, "align_route") as align, patch.object(t, "keys") as keys:
+            for mount in (0, 6):
+                f = replace(state(), forward=(0, 0, 1), mount=mount)
+                t.held = {ord("W")}
+                for angle in (12, 30, -45, 59):
+                    self.assertIs(t.follow_view(f, target, math.radians(angle)), f)
+                t.d.turn.assert_not_called()
+                keys.assert_not_called()
+                align.assert_not_called()
+                t.follow_view(f, target, math.radians(90))
+                align.assert_called_once()
+                align.reset_mock()
+                t.held.clear()
+                t.follow_view(f, target, math.radians(30))
+                align.assert_called_once()
+                align.reset_mock()
+
     def test_hairpin_does_not_jump_to_return_leg(self):
         path = Path([XYZ(x, 0, 0) for x in [0, 1, 2, 15, 14, 4, 0]])
         self.assertEqual(len(path.points), 3)

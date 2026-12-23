@@ -3,9 +3,9 @@ do
     local folder=__PROFILE__
     local name='KiboBackground'
     local b=rawget(_G,name)
-    if b and b.folder~=folder then b.dispose(); b=nil end
+    if b and (b.folder~=folder or not b.physical) then b.dispose(); b=nil end
     if not b then
-        b={folder=folder}
+        b={folder=folder,physical={}}
         local file=S.IO.File
         local cmd,ack=folder..'bg.cmd',folder..'bg.ack'
         local input,keyboard,mouse,submitKeyboard,submitMouse
@@ -112,7 +112,7 @@ do
             drag.time=now
             mapMethod(page,dragMethods[phase],g)
         end
-        local function release()
+        local function release(keepDevices)
             if b.drag then pcall(dragEvent,'DragEnd',b.pos); b.drag=nil end
             if b.keys then
                 local kb=b.keys
@@ -128,13 +128,67 @@ do
                     submitMouse(ms,state)
                 end)
             end
+            b.untilTime=nil
+            if keepDevices then return end
             if b.pointer then
                 local device=b.pointer
                 b.pointer=nil
                 pcall(function() input.InputSystem.RemoveDevice(device) end)
             end
             pcall(removeKeyboard)
-            b.untilTime=nil
+        end
+
+        -- Only mute native devices in this Unity player, never in Windows.
+        -- Leave devices which the game already disabled alone.
+        local active=folder..'bg.active'
+        local function restore()
+            for id,d in pairs(b.physical) do
+                if pcall(function()
+                    if d.added and not d.enabled then input.InputSystem.EnableDevice(d) end
+                end) then b.physical[id]=nil end
+            end
+            if b.isolated then
+                b.isolated=nil
+                release()
+            end
+        end
+        local function isolate()
+            prepare()
+            local kb,ms=getKeyboard(),getMouse()
+            b.isolated=true
+            local devices=input.InputSystem.devices
+            local kt,mt=typeof(input.Keyboard),typeof(input.Mouse)
+            for i=0,devices.Count-1 do
+                local d=devices[i]
+                if d~=kb and d~=ms and d.native and d.enabled and
+                    (kt:IsInstanceOfType(d) or mt:IsInstanceOfType(d)) then
+                    b.physical[d.deviceId]=d
+                    input.InputSystem.DisableDevice(d,true)
+                end
+            end
+        end
+        -- Unity may change the current device on an input update, even between
+        -- consecutive frames of a held key. Do not synthesize another press.
+        local function claim()
+            if b.virtual and input.Keyboard.current~=b.virtual then b.virtual:MakeCurrent() end
+            if b.pointer and input.Mouse.current~=b.pointer then b.pointer:MakeCurrent() end
+        end
+        function b.afterInput()
+            if b.isolated then pcall(claim) end
+        end
+        local function syncInput(now)
+            if not b.bound or now<(b.nextCheck or 0) then return end
+            b.nextCheck=now+0.12
+            if file.Exists(active) then
+                local pid,stamp=file.ReadAllText(active):match('^(%d+) (%d+)$')
+                b.pid=b.pid or S.Diagnostics.Process.GetCurrentProcess().Id
+                local utc=tonumber(tostring(S.DateTimeOffset.UtcNow:ToUnixTimeMilliseconds()))
+                if tonumber(pid)==b.pid and math.abs(utc-tonumber(stamp))<2500 then
+                    isolate()
+                    return
+                end
+            end
+            restore()
         end
         local function apply(op,list,x,y,w,h)
             local kb,ms=prepare()
@@ -201,9 +255,11 @@ do
         local function poll()
             local now=U.Time.realtimeSinceStartup
             if now-b.seen>1.5 then b.dispose(); return end
-            if b.untilTime and now>b.untilTime then release() end
+            if b.untilTime and now>b.untilTime then release(b.isolated) end
             if b.frame==U.Time.frameCount then return end
             b.frame=U.Time.frameCount
+            if not pcall(syncInput,now) then restore() end
+            b.afterInput()
             if not file.Exists(cmd) then return end
             local line=file.ReadAllText(cmd)
             local tag,pid,stamp,op,keys,rest=line:match('^(%x+) (%d+) (%d+) (%a+) ([%w,%-]+) *(.*)$')
@@ -223,14 +279,19 @@ do
         end
         function b.tick()
             local ok=pcall(poll)
-            if not ok then release() end
+            if not ok then restore(); release() end
         end
         function b.dispose()
+            restore()
             release()
+            if b.inputBound then pcall(function() U.InputSystem.InputSystem.onAfterUpdate('-',b.afterInput) end) end
             if b.bound then pcall(function() U.Canvas.preWillRenderCanvases('-',b.tick) end) end
             if rawget(_G,name)==b then rawset(_G,name,nil) end
         end
         b.bound=pcall(function() U.Canvas.preWillRenderCanvases('+',b.tick) end)
+        if b.bound then
+            b.inputBound=pcall(function() U.InputSystem.InputSystem.onAfterUpdate('+',b.afterInput) end)
+        end
         rawset(_G,name,b)
     end
     b.seen=U.Time.realtimeSinceStartup

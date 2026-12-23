@@ -33,6 +33,7 @@ from travel import (
     RetrySegment,
     Travel,
     WalkWatch,
+    ForwardRun,
     jump_past_obstacle,
     moved_along,
     require_flight,
@@ -1019,6 +1020,7 @@ class Battle:
         forward_actor = forward_seq = None
         direction = frozenset()
         forward_distance = 0
+        forward_run = ForwardRun()
         forward_x = forward_z = 0
         walk = WalkWatch()
         try:
@@ -1128,6 +1130,7 @@ class Battle:
                     self.retry_at = now + 2
                     self.log(f"追敌未能靠近 · 剩余 {distance:.1f} m · 暂停追击 2 秒")
                     return f
+                can_dash = forward_run.ready(f, now, desired, self.inputs.held)
                 # Re-establish directional input before dashing after a turn or role change.
                 if not desired:
                     forward_since = None
@@ -1143,6 +1146,7 @@ class Battle:
                     forward_x, forward_z = f.x, f.z
                 elif (
                     not relock
+                    and (can_dash or (vk.VK_SHIFT in self.inputs.held and ord("W") in desired))
                     and (
                         distance > max(8.0, stop + 1)
                         or (started_locked and distance > stop + 1.2 and now - progress >= 0.45)

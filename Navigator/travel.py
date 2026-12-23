@@ -281,6 +281,7 @@ class MotionWatch:
         self.horizontal = 0.0
         self.resume_until = 0.0
         self.rise_anchor = None
+        self.slow_start = None
 
     def stalled_vertical(self, f, now, requested, sign=1):
         if not requested or not f.mounted:
@@ -288,9 +289,12 @@ class MotionWatch:
         elif (self.rise_anchor is None or self.rise_anchor[2] != sign
               or sign * (f.y - self.rise_anchor[0]) >= RISE_STEP):
             self.rise_anchor = f.y, now, sign
-        elif now - self.rise_anchor[1] >= RISE_STALL:
+        elif now - self.rise_anchor[1] >= (1.2 if background.enabled else RISE_STALL):
             self.rise_anchor = None
             return True
+        elif background.enabled and sign * (f.y - self.rise_anchor[0]) < 0:
+            # Count the true turn in pitch without extending the stall deadline.
+            self.rise_anchor = f.y, self.rise_anchor[1], sign
         return False
 
     @property
@@ -327,6 +331,7 @@ class MotionWatch:
             self.attempts = 0
             self.last_rescue = None
         if self.sample is None or self.sample[0].mounted != f.mounted:
+            self.slow_start = None
             if not f.mounted:
                 self.cruise.clear()
             self.lag_metres = self.lag_seconds = 0.0
@@ -335,6 +340,7 @@ class MotionWatch:
         start, since = self.sample
         if f.mounted:
             if not advancing:
+                self.slow_start = None
                 self.sample = (f, now)
                 self.lag_metres = self.lag_seconds = 0.0
                 return False
@@ -352,6 +358,20 @@ class MotionWatch:
             if not self.cruise and stationary and elapsed < 0.4 and not self.lag_seconds:
                 self.lag_seconds = elapsed
                 return False
+            if background.enabled:
+                # Observe the same uninterrupted input across several samples.
+                # Brief dips or a slower cruise alone do not imply a collision.
+                if stationary or self.horizontal < 1.5:
+                    if self.slow_start is None:
+                        self.slow_start = start, since
+                    anchor, stamp = self.slow_start
+                    if math.hypot(f.x - anchor.x, f.z - anchor.z) >= 0.8:
+                        self.slow_start = f, now
+                        return False
+                    return self.elapsed(anchor, f, now - stamp) >= 0.8
+                self.slow_start = None
+                if self.horizontal < 0.8 * average:
+                    return False
             # An actual stop should trigger on the first XZ sample. Normal
             # flight can dip 10-15% for several updates while steering.
             if stationary or self.horizontal <= 0.5 * average:
@@ -396,6 +416,39 @@ class MotionWatch:
         return keys
 
 
+class ForwardRun:
+    """Gate background Shift on recent movement, not just submitted key states."""
+
+    def __init__(self):
+        self.start = self.previous = None
+
+    def ready(self, frame, now, direction, held):
+        if not background.enabled:
+            return True
+        w = ord("W")
+        if (direction != {w} or frame.mount != 0 or frame.grounded is False
+                or frame.walk_enabled is False):
+            self.start = self.previous = None
+            return False
+        previous = self.previous
+        self.previous = frame, now
+        if not previous or w not in held or previous[0].current != frame.current:
+            self.start = frame, now
+            return False
+        old, stamp = previous
+        if frame.seq == old.seq:
+            self.previous = previous
+            return False
+        elapsed = MotionWatch.elapsed(old, frame, now - stamp)
+        if (not 0 < elapsed <= 0.3 or now - stamp > 0.35
+                or moved_along(frame, direction, old.x, old.z) < 1.5 * elapsed):
+            self.start = frame, now
+            return False
+        first, since = self.start
+        return (now - since >= 0.35 and now - background.channel.last_turn >= 0.35
+                and moved_along(frame, direction, first.x, first.z) >= 1.0)
+
+
 class MountUnavailable(RuntimeError):
     """Both summon attempts failed at this location."""
 
@@ -437,6 +490,7 @@ class Travel:
         self.held = set()
         self.dashes = []
         self.walk_start = None
+        self.forward_run = ForwardRun()
         self.ride_seq = None
         self.last_boost = -100.0
         self.boost_armed = True
@@ -516,18 +570,18 @@ class Travel:
         keys = set(desired)
         if not MOVE_DIRECTIONS.intersection(keys):
             self.walk_start = None
+        if background.enabled:
+            if keys - self.held:
+                self.d.guard()
+            background.channel.replace_keys(self.held, keys)
+            self.held = keys
+            return
         for code in list(self.held - keys):
-            if background.enabled:
-                background.channel.key(code, False)
-            else:
-                win32api.keybd_event(code, win32api.MapVirtualKey(code, 0), vk.KEYEVENTF_KEYUP, 0)
+            win32api.keybd_event(code, win32api.MapVirtualKey(code, 0), vk.KEYEVENTF_KEYUP, 0)
             self.held.discard(code)
         for code in sorted(keys - self.held, key=lambda k: k == vk.VK_SHIFT):
             self.d.guard()
-            if background.enabled:
-                background.channel.key(code, True)
-            else:
-                win32api.keybd_event(code, win32api.MapVirtualKey(code, 0), 0, 0)
+            win32api.keybd_event(code, win32api.MapVirtualKey(code, 0), 0, 0)
             self.held.add(code)
 
     def hold(self, key, duration):
@@ -905,6 +959,44 @@ class Travel:
         self.log(f"恢复沿线飞行 · 高度变化 {f.y - start.y:+.1f} m")
         return f
 
+    def check_flight_input(self, f, watch):
+        """A stationary mount can also mean the background device lost input."""
+        direction = self.held & MOVE_DIRECTIONS
+        if (not background.enabled or not f.mounted or not direction
+                or watch.slow_start is None or (f.mount_speed or 0) > 1.5):
+            return f, False
+        if f.top_page not in ("", "pageMainCity") or f.walk_enabled is False:
+            self.keys()
+            raise RetrySegment("当前界面或角色状态不允许移动，取消爬升")
+        self.d.guard()
+        self.keys(direction)
+        channel = background.channel
+        if channel.held != direction:
+            return f, False
+        # Recreate the virtual devices only after a sustained stop. Sending an
+        # unchanged heartbeat alone does not re-establish a lost key-down.
+        self.log(f"平飞停滞 · XZ {watch.horizontal:.1f} m/s · 重新连接后台方向输入")
+        channel.send("probe")
+        self.d.guard()
+        channel.send("buttons")
+        start, since = f, time.monotonic()
+        while True:
+            f = self.next(f)
+            if not f.mounted or f.in_battle != start.in_battle:
+                self.keys()
+                return f, True
+            if f.top_page not in ("", "pageMainCity") or f.walk_enabled is False:
+                self.keys()
+                raise RetrySegment("平飞复核时移动不可用，取消爬升")
+            advance = moved_along(f, direction, start.x, start.z)
+            if advance >= 0.6:
+                self.log(f"方向输入已恢复 · 前进 {advance:.1f} 米 · 继续沿线飞行")
+                watch.sample = watch.slow_start = None
+                return f, True
+            elapsed = time.monotonic() - since
+            if MotionWatch.elapsed(start, f, elapsed) >= 0.8 or elapsed >= 1.5:
+                return f, False
+
     def recover_slow(self, f, goal, watch, *, vertical=False, takeoff=False):
         self.keys()
         # A small negative offset during forward flight isn't a descent request.
@@ -1030,6 +1122,11 @@ class Travel:
             self.keys(keys)
             return
         running = vk.VK_SHIFT in self.held
+        can_dash = self.forward_run.ready(f, now, direction, self.held)
+        if background.enabled and ord("W") not in direction:
+            self.walk_start = None
+            self.keys(keys)
+            return
         if (
             not self.walk_start
             or not direction.intersection(self.held)
@@ -1041,7 +1138,7 @@ class Travel:
             return
         started, first, _ = self.walk_start
         if not running and (
-            now - started < 0.20
+            not can_dash or now - started < 0.20
             or f.seq == first.seq
             or moved_along(f, direction, first.x, first.z) < 0.45
         ):
@@ -1058,7 +1155,7 @@ class Travel:
                 self.keys(keys)
                 return
             self.dashes.append(now)
-        elif dist > 16 and (not self.dashes or (len(self.dashes) < 3 and now - self.dashes[-1] > 0.56)):
+        elif not background.enabled and dist > 16 and (not self.dashes or (len(self.dashes) < 3 and now - self.dashes[-1] > 0.56)):
             self.keys(keys)
             self.d.pause(0.055)
             self.dashes.append(now)
@@ -1288,6 +1385,13 @@ class Travel:
                 return f
             yaw = math.atan2(point.x - f.x, point.z - f.z)
         delta = yaw_delta(f, yaw)
+        if background.enabled:
+            # In the background a mouse pan can cancel forward movement even
+            # with W still held. Steer gentle curves with the existing WASD
+            # sectors and align the camera at departure or a sharp bend.
+            if abs(delta) >= 60 or (not self.held and abs(delta) > 18):
+                return self.align_route(f, point, yaw)
+            return f
         if abs(delta) >= 60:
             return self.align_route(f, point, yaw)
         if abs(delta) > 10 and self.last_pan_seq != f.seq:
@@ -1574,8 +1678,9 @@ class Travel:
             else:
                 watch.sample = None
             vertical_limit = min(0.8, self.strict_height) if self.strict else 0.8
-            vertical_stall = watch.stalled_vertical(f, now, not steer and abs(dy) > vertical_limit,
-                                                    -1 if dy < 0 else 1)
+            vertical_stall = watch.stalled_vertical(
+                f, now, not steer and abs(dy) > vertical_limit, -1 if dy < 0 else 1,
+            )
             if (
                 vertical_stall
                 or now - progress > 3.5
@@ -1585,7 +1690,7 @@ class Travel:
                     and watch.slow(
                         f,
                         now,
-                        advancing=bool(self.held.intersection(map(ord, "WASD"))),
+                        advancing=bool(self.held & MOVE_DIRECTIONS),
                         ride_seq=self.ride_seq,
                         boosting=not f.boost_ready or now - self.last_boost < f.sprint_duration,
                     )
@@ -1609,6 +1714,11 @@ class Travel:
                     f = self.restore_ride(f, initial=not summoned)
                     summoned = True
                 else:
+                    if steer and not vertical_stall:
+                        f, resumed = self.check_flight_input(f, watch)
+                        if resumed:
+                            progress = time.monotonic()
+                            continue
                     before_y = f.y
                     if vertical_stall:
                         goal = XYZ(goal.x, target_y, goal.z)
@@ -1861,12 +1971,17 @@ class Travel:
                     and watch.slow(
                         f,
                         now,
-                        advancing=bool(self.held.intersection(map(ord, "WASD"))),
+                        advancing=bool(self.held & MOVE_DIRECTIONS),
                         ride_seq=self.ride_seq,
                         boosting=not f.boost_ready or now - self.last_boost < f.sprint_duration,
                     )
                 )
             ):
+                if flying and not vertical_stall and dist >= (2.8 if self.transit else 5):
+                    f, resumed = self.check_flight_input(f, watch)
+                    if resumed:
+                        progress = time.monotonic()
+                        continue
                 self.keys()
                 if flying and not vertical_stall and dist < (2.8 if self.transit else 5):
                     raise RetrySegment("升降受阻，未达到目标高度")

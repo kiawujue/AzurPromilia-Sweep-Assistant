@@ -209,6 +209,29 @@ def candidates(f, spot, recorded=None):
     return n
 
 
+def same_map_icon(page, frame, node):
+    current = frame.nodes.get(node.id)
+    return (
+        frame.mode == "map" and frame.top_page == "pageBigMap"
+        and frame.scene == page.scene and frame.world == page.world
+        and (frame.width, frame.height) == (page.width, page.height)
+        and not frame.detail and not frame.selected
+        and current is not None and current.screen is not None
+        and math.dist(current.screen, node.screen) <= 3
+    )
+
+
+def same_transfer_panel(panel, frame):
+    """Only repeat a click on the unchanged, visible transfer button."""
+    return (
+        frame.mode == "map" and frame.top_page == "pageBigMap"
+        and frame.world == panel.world and frame.scene == panel.scene
+        and frame.selected == panel.selected and frame.detail
+        and (frame.width, frame.height) == (panel.width, panel.height)
+        and frame.button is not None and math.dist(frame.button, panel.button) <= 3
+    )
+
+
 class SiteUnknown(RuntimeError):
     pass
 
@@ -1309,16 +1332,29 @@ class Driver:
             raise RuntimeError("目标被其他窗口遮挡或在屏幕外")
         api.SetCursorPos(pt)
 
-    def click(self, f, point):
+    def click(self, f, point, *, verify=None):
+        # A retry at the last virtual mouse position needs a real move event.
+        if background.enabled and f.mode == "map":
+            x, y = point
+            self.move(f, x + (5 if x < f.width / 2 else -5), y)
+            self.pause(0.05)
         self.move(f, *point)
         self.pause(0.12)
         self.move(f, *point)
+        if verify is not None:
+            try:
+                current = read()
+            except (OSError, ValueError):
+                return False
+            if not verify(current):
+                return False
         controls = Inputs(self)
         controls.press("left")
         try:
             self.pause(0.09)
         finally:
             controls.clear()
+        return True
 
     def drag(self, f, dx, dy, previous=None):
         for scale in (1, 0.7, 0.45):
@@ -2048,8 +2084,31 @@ class Driver:
     def focus_game(self):
         if background.enabled:
             self.guard()
-            background.channel.send("probe")
-            return
+            channel = background.channel
+            # Only retry idle connection checks. A missing acknowledgement
+            # for an actual key or click says nothing about whether it ran.
+            delays = (0.3, 0.6, 1.2, 2.4) if not channel.held else ()
+            attempt = 0
+            while True:
+                try:
+                    channel.send("probe")
+                except background.InputTimeout as exc:
+                    if attempt == len(delays):
+                        raise background.InputTimeout(
+                            f"后台连接检查连续 {attempt + 1} 次未成功 · {exc}"
+                        ) from exc
+                    delay = delays[attempt]
+                    attempt += 1
+                    log(f"后台连接检查超时 · {delay:g} 秒后重试 {attempt}/{len(delays)}")
+                    # send() disabled the channel. Keep it disabled until the
+                    # stop request, deadline and original window have been checked.
+                    self.pause(delay)
+                    self.guard()
+                    channel.bind(self.pid)
+                else:
+                    if attempt:
+                        log(f"后台连接已恢复 · 重试 {attempt} 次 · 重新确认游戏界面")
+                    return
         try:
             if gui.IsIconic(self.h):
                 gui.ShowWindow(self.h, wc.SW_RESTORE)
@@ -2115,6 +2174,45 @@ class Driver:
         finally:
             del self.map_origin
 
+    def select_map_icon(self, page, node):
+        def confirmed(frame):
+            return (frame.mode == "map" and frame.scene == page.scene
+                    and frame.selected == node.id and frame.detail and frame.button)
+
+        self.click(page, node.screen)
+        log(f"已发送图标点击 · {node.name} #{node.id} {node.screen}")
+        started = time.monotonic()
+        retried = False
+        previous = page
+        while time.monotonic() - started < 5:
+            frame = self.wait(after=previous.seq)
+            if confirmed(frame):
+                return frame
+            if frame.mode != "map" or frame.scene != page.scene:
+                raise RuntimeError(f"选择 #{node.id} 时地图已切换，取消点击")
+            if (not retried and time.monotonic() - started >= 1.5
+                    and same_map_icon(page, previous, node) and same_map_icon(page, frame, node)):
+                retried = True
+                if background.enabled and not background.channel.held:
+                    self.focus_game()
+                    fresh = self.wait(after=frame.seq)
+                    if confirmed(fresh):
+                        return fresh
+                    if not same_map_icon(page, fresh, node):
+                        previous = fresh
+                        continue
+                    frame = fresh
+                current = frame.nodes[node.id]
+                if self.click(frame, current.screen, verify=lambda r: same_map_icon(frame, r, current)):
+                    log(f"未打开详情，已复核并补点图标 · {node.name} #{node.id} {current.screen}")
+                else:
+                    log("图标补点前界面已变化或数据不可用，取消补点")
+            previous = frame
+        raise RuntimeError(
+            f"未确认 {node.name} #{node.id} · 页面 {previous.top_page or previous.mode}"
+            f" · 已选 #{previous.selected} · 详情 {int(previous.detail)} · 传送按钮 {previous.button or '未显示'}"
+        )
+
     def transfer_from_map(self, s, first, recorded):
         f = self.open_map()
         self.pause(0.15 if self.scanning_map else 0.95)
@@ -2156,14 +2254,7 @@ class Driver:
                 if node.id != n.id or not node.screen or math.dist(current.screen, node.screen) > 6:
                     f = g
                     continue
-                log(f"选择图标 {node.screen}")
-                self.click(g, node.screen)
-                f = self.wait(
-                    lambda r: r.mode == "map" and r.selected == n.id and r.detail and r.button,
-                    5,
-                    "未核实目标节点和传送按钮，已停止",
-                    g.seq,
-                )
+                f = self.select_map_icon(g, node)
                 break
             before = current.screen or current.projected
             if (
@@ -2173,13 +2264,7 @@ class Driver:
                 and 0.09 * f.height < before[1] < 0.88 * f.height
             ):
                 # At a hard map edge, a real icon can still be reachable.
-                self.click(f, before)
-                f = self.wait(
-                    lambda r: r.mode == "map" and r.selected == n.id and r.detail and r.button,
-                    5,
-                    "边界节点无法确认",
-                    f.seq,
-                )
+                f = self.select_map_icon(f, current)
                 break
             if stalled >= 2:
                 if zooms >= 3:
@@ -2233,13 +2318,13 @@ class Driver:
             raise RuntimeError("传送详情未稳定，取消点击")
         log(f"核实节点 #{n.id}  ·  点击「传送」{g.button}")
         self.click(g, g.button)
-        return self.wait_for_arrival(s, first, n, g.seq)
+        return self.wait_for_arrival(s, first, n, g.seq, panel=g)
 
-    def wait_for_arrival(self, s, first, n, seq):
+    def wait_for_arrival(self, s, first, n, seq, *, panel=None):
         # Boss markers identify the encounter, not the player's landing pad.
         boss = n.id in BOSSES
         radius = BOSS_ARRIVAL_RADIUS if boss else 25
-        log(f"已点击传送，等待回到大世界 · {n.name} · 水平范围 {radius} m")
+        log(f"已发送传送点击，等待确认 · {n.name} · 水平范围 {radius} m")
         last_distance = None
         end = time.monotonic() + 45
         streak = 0
@@ -2249,6 +2334,10 @@ class Driver:
         if self.scanning_map:
             self.scan_after = seq
         started = end - 45
+        clicked_at = started
+        attempts = 1
+        unchanged = 0
+        last_page = "无新数据"
         first_ready = None
         while time.monotonic() < end:
             self.guard(False)
@@ -2261,6 +2350,25 @@ class Driver:
             if r.seq == seq:
                 continue
             seq = r.seq
+            last_page = r.top_page or r.mode
+            # Leaving this panel disarms retries for the entire transfer. A
+            # loading transition or a different selection must never be clicked.
+            if panel is not None:
+                if not same_transfer_panel(panel, r):
+                    panel = None
+                else:
+                    unchanged += 1
+                    if unchanged >= 3 and time.monotonic() - clicked_at >= 2:
+                        if attempts == 2:
+                            raise RuntimeError(f"已点击传送两次，仍停在 {n.name} 的传送详情，已停止")
+                        if self.click(r, r.button, verify=lambda current: same_transfer_panel(r, current)):
+                            log(f"传送详情持续未关闭，已复核并补点「传送」 · {n.name} #{n.id} {r.button}")
+                            attempts += 1
+                            clicked_at = time.monotonic()
+                            unchanged = 0
+                        else:
+                            log("补点前界面变化或数据不可用，取消补点")
+                            panel = None
             if r.mode == "busy":
                 saw_loading = True
             if self.scanning_map and (r.mode != "play" or r.world != s.world):
@@ -2325,9 +2433,9 @@ class Driver:
                 return r
         if last_distance is not None:
             raise RuntimeError(
-                f"未确认到达 {n.name} · 最后距离 {last_distance:.1f} m · 判定范围 {radius} m，未重试"
+                f"未确认到达 {n.name} · 最后距离 {last_distance:.1f} m · 判定范围 {radius} m · 点击 {attempts} 次"
             )
-        raise RuntimeError("已点击一次，未收到目标世界的有效落地数据，未重试")
+        raise RuntimeError(f"传送点击 {attempts} 次，未收到有效落地数据 · 最后界面 {last_page}")
 
 
 def special_stations(world, routes, catalog, frame, visited, hints=None):

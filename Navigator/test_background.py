@@ -2,7 +2,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import os
 
 import background
@@ -38,6 +38,22 @@ class BackgroundTests(TestCase):
         self.assertEqual(self.rows[2][5:], ["70", "50", "800", "600"])
         self.assertFalse((self.root / "bg.cmd").exists())
 
+    def test_steering_never_releases_forward_or_other_inputs(self):
+        from travel import Travel
+
+        with (patch.object(background, "enabled", True),
+              patch.object(background, "channel", self.channel)):
+            mover = Travel(Mock(), Mock())
+            self.channel.key("left", True)
+            mover.keys({87, 68})
+            mover.keys({87, 65})
+            mover.keys({87, 65})
+            mover.keys({87})
+            mover.clear()
+        self.assertEqual([r[4] for r in self.rows], [
+            "lmb", "D,W,lmb", "A,W,lmb", "W,lmb", "lmb",
+        ])
+
     def test_map_drag_does_not_press_left_mouse(self):
         c = self.channel
         c.send("point", 80, 90, 800, 600)
@@ -65,6 +81,83 @@ class BackgroundTests(TestCase):
             self.channel.send("probe")
         self.assertIsNone(self.channel.pid)
         self.assertFalse((self.root / "bg.cmd").exists())
+
+    def background_driver(self):
+        driver = object.__new__(tracker.Driver)
+        driver.pid = 123
+        driver.guard = Mock()
+        driver.pause = Mock()
+        self.enterContext(patch.object(background, "enabled", True))
+        self.enterContext(patch.object(background, "channel", self.channel))
+        self.enterContext(patch.object(tracker, "log"))
+        clock = self.enterContext(patch.object(background, "time"))
+        ticks = iter(range(1000))
+        clock.monotonic.side_effect = lambda: next(ticks) / 10
+        clock.time_ns.side_effect = lambda: 1_000_000_000 * (1 + len(self.rows))
+        return driver
+
+    def test_interval_resume_retries_timeout_and_expiry_before_one_escape(self):
+        driver = self.background_driver()
+        driver.current_page = Mock(return_value="pageMainMenu")
+        driver.wait = Mock()
+        self.reply = " old"
+
+        def after_wait(delay):
+            if len(self.rows) == 1:
+                self.reply = " ERR reader.lua:216: Expired input\n"
+            else:
+                self.reply = " OK"
+
+        driver.pause.side_effect = after_wait
+        with patch("world_map.MapLabels") as labels:
+            labels.return_value.wait_page.side_effect = [False, True, True]
+            tracker.resume_interval(driver)
+        self.assertEqual([r[3] for r in self.rows], ["probe"] * 3 + ["buttons"] * 2)
+        self.assertEqual([r[4] for r in self.rows], ["-", "-", "-", "Escape", "-"])
+        self.assertEqual({r[1] for r in self.rows}, {"123"})
+        self.assertEqual(len({r[0] for r in self.rows}), 5)
+        self.assertEqual(len({r[2] for r in self.rows[:3]}), 3)
+        self.assertFalse(self.channel.failed)
+        self.assertFalse(self.channel.held)
+        driver.wait.assert_called_once()
+
+    def test_probe_retry_exhaustion_disables_channel_without_escape(self):
+        driver = self.background_driver()
+        self.reply = " old"
+        with self.assertRaisesRegex(RuntimeError, "连续 5 次"):
+            tracker.resume_interval(driver)
+        self.assertEqual([r[3] for r in self.rows], ["probe"] * 5)
+        self.assertTrue(self.channel.failed)
+        self.assertIsNone(self.channel.pid)
+        self.assertFalse((self.root / "bg.cmd").exists())
+
+    def test_cancel_or_window_change_disarms_probe_retry(self):
+        driver = self.background_driver()
+        self.reply = " old"
+        driver.guard.side_effect = [None, RuntimeError("游戏窗口已变化")]
+        with self.assertRaisesRegex(RuntimeError, "游戏窗口已变化"):
+            driver.focus_game()
+        self.assertTrue(self.channel.failed)
+        self.assertEqual(len(self.rows), 1)
+        self.channel.bind(123)
+        driver.guard.side_effect = None
+        driver.pause.side_effect = RuntimeError("用户已停止")
+        with self.assertRaisesRegex(RuntimeError, "用户已停止"):
+            driver.focus_game()
+        self.assertTrue(self.channel.failed)
+        self.assertEqual(len(self.rows), 2)
+
+    def test_bad_probe_and_unconfirmed_key_are_never_replayed(self):
+        driver = self.background_driver()
+        self.reply = " ERR Wrong process\n"
+        with self.assertRaisesRegex(RuntimeError, "Wrong process"):
+            driver.focus_game()
+        self.channel.bind(123)
+        self.reply = " old"
+        with self.assertRaises(background.InputTimeout):
+            driver.key(27)
+        self.assertEqual([r[3] for r in self.rows], ["probe", "buttons"])
+        self.assertTrue(self.channel.failed)
 
     def test_check_map(self):
         frames = [SimpleNamespace(mode=mode, seq=i, top_page="")
@@ -123,6 +216,32 @@ class BackgroundTests(TestCase):
             self.assertEqual([r[3] for r in self.rows],
                              ["probe","point","wheel","buttons","buttons","turn","buttons","buttons"])
             self.assertFalse(self.channel.held)
+
+    def test_run_isolation_is_scoped_to_game_window_and_restores_on_stop(self):
+        guard = background.RunIsolation(self.root)
+        with (patch("game_connection.game_window", return_value=999),
+              patch.object(background.win32process, "GetWindowThreadProcessId", return_value=(1, 123)),
+              patch.object(background, "set_taskbar_peek") as peek):
+            guard.refresh()
+            self.assertFalse(guard.marker.exists())
+            guard.start(123)
+            self.assertEqual(guard.marker.read_text().split()[0], "123")
+            peek.assert_called_once_with(999, True)
+            guard.refresh()
+            guard.close()
+            guard.close()
+            self.assertEqual([c.args for c in peek.call_args_list], [(999, True), (999, False)])
+            self.assertFalse(guard.marker.exists())
+
+    def test_run_isolation_does_not_modify_reused_window(self):
+        guard = background.RunIsolation(self.root)
+        with (patch("game_connection.game_window", return_value=999),
+              patch.object(background.win32process, "GetWindowThreadProcessId", return_value=(1, 456)),
+              patch.object(background, "set_taskbar_peek") as peek):
+            guard.start(123)
+            guard.close()
+            peek.assert_called_once_with(999, True)
+            self.assertFalse(guard.marker.exists())
 
     def test_session(self):
         (self.root / "mods").mkdir()

@@ -77,3 +77,130 @@ class MapDragTests(TestCase):
         self.assertEqual(d.drag.call_args.kwargs["previous"], (620, 340))
         d.click.assert_not_called()
         d.zoom.assert_not_called()
+
+
+@patch.object(tracker, "log")
+class TransferClickTests(TestCase):
+    def setUp(self):
+        self.d = object.__new__(tracker.Driver)
+        self.d.guard = Mock()
+        self.d.pause = Mock()
+        self.d.move = Mock()
+        self.boss = model.BOSSES[1001005]
+        self.panel = replace(opened(), top_page="pageBigMap", selected=self.boss.id,
+                             detail=True, button=(1669, 1004))
+        x, y, z = model.BOSS_LANDINGS[self.boss.id]
+        self.pad = replace(self.panel, mode="play", top_page="pageMainCity", x=x, y=y, z=z)
+        self.busy = replace(self.panel, mode="busy", top_page="")
+        self.inputs = Mock()
+        self.clock = 0
+
+    def arrival(self, frames):
+        def advance(_):
+            self.clock += 0.5
+
+        samples = [replace(f, seq=i) for i, f in enumerate(frames, self.panel.seq + 1)]
+        with (
+            patch.object(tracker.time, "monotonic", side_effect=lambda: self.clock),
+            patch.object(tracker.time, "sleep", side_effect=advance),
+            patch.object(tracker, "Inputs", return_value=self.inputs),
+            patch.object(tracker, "read", side_effect=samples),
+        ):
+            return self.d.wait_for_arrival(self.boss, opened(), self.boss, self.panel.seq,
+                                           panel=self.panel)
+
+    def test_unchanged_boss_panel_retries_once_then_lands(self, _):
+        landed = self.arrival([self.panel] * 5 + [self.busy] + [self.pad] * 3)
+        self.assertEqual(landed.x, self.pad.x)
+        self.inputs.press.assert_called_once_with("left")
+        self.inputs.clear.assert_called_once()
+
+    def test_persistent_panel_stops_after_one_retry(self, _):
+        with self.assertRaisesRegex(RuntimeError, "两次"):
+            self.arrival([self.panel] * 12)
+        self.inputs.press.assert_called_once_with("left")
+        self.assertLess(self.clock, 6)
+
+    def test_loading_or_changed_panel_disarms_retry(self, _):
+        for change in (self.busy, replace(self.panel, selected=1001004),
+                       replace(self.panel, button=None), replace(self.panel, scene=101),
+                       replace(self.panel, top_page="pageDialog"), replace(self.panel, detail=False),
+                       replace(self.panel, button=(1540, 955))):
+            with self.subTest(frame=change.seq):
+                self.arrival([self.panel, change] + [self.panel] * 6 + [self.pad] * 3)
+                self.d.move.assert_not_called()
+                self.inputs.press.assert_not_called()
+
+    def test_loading_during_hover_cancels_mouse_down(self, _):
+        self.arrival([self.panel] * 4 + [self.busy] + [self.pad] * 3)
+        self.d.move.assert_called()
+        self.inputs.press.assert_not_called()
+
+
+@patch.object(tracker, "log")
+class MapIconTests(TestCase):
+    def setUp(self):
+        self.d = object.__new__(tracker.Driver)
+        self.d.move = Mock()
+        self.d.pause = Mock()
+        self.node = replace(model.transfer_nodes(100)[1001005], screen=(997, 430))
+        self.page = replace(opened(), top_page="pageBigMap", nodes={self.node.id: self.node})
+        self.detail = replace(self.page, selected=self.node.id, detail=True, button=(1669, 1004))
+        self.inputs = Mock()
+        self.clock = 0
+
+    def select(self, frames, hovered=None):
+        def advance(after):
+            self.clock += 0.5
+            return replace(next(frames), seq=after + 1)
+
+        frames = iter(frames)
+        self.d.wait = advance
+        with (
+            patch.object(tracker.time, "monotonic", side_effect=lambda: self.clock),
+            patch.object(tracker, "read", return_value=hovered or self.page),
+            patch.object(tracker, "Inputs", return_value=self.inputs),
+        ):
+            return self.d.select_map_icon(self.page, self.node)
+
+    def test_retries_missing_icon_click_and_confirms_detail(self, _):
+        result = self.select([self.page] * 3 + [self.detail])
+        self.assertEqual(result.selected, self.node.id)
+        self.assertEqual(self.inputs.press.call_count, 2)
+
+    def test_missing_detail_after_retry_never_clicks_transfer(self, _):
+        with self.assertRaisesRegex(RuntimeError, "已选 #0"):
+            self.select([self.page] * 12)
+        self.assertEqual(self.inputs.press.call_count, 2)
+        self.assertTrue(all(c.args[1:] == self.node.screen for c in self.d.move.call_args_list))
+
+    @patch.object(tracker.background, "enabled", True)
+    def test_background_recreates_pointer_then_checks_late_panel_before_retry(self, _):
+        self.d.focus_game = Mock()
+        with patch.object(tracker.background, "channel", held=set()):
+            result = self.select([self.page] * 3 + [self.detail])
+        self.assertEqual(result.selected, self.node.id)
+        self.d.focus_game.assert_called_once()
+        self.inputs.press.assert_called_once_with("left")
+
+    @patch.object(tracker.background, "enabled", True)
+    def test_background_rechecks_target_after_reset_then_retries_once(self, _):
+        self.d.focus_game = Mock()
+        with patch.object(tracker.background, "channel", held=set()):
+            result = self.select([self.page] * 4 + [self.detail])
+        self.assertEqual(result.selected, self.node.id)
+        self.d.focus_game.assert_called_once()
+        self.assertEqual(self.inputs.press.call_count, 2)
+
+    def test_panel_appears_during_hover(self, _):
+        self.select([self.page] * 3 + [self.detail], hovered=self.detail)
+        self.inputs.press.assert_called_once_with("left")
+
+    def test_no_retry_on_changed_or_pending_selection(self, _):
+        for page in (replace(self.detail, button=None), replace(self.detail, selected=1001004),
+                     replace(self.page, nodes={}), replace(self.page, top_page="pageDialog"),
+                     replace(self.page, nodes={self.node.id: replace(self.node, screen=(800, 430))})):
+            self.inputs.reset_mock()
+            self.clock = 0
+            self.select([page] * 6 + [self.detail])
+            self.inputs.press.assert_called_once_with("left")

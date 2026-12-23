@@ -1,10 +1,12 @@
 """Single worker, one outstanding request. Never dispatch to the desktop."""
+import ctypes
 import os
 import time
 import uuid
 
 import win32api
 import win32con
+import win32process
 
 from userdata import DATA
 
@@ -35,12 +37,77 @@ KEYS.update({9: "Tab", 13: "Enter", 16: "LeftShift", 160: "LeftShift",
              32: "Space", "left": "lmb", "right": "rmb", "middle": "mmb", "mapdrag": "mapdrag"})
 
 
+def set_taskbar_peek(hwnd, blocked):
+    # DWMWA_DISALLOW_PEEK affects only this window's full-size hover preview.
+    flag = ctypes.c_int(int(blocked))
+    result = ctypes.windll.dwmapi.DwmSetWindowAttribute(
+        ctypes.c_void_p(hwnd), 11, ctypes.byref(flag), ctypes.sizeof(flag)
+    )
+    if result:
+        raise OSError(f"无法设置游戏窗口悬停预览 (0x{result & 0xffffffff:08X})")
+
+
+class RunIsolation:
+    """Own the window flag and a short-lived game-only input request for one run."""
+
+    def __init__(self, folder=DATA / "routes"):
+        self.marker = folder / "bg.active"
+        self.pid = self.hwnd = None
+        self.updated = None
+
+    def start(self, pid):
+        from game_connection import game_window
+
+        self.close()
+        if not pid:
+            raise ValueError("未连接游戏")
+        self.pid = int(pid)
+        self.refresh()
+        hwnd = game_window(self.pid)
+        if not hwnd:
+            raise OSError("未找到游戏窗口，无法关闭任务栏悬停预览")
+        set_taskbar_peek(hwnd, True)
+        self.hwnd = hwnd
+
+    def refresh(self):
+        if self.pid is None:
+            return
+        now = time.monotonic()
+        if self.updated is not None and now - self.updated < 0.5:
+            return
+        from route_preview import write
+
+        write(self.marker, f"{self.pid} {time.time_ns() // 1_000_000}")
+        self.updated = now
+
+    def close(self):
+        if self.pid is None:
+            return
+        pid, hwnd = self.pid, self.hwnd
+        self.pid = self.hwnd = self.updated = None
+        try:
+            self.marker.unlink(missing_ok=True)
+        except OSError:
+            pass  # Lua also expires the request if the app stops updating it.
+        if hwnd:
+            try:
+                if win32process.GetWindowThreadProcessId(hwnd)[1] == pid:
+                    set_taskbar_peek(hwnd, False)
+            except (OSError, win32api.error):
+                pass  # The game may have closed first.
+
+
+class InputTimeout(RuntimeError):
+    """A command expired in Lua or its acknowledgement did not arrive in time."""
+
+
 class Channel:
     def __init__(self, folder=DATA / "routes"):
         self.folder = folder
         self.pid = None
         self.held = set()
         self.last = 0
+        self.last_turn = float("-inf")
         self.failed = False
 
     def bind(self, pid):
@@ -58,6 +125,15 @@ class Channel:
             raise RuntimeError("Lua 后台输入未连接或已停止")
         (self.held.add if down else self.held.discard)(code)
         self.send("buttons")
+
+    def replace_keys(self, previous, desired):
+        """Publish one movement state without dropping unrelated held buttons."""
+        if (previous | desired) - KEYS.keys():
+            raise RuntimeError("Lua 未映射移动按键")
+        updated = (self.held - previous) | desired
+        if updated != self.held:
+            self.held = updated
+            self.send("buttons")
 
     def heartbeat(self):
         if self.held and time.monotonic() - self.last > 0.25:
@@ -91,11 +167,16 @@ class Channel:
                     reply = ""
                 if reply == tag + " OK":
                     self.last = time.monotonic()
+                    if op == "turn":
+                        self.last_turn = self.last
                     return
                 if reply.startswith(tag + " ERR ") and reply.endswith("\n"):
-                    raise RuntimeError("Lua 后台输入失败 " + reply[37:].strip())
+                    error = reply[len(tag + " ERR "):].strip()
+                    if error.endswith("Expired input"):
+                        raise InputTimeout("Lua 后台输入请求已过期")
+                    raise RuntimeError("Lua 后台输入失败 " + error)
                 time.sleep(0.004)
-            raise RuntimeError("Lua 后台输入无响应，请检查游戏是否仍在更新及 Lua 会话")
+            raise InputTimeout("Lua 后台输入无响应，请检查游戏是否仍在更新及 Lua 会话")
         except (OSError, RuntimeError):
             self.failed = True
             self.pid = None

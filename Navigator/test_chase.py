@@ -890,6 +890,26 @@ class ChaseTests(TestCase):
         self.assertFalse(self.sim.held)
         self.assertEqual(self.b.enemy, 94401)
 
+    def test_background_approach_waits_for_steady_camera_before_shift(self):
+        self.advance()
+        self.b.observe = lambda: replace(self.f)
+        self.f.locked = 0
+        self.f.in_battle = False
+        times = []
+
+        def record(key):
+            if key == SHIFT:
+                self.assertIn(W, self.sim.held)
+                times.append(self.sim.t)
+
+        self.sim.on_press = record
+        with (patch.object(combat.background, "enabled", True),
+              patch.object(combat.background.channel, "last_turn", 0.0)):
+            self.b.acquire()
+        self.assertEqual(len(times), 1)
+        self.assertGreaterEqual(times[0], 0.35)
+        self.assertFalse(self.sim.held)
+
     def test_refresh_after_walking_reaims_before_first_attack(self):
         self.advance()
         self.f.locked = 0
