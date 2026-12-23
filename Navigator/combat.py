@@ -2,6 +2,7 @@
 
 import math
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 import win32api as api
@@ -53,6 +54,7 @@ LOCK_TAP = 0.045
 SWITCH_RETRY = 1.1
 MOVE_KEYS = (ord("W"), ord("A"), ord("S"), ord("D"), vk.VK_SHIFT)
 DEFENSE_HOLD = {"right": 0.045, vk.VK_LSHIFT: 0.045}
+DODGE_DIRECTION_LEAD = 0.035
 PARRY_COUNTER_DELAY = 0.28
 COUNTER_CONFIRM = 0.45
 COUNTER_AFTER_CLICK = 0.20
@@ -173,6 +175,47 @@ class Inputs:
     def clear(self):
         for key in tuple(self.held):
             self.release(key)
+
+
+@contextmanager
+def defense_input(inputs, key, frame, anchor):
+    """Steer a dodge toward the fixed station, never toward a moving lock."""
+    directions = set()
+    if key == vk.VK_LSHIFT:
+        # At the exact centre or without camera data, avoid a neutral backstep.
+        directions = {ord("W")}
+        if (anchor is not None and frame.forward
+                and getattr(anchor, "world", frame.world) == frame.world
+                and math.hypot(frame.forward[0], frame.forward[2]) >= 0.1
+                and math.hypot(anchor.x - frame.x, anchor.z - frame.z) > 0.05):
+            directions = toward(frame, anchor)
+    try:
+        if directions:
+            if background.enabled:
+                inputs.driver.guard()
+                previous = inputs.held.intersection(MOVE_KEYS)
+                inputs.held.difference_update(previous)
+                inputs.held.update(directions)
+                background.channel.replace_keys(previous, directions)
+            else:
+                for old in MOVE_KEYS:
+                    if old not in directions:
+                        inputs.release(old)
+                for direction in directions:
+                    if direction not in inputs.held:
+                        inputs.press(direction)
+            # Shift on the same input frame as movement can produce a backstep.
+            inputs.driver.pause(DODGE_DIRECTION_LEAD)
+        inputs.press(key)
+        yield
+    finally:
+        inputs.release(key)
+        if directions and background.enabled:
+            background.channel.replace_keys(directions, set())
+            inputs.held.difference_update(directions)
+        else:
+            for direction in directions:
+                inputs.release(direction)
 
 
 class ArenaReturn:
@@ -361,6 +404,7 @@ class Battle:
         self.arena = ArenaReturn(self.spot)
         self.boss_station = bool(capture_target) or boss_site(self.spot)
         self.sweep_station = self.spot
+        self.dodge_anchor = self.spot
         self.station_scan = None
         self.station_scan_until = 0.0
         self.fallback_pair = None
@@ -435,6 +479,12 @@ class Battle:
                 version, frame, retries = model.read_snapshot(
                     self.version, guard=self.driver.guard, max_age=0.35
                 )
+                if (frame is not None and frame.top_page == "pageMainMenu"
+                        and getattr(self.driver, "auto_resume", False)):
+                    frame = self.driver.resume_menu(frame)
+                    version = None
+                    if self.attacking:
+                        self.restart_after_pause = True
                 if paused is not None and frame is None:
                     raise model.StaleSnapshot("等待新的战斗帧")
             except model.StaleSnapshot as exc:
@@ -680,6 +730,8 @@ class Battle:
                     self.arena.step(f, self.inputs)
                 self.driver.pause(0.015)
                 f = self.observe()
+                if self.protect and f.mode == "play" and f.world == self.world and f.mount == 0:
+                    self.protect(f)
         finally:
             if temporary:
                 self.watch.close()
@@ -709,11 +761,8 @@ class Battle:
         self.defense_until = now + DEFENSE_HOLD[key]
         action = "格挡" if key == "right" else "闪避"
         self.log(f"{hero.slot} 号 {rot.name(hero.role)} · 战斗等待中自动{action}")
-        self.inputs.press(key)
-        try:
+        with defense_input(self.inputs, key, f, self.dodge_anchor):
             self.driver.pause(DEFENSE_HOLD[key])
-        finally:
-            self.inputs.release(key)
         return True
 
     def move_off_wall(self, f):
@@ -1270,7 +1319,10 @@ class Battle:
                 if isinstance(self.skill_sample, Sample):
                     stamp = max(stamp, self.skill_sample.ms)
                 self.counter_window = CounterWindow(hero, key, before.seq, stamp)
-                self.hold_key(key, DEFENSE_HOLD[key])
+                with defense_input(self.inputs, key, before, self.dodge_anchor):
+                    if self.report:
+                        self.report.pressed(key)
+                    self.wait(DEFENSE_HOLD[key], defense=False)
                 released = time.monotonic()
                 # A parry can itself expose the F button. Check a fresh HUD
                 # sample before committing to the left-click counter.

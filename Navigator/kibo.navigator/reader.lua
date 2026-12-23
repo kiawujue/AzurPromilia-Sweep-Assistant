@@ -159,6 +159,10 @@ local function snapshot(m,w)
    if sr and (sr.mapId~=w or sr.objectId~=id) then sr=nil end
    local complete=sr and sr.complete
    local active=sr and sr.active
+   -- Missing server data and completed groups are not inactive spawns.
+   if not random and not live and active==false and complete==false then
+    emit('INACTIVE',w,id)
+   end
    if not live and not (complete or active) then return end
    local sync
    if sr and (not complete or (random and not live)) then

@@ -110,6 +110,13 @@ def library(world, mode, pet):
     return Library(file, legacy)
 
 
+def all_ignored(app, item):
+    w, mode, pet, _ = item
+    entry = app.book[w, mode][pet]
+    form = None if mode == book.FAMILY else pet
+    return bool(entry.spots) and all(sweep.member_ids(s, form) <= entry.ignored for s in entry.spots)
+
+
 def resolve_task(app, item):
     w, m, p, key = item
     entry = app.book[w, m][p]
@@ -127,7 +134,9 @@ def resolve_task(app, item):
         lib = library(w, m, p)
         if key not in lib.records:
             raise ValueError("用户路径已删除，请在该项重新选择路径")
-        path, tracks, transfers = sweep.decode_user(lib.records[key]["data"], entry.spots, excluded)
+        path, tracks, transfers = sweep.decode_user(
+            lib.records[key]["data"], entry.spots, excluded - book.read_ignored(book.invalid_file(w))
+        )
     if not path:
         if any(policy.blocked(s) for s in entry.spots):
             raise ValueError("当前 BOSS 设置下没有可用站点，请检查该奇波的扫荡设置")
@@ -175,9 +184,17 @@ def capture_routes(host, world, items):
 
     def add(item):
         key = tuple(item)
-        if key not in seen:
+        if key not in seen and not all_ignored(host, item):
             seen.add(key)
-            routes.append(resolve_task(host, item))
+            plan = resolve_task(host, item)
+            if item[3] is not None:
+                w, mode, pet, _ = item
+                entry = host.book[w, mode][pet]
+                form = None if mode == book.FAMILY else pet
+                plan["ignored_stops"] = [
+                    s.line for s in entry.spots if sweep.member_ids(s, form) <= entry.ignored
+                ]
+            routes.append(plan)
 
     for item in items:
         if item[0] == world and item[1] not in TITLES:
@@ -230,6 +247,10 @@ def shared_targets(host, items, index, args):
             continue
         for line in planned["sweep"]:
             other = target(line, host.catalog)
+            if item[3] is not None:
+                form = None if item[1] == book.FAMILY else item[2]
+                if sweep.member_ids(other, form) <= host.book[w, item[1]][item[2]].ignored:
+                    continue
             # A queued boss may be exempt for its own task but not this one.
             if policy.blocked(other, pet=pet):
                 continue
@@ -1372,6 +1393,11 @@ class Tasks(QWidget):
                     continue
                 if item[1] in TITLES:
                     break
+                if all_ignored(self.host, item):
+                    self.next_item(empty=True)
+                    if not self.active or self.worker is not None:
+                        return
+                    continue
                 args = resolve_task(self.host, item)
                 args["shared"] = shared_targets(self.host, self.items, self.pos, args)
                 if not task_empty(self.host, args):

@@ -60,6 +60,29 @@ def read_ignored(path):
     return set(ids)
 
 
+def invalid_file(world):
+    return DATA / "routes" / f"invalid-{world}.json"
+
+
+def ignore_invalid(areas):
+    """Use the same IDs as both catalogue toggles. Keep saved route anchors intact."""
+    from sharing import write_json
+
+    changes = defaultdict(set)
+    history = defaultdict(set)
+    for area in areas:
+        world = area.world
+        changes[ignore_file(world, FAMILY, area.chain[-1])].update(sweep.member_ids(area, None))
+        for pet in area.forms:
+            changes[ignore_file(world, NAME, pet)].update(sweep.member_ids(area, pet))
+        history[invalid_file(world)].add(area.line)
+    for path, keys in (*changes.items(), *history.items()):
+        old = read_ignored(path)
+        if not keys <= old:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_json(path, sorted(old | keys))
+
+
 @dataclass
 class Entry:
     spots: list

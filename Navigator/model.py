@@ -164,6 +164,7 @@ class Frame:
     mount_floor: bool | None = None
     # Native HUD evidence is display-only, independent of route and capture state.
     markers: dict[int, tuple[int, int, int] | None] = field(default_factory=dict)
+    inactive_groups: set[int] = field(default_factory=set)
 
     def refreshed_after(self, previous):
         """All slices must be newer than the action being checked."""
@@ -643,6 +644,10 @@ def parse(text):
                     gid, slot, code = detail
                     if gid > 0 and slot >= 0 and 0 < code < len(RARITIES):
                         f.markers[obj] = gid, slot, code
+        elif tag == "INACTIVE":
+            world, obj = map(int, v)
+            if world == f.world and obj > 0:
+                f.inactive_groups.add(obj)
         elif tag == "RARITY":
             oid, gid, codes = v
             state = f.groups.get(int(oid))

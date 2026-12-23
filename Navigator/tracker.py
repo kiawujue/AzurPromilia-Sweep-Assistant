@@ -42,7 +42,7 @@ from aiming import active_attacker
 from boss_avoid import zones_for
 from boss_settings import Policy
 from region_bosses import boss_site, wait_boss_hud
-from catching import CATCH_RANGE, CapturePending, Catcher, RainbowEmpty, field_specials
+from catching import CATCH_RANGE, CapturePending, Catcher, MissingCaptureSample, RainbowEmpty, field_specials
 from combat import (
     LOCK_RANGE,
     OPENING_RANGE,
@@ -310,6 +310,43 @@ class SweepGroups:
             if site_count(stop, frame) != 0 or live_member(stop, frame):
                 return False
         return bool(spots)
+
+
+def ignore_missing(exc, catalog):
+    site = exc.site
+    areas = [a for a in catalog.values() if a.world == site.world and a.object_id == site.object_id
+             and a.chain[-1] == site.chain[-1] and (a.group_id == site.group_id or a.conditional)
+             and (not a.roaming or a.line == site.line)]
+    if not areas:
+        raise exc
+    route_book.ignore_invalid(areas)
+    log(f"无效点位 · {exc}，已按名称和种族永久忽略，继续下一站")
+    return {a.line for a in areas}
+
+
+def ignore_inactive(station, catalog):
+    areas = {p.line: catalog[p.line] for p in station.sites if p.line in catalog}
+    if areas:
+        route_book.ignore_invalid(areas.values())
+        log(f"无效点位 · {station.title} #{station.object_id} 未激活，已按名称和种族永久忽略")
+    return areas.keys()
+
+
+def inactive_sites(frame):
+    """Only explicit inactive, unfinished fixed spawns from this snapshot."""
+    if not frame.groups_ready or frame.mode != "play" or frame.scene not in (0, frame.world):
+        return set()
+    return frame.inactive_groups.difference(
+        frame.groups, frame.markers, (slot[0] for slot in frame.foes.values())
+    )
+
+
+def inactive_station(station, frame):
+    if station.world != frame.world or boss_site(station):
+        return False
+    inactive = inactive_sites(frame)
+    return all(not p.conditional and not p.roaming and p.object_id in inactive
+               for p in station.sites)
 
 
 def live_member(spot, frame):
@@ -698,6 +735,9 @@ def fight_site(driver, steps, catcher=None, *, progress=None):
             if count is None:
                 log("捕捉后本站状态未知，跳过战斗")
                 return False
+        if catcher and catcher.siblings and site_count(catcher.station, driver.wait()) == 0:
+            log("当前分组已清空，继续靠近本站其余成员")
+            return False
         battle = Battle(driver, log, steps)
         battle.arena = arena
         battle.progress = progress
@@ -799,17 +839,23 @@ def finish_combat(driver, plan, options, completed, frame, *, chest=False, reser
                 kind = "本站存活目标" if unaware else "交战敌人"
                 log(f"继续战斗 · {kind} #{entity} · 距离 {driver.spot.dist(frame):.1f} m")
                 with (
-                    Catcher(driver, options, log, completed=completed, monitor=True, reserved=reserved)
+                    Catcher(driver, options, log, completed=completed, monitor=True, reserved=reserved,
+                            station=original if not boss and spread_out(original) else None)
                     if options
                     else nullcontext()
                 ) as catcher:
+                    if catcher:
+                        catcher.dodge_anchor = original
                     if catcher and boss:
                         catcher.arena = arena
-                    if not catcher or not catcher.run(plan):
+                    if catcher and catcher.run(plan):
+                        attempts_by_enemy.pop(entity, None)
+                    else:
                         battle = Battle(driver, log, plan)
                         battle.arena = arena
                         battle.boss_station = boss
                         battle.sweep_station = None if chest else original
+                        battle.dodge_anchor = original
                         battle.attacker = entity
                         battle.attacker_choice = choose
                         battle.unaware = unaware
@@ -824,6 +870,7 @@ def finish_combat(driver, plan, options, completed, frame, *, chest=False, reser
                             battle.run()
                         except CapturePending:
                             catcher.run(plan)
+                            attempts_by_enemy.pop(entity, None)
                         if progress.damage_events > damage_before:
                             attempts_by_enemy.pop(entity, None)
                 driver.deadline = time.monotonic() + 180
@@ -855,7 +902,7 @@ def finish_combat(driver, plan, options, completed, frame, *, chest=False, reser
 
 @contextmanager
 def sweep_session(driver, from_menu=False, *, pause_only=False, scheduled=False, pause_on_finish=True):
-    """Handle the menu only after the sweep has released keys and closed G."""
+    """Resume before dispatching work and pause only after inputs unwind."""
     from world_map import MapLabels
 
     def change(before, after):
@@ -905,14 +952,22 @@ def sweep_session(driver, from_menu=False, *, pause_only=False, scheduled=False,
             log("已停止任务，未确认游戏暂停，请检查游戏画面")
         return
     driver.skip_finish_pause = False
+    driver.resumed_menu = False
     driver.finish_summary = ""
     try:
         if from_menu or scheduled:
             driver.focus_game()
-        resume = from_menu or (scheduled and driver.current_page() == "pageMainMenu")
-        if resume and not change("pageMainMenu", "pageMainCity"):
+        if (from_menu and driver.current_page() not in ("pageMainMenu", "pageMainCity")
+                and not change("pageMainMenu", "pageMainCity")):
             raise RuntimeError("未确认从暂停菜单返回大世界，未开始扫荡")
-        yield
+        driver.auto_resume = True
+        try:
+            # The world behind pageMainMenu still reports mode=play.
+            # Check before opener selection, combat validation or map input.
+            driver.wait(focus=from_menu or scheduled, any_world=True)
+            yield
+        finally:
+            driver.auto_resume = False
     except Exception as exc:
         # Never send another Escape if the first one opened the menu but
         # confirmation timed out, even on a supervised run from the menu.
@@ -926,7 +981,8 @@ def sweep_session(driver, from_menu=False, *, pause_only=False, scheduled=False,
         status = "游戏已暂停" if paused else "未确认游戏暂停，请检查游戏画面"
         raise RuntimeError(f"{exc}，{status}") from exc
     else:
-        if from_menu or (pause_on_finish and not scheduled and not driver.skip_finish_pause):
+        if from_menu or (pause_on_finish and not scheduled
+                         and (not driver.skip_finish_pause or driver.resumed_menu)):
             driver.release_inputs()
             if not pause_game():
                 raise RuntimeError("扫荡结束，未确认游戏暂停，请检查游戏画面")
@@ -935,6 +991,8 @@ def sweep_session(driver, from_menu=False, *, pause_only=False, scheduled=False,
 
 
 class Driver:
+    auto_resume = False
+    resuming = False
     scanning_map = False
     pausing = False
     sending_escape = False
@@ -1072,6 +1130,33 @@ class Driver:
         except (OSError, ValueError):
             return ""
 
+    def resume_menu(self, frame, *, focus=False):
+        """Confirm the menu on a second frame and send at most one Escape."""
+        self.resuming = True
+        try:
+            self.release_inputs()
+            if focus:
+                self.focus_game()
+            current = self.wait(after=frame.seq, any_world=True, msg="未确认暂停菜单状态")
+            if current.top_page == "pageMainMenu":
+                log("检测到游戏暂停，按 Esc 返回大世界")
+                self.key(wc.VK_ESCAPE)
+            elif current.mode == "play" and current.top_page == "pageMainCity":
+                return current
+            else:
+                # A transition may already be in progress. Never toggle an overlay.
+                log("暂停菜单已切换，等待大世界恢复")
+            ready = self.wait(
+                lambda v: v.mode == "play" and v.top_page == "pageMainCity",
+                timeout=8, after=current.seq, any_world=True,
+                msg="未确认从暂停菜单返回大世界，停止输入",
+            )
+            log("游戏已恢复，继续执行任务")
+            self.resumed_menu = True
+            return ready
+        finally:
+            self.resuming = False
+
     def begin_pause(self):
         # Movement and combat have unwound. Esc and the cancellation flag must
         # not prevent this final menu action, even after a navigation timeout.
@@ -1150,10 +1235,12 @@ class Driver:
             if self.check_daily_popup():
                 self.focus_pending = False
                 return
+            if frame.top_page == "pageMainMenu":
+                if not self.auto_resume or self.resuming:
+                    raise RuntimeError("游戏已进入暂停菜单")
+                frame = self.resume_menu(frame)
             if frame.mode == "busy":
                 continue
-            if frame.top_page == "pageMainMenu":
-                raise RuntimeError("游戏已进入暂停菜单")
             if (
                 frame.mode == "play"
                 and self.spot is not None
@@ -1203,6 +1290,11 @@ class Driver:
                 f = None
             except (OSError, ValueError):
                 f = None
+            if (f is not None and f.top_page == "pageMainMenu" and self.auto_resume
+                    and not (self.resuming or self.pausing or self.dismissing_reset or self.sending_escape)):
+                before_resume = time.monotonic()
+                f = self.resume_menu(f, focus=not focus)
+                end += time.monotonic() - before_resume
             now = time.monotonic()
             if (
                 f is not None
@@ -1498,6 +1590,11 @@ class Driver:
         if not test_path and (reason := rotation.blocker(f, steps)):
             raise RuntimeError(reason)
         world = spots[0].world
+        ignored_lines = set()
+        if not test_path:
+            mode = route_book.FAMILY if family else route_book.NAME
+            ignored = route_book.read_ignored(route_book.ignore_file(world, mode, pet))
+            ignored_lines = {s.line for s in spots if sweep.member_ids(s, self.pet) <= ignored}
         if f.world not in WORLDS or world not in WORLDS:
             raise ValueError("当前世界不支持跨图传送")
         if any(
@@ -1768,6 +1865,11 @@ class Driver:
                 return
             self.spot = goal if test_path else groups.at(goal, self.pet, f)
             visited += 1
+            if not test_path and not recovering and inactive_station(self.spot, f):
+                ignored_lines.update(ignore_inactive(self.spot, catalog))
+                skipped += 1
+                navigation.select("-")
+                return
             phase = "捕捉赶路" if capture_stop is not None else "测试路径" if test_path else "扫荡"
             log(f"{phase} {visited}/{len(spots)} · {self.spot.title}")
             mover = Travel(self, log, transit=True, after_battle=fought and node_id is None)
@@ -1832,6 +1934,14 @@ class Driver:
                 )
                 self.spot = groups.at(goal, self.pet, f)
             station = self.spot
+            if goal.line in ignored_lines:
+                skipped += 1
+                log(f"第 {visited} 站已忽略，跳过本站")
+                return
+            if inactive_station(station, f):
+                ignored_lines.update(ignore_inactive(station, catalog))
+                skipped += 1
+                return
             if spread_out(station) and not f.scanned:
                 f = self.wait(lambda v: ready(v) and v.scanned, msg="等待分散成员的位置超时")
             parts = [station] if boss_here else station_parts(station, f, options)
@@ -1881,7 +1991,8 @@ class Driver:
                 mover.spot = part
                 mover.confirm_spawn = confirm_spawn
                 with (
-                    Catcher(self, options, log, completed=completed, monitor=True, reserved=reserved)
+                    Catcher(self, options, log, completed=completed, monitor=True, reserved=reserved,
+                            station=station if part is not station else None)
                     if options
                     else nullcontext() as catcher
                 ):
@@ -1978,6 +2089,15 @@ class Driver:
                 self.replay_on_reset = True
                 local_resume, resume_boss = resume_boss, False
                 visit(goal, replay_until, resume_boss=local_resume)
+            except MissingCaptureSample as exc:
+                self.release_inputs()
+                ignored_lines.update(ignore_missing(exc, catalog))
+                if isinstance(goal, Spot):
+                    visited = station_index + 1
+                    skipped += int(station_index >= replay_until)
+                navigation.select("-")
+                fought = False
+                f = self.wait(ready)
             except OpenerFailed as exc:
                 self.release_inputs()
                 self.deadline = time.monotonic() + 180
@@ -2131,7 +2251,11 @@ class Driver:
         auto_break=True,
         break_time=rotation.DEFAULT.break_time,
     ):
-        first = read()
+        with sweep_session(self, pause_on_finish=False):
+            self.run_ready_test(defense_only, counter_time, auto_break, break_time)
+
+    def run_ready_test(self, defense_only, counter_time, auto_break, break_time):
+        first = self.wait(focus=False, any_world=True)
         if defense_only:
             plan = replace(
                 rotation.DEFAULT,
@@ -2158,11 +2282,11 @@ class Driver:
         self.focus_game()
         self.guard()
         battle = Battle(self, log, plan)
-        with sweep_session(self, pause_on_finish=False):
-            if defense_only:
-                battle.run_defense_test()
-            else:
-                battle.run()
+        battle.dodge_anchor = XYZ(first.x, first.y, first.z)
+        if defense_only:
+            battle.run_defense_test()
+        else:
+            battle.run()
 
     def transfer(self, s, first, recorded=None):
         self.release_inputs()
@@ -2349,6 +2473,9 @@ class Driver:
                 continue
             if r.seq == seq:
                 continue
+            if r.top_page == "pageMainMenu" and self.auto_resume:
+                panel = None
+                r = self.resume_menu(r, focus=True)
             seq = r.seq
             last_page = r.top_page or r.mode
             # Leaving this panel disarms retries for the entire transfer. A
@@ -2459,6 +2586,8 @@ def special_stations(world, routes, catalog, frame, visited, hints=None):
     for plan in routes:
         policy = Policy(include=plan["include_boss"], avoid=plan["avoid_boss"])
         for index, line in enumerate(plan["sweep"]):
+            if line in plan.get("ignored_stops", ()):
+                continue
             goal = target(line, catalog)
             areas = active.get(goal.object_id)
             if not areas or goal.world != world:
@@ -2539,6 +2668,11 @@ def scan_maps(driver, *, daily=False, progress=DATA / "map-scan-daily.json"):
     if not stops:
         log("一键扫图 · 今日全部传送点已刷新")
         return EMPTY_SWEEP
+    reported = set()
+    fixed = {}
+    for area in spawn_groups().values():
+        if area.object_id and not area.conditional and not area.roaming and not boss_site(area):
+            fixed.setdefault((area.world, area.object_id), []).append(area)
     for index, (world, node) in enumerate(stops, 1):
         driver.deadline = time.monotonic() + 150
         driver.spot = Spot(world, 0, node.name, "扫图", 0, node.x, node.y, node.z)
@@ -2560,6 +2694,15 @@ def scan_maps(driver, *, daily=False, progress=DATA / "map-scan-daily.json"):
         frame = landed if ready(landed) else driver.wait(
             ready, 12, f"{node.name} · 未收到落地后的完整图鉴数据",
         )
+        inactive = inactive_sites(frame)
+        newly_inactive = [obj for obj in sorted(inactive)
+                          if (world, obj) in fixed and (world, obj) not in reported]
+        if newly_inactive:
+            route_book.ignore_invalid(a for obj in newly_inactive for a in fixed[world, obj])
+            for obj in newly_inactive:
+                reported.add((world, obj))
+                log(f"无效点位 · {WORLDS[world]} {fixed[world, obj][0].title} #{obj} 未激活，"
+                    "已按名称和种族永久忽略")
         today = datetime.now().date().isoformat()
         if today != day:
             day, done = today, scanned_nodes(progress, today)
@@ -2642,8 +2785,9 @@ def capture_world(driver, world, routes, catalog, options, *, hints=None):
         if not choice:
             break
         plan, index, station = choice
-        start, _ = capture_leg(plan, index)
+        start, origin = capture_leg(plan, index)
         args = dict(plan)
+        args.pop("ignored_stops", None)
         lines = args.pop("sweep")
         resume = next((i for i in range(start, index) if lines[i] == previous_line), None)
         first_stop = resume + 1 if resume is not None else start
@@ -2658,7 +2802,17 @@ def capture_world(driver, world, routes, catalog, options, *, hints=None):
         for attempt in range(3):
             hints = special_hints(hints, frame)
             if station_rare(station, frame):
-                capture_station(driver, located(station, frame), options, completed)
+                try:
+                    capture_station(driver, located(station, frame), options, completed)
+                except MissingCaptureSample as exc:
+                    driver.release_inputs()
+                    ignore_missing(exc, catalog)
+                except RetrySegment as exc:
+                    log(f"捕捉回位受阻 · {exc} · 回传至 #{origin}，继续下一站")
+                    frame = driver.prepare_segment_retry()
+                    driver.spot = target(lines[start], catalog)
+                    driver.transfer(driver.spot, frame, origin)
+                    previous_line, landed = None, origin
                 break
             row = frame.groups.get(station.object_id)
             if station.object_id not in hints or (row and row[0] != station.group_id) or attempt == 2:

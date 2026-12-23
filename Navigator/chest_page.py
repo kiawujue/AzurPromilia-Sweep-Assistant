@@ -540,7 +540,8 @@ class ChestPage(QWidget):
             self.status.setText("请先停止当前任务")
             return
         f = self.host.frame
-        if not self.feed or not f or f.top_page != "pageMainCity" or not self.feed.sample(f):
+        if (not self.feed or not f or f.top_page not in ("pageMainCity", "pageMainMenu")
+                or not self.feed.sample(f)):
             self.status.setText("请先连接游戏并返回大世界")
             return
         try:
@@ -603,7 +604,8 @@ class ChestPage(QWidget):
             self.collected.clear()
             self.live_at = 0
             self.signature = None
-        connected = f and f.world in WORLDS and f.mode == "play" and f.top_page == "pageMainCity"
+        connected = (f and f.world in WORLDS and f.mode == "play"
+                     and f.top_page in ("pageMainCity", "pageMainMenu"))
         try:
             if connected and not self.feed:
                 self.feed = chests.ChestFeed().__enter__()

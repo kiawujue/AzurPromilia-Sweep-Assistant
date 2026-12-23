@@ -794,6 +794,7 @@ class App(QWidget):
         self.filter()
 
     def filter(self):
+        self.invalid_lines = book.read_ignored(book.invalid_file(self.world))
         word = self.search.text().strip()
         self.entries = self.book[self.world, self.mode]
         self.groups = {pet: entry.spots for pet, entry in self.entries.items()}
@@ -929,7 +930,7 @@ class App(QWidget):
                 self.saved_path, self.tracks, self.recorded_transfers = sweep.decode_user(
                     self.library.records[key]["data"],
                     self.groups.get(self.pet, []),
-                    self.excluded(),
+                    self.excluded() - self.invalid_lines,
                     raw=True,
                 )
                 if any(n and n not in self.pools[self.world] for n in self.recorded_transfers):
@@ -1496,7 +1497,9 @@ class App(QWidget):
         rare_tiles = []
         for index, (pet, (tile, name)) in enumerate(self.tiles.items()):
             target = None if self.mode == book.FAMILY else pet
-            spots = [self.kibo.display_spot(s, target) for s in self.groups[pet]]
+            spots = [self.kibo.display_spot(s, target) for s in self.groups[pet]
+                     if s.line not in self.invalid_lines
+                     or not sweep.member_ids(s, target) <= self.entries[pet].ignored]
             counts = [alive(s, f, target) for s in spots]
             has_rare = bool(f) and any(
                 (s.object_id in f.rarities or s.object_id in f.markers)
@@ -1530,9 +1533,17 @@ class App(QWidget):
             name.setText(f'{book.title(pet, self.mode)}<b style="color:{color}">({value})</b>')
         self.pet_hints.set_rows(rare_tiles)
         rare_places = []
+        invalid = self.invalid_lines & self.excluded()
         for i, station in enumerate(self.chart.spots):
             s = self.kibo.display_spot(station, self.target_pet)
             item = self.places.item(i, 2)
+            if station.line in invalid:
+                item.setText("无效点位")
+                item.setToolTip("已永久忽略，可取消勾选恢复此位置")
+                item.setForeground(QColor("#aa6a08"))
+                set_rarity(self.places, i, "未知")
+                self.places.item(i, 3).setToolTip(item.toolTip())
+                continue
             item.setText(refresh_text(s, f, self.target_pet))
             item.setToolTip(self.observation_source(s, f))
             item.setForeground(
@@ -1631,8 +1642,16 @@ class App(QWidget):
             tab.setEnabled(self.pages.id(tab) in (owner, 5))
         self.switch_page(5)
 
+    def sync_invalid_sites(self):
+        self.run_log.drain(final=True)
+        if getattr(self.run_log, "ignores_changed", False):
+            self.run_log.ignores_changed = False
+            self.precompute()
+            self.filter()
+
     def end_run(self, message=None, failed=False):
         self.isolation.close()
+        self.sync_invalid_sites()
         self.run_log.finish(message, failed)
         for tab in self.pages.buttons():
             tab.setEnabled(True)
@@ -1671,7 +1690,7 @@ class App(QWidget):
                 self.tasks.run_started.connect(lambda title: self.begin_run(2, title))
                 self.tasks.run_message.connect(self.run_log.add)
                 self.tasks.worker_started.connect(self.run_log.attach)
-                self.tasks.worker_finished.connect(lambda: self.run_log.drain(final=True))
+                self.tasks.worker_finished.connect(self.sync_invalid_sites)
                 self.tasks.run_finished.connect(self.end_run)
                 self.tasks.save_button.setShortcut(QKeySequence.Save)
                 page.layout().addWidget(self.tasks)
@@ -1918,7 +1937,7 @@ class App(QWidget):
             if reason := self.sweep_blocker(self.path, test_path=test_path):
                 self.message.setText(reason)
                 return
-            route = sweep.validate_drawing(self.path, self.chart.spots, self.excluded())
+            route = sweep.validate_drawing(self.path, self.chart.spots, self.excluded() - self.invalid_lines)
             ids = [s.line for s in route if hasattr(s, "line")]
             self.worker = start(
                 ids[0],

@@ -121,7 +121,7 @@ def require_flight(frame):
     return frame
 
 
-def jump_past_obstacle(frame, direction, tap_space, advance, log, rescue=None):
+def jump_past_obstacle(frame, direction, tap_space, advance, log, rescue=None, *, return_goal=None):
     """Keep walking through two short taps and confirm progress beyond the wall."""
     x, y, z = frame.x, frame.y, frame.z
     if not direction:
@@ -137,8 +137,12 @@ def jump_past_obstacle(frame, direction, tap_space, advance, log, rescue=None):
         if not walking:
             return frame
         # The upward part of a jump alone does not mean the wall was cleared.
-        forward = moved_along(frame, direction, x, z)
-        if forward >= 0.7 or (frame.grounded is True and frame.y < y - 1.2):
+        if return_goal is not None:
+            forward = (math.hypot(x - return_goal.x, z - return_goal.z)
+                       - math.hypot(frame.x - return_goal.x, frame.z - return_goal.z))
+        else:
+            forward = moved_along(frame, direction, x, z)
+        if forward >= 0.7 or (return_goal is None and frame.grounded is True and frame.y < y - 1.2):
             log(f"二段跳后已脱离阻挡，继续前进 · 前移 {forward:.1f} 米")
             return frame
         # Allow a longer drop to land before requesting a transfer.

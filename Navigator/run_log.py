@@ -56,6 +56,11 @@ def important(text):
         return "提醒", text
     if text.startswith(("捕捉后目标已离场", "游戏暂不允许捕捉", "目标技能或狂暴", "游戏确认血量过高")):
         return "提醒", text
+    if text.startswith("战斗中发现"):
+        return "特殊" if any(k in text for k in ("闪光", "异色", "星彩")) else "捕捉", text
+    if text.startswith(("战斗中重新瞄准", "调整投卡位置", "同站分散成员", "当前分组已清空",
+                        "复核投卡结果", "已瞄准 #", "捕捉目标 #")):
+        return "捕捉", text
     if text.startswith("投出"):
         return "捕捉", text.split(" · ")[0]
     if text.startswith("Lua 已确认进入战斗"):
@@ -65,6 +70,8 @@ def important(text):
     if text.startswith(("本站任务目标已清空", "刷新后确认已清空", "离站复核 · 已确认本站清空",
                         "捕捉结束 · 本站已清空")):
         return "成功", "本站已清理"
+    if text.startswith("无效点位"):
+        return "跳过", text
     if "未确认本站存活实体" in text:
         return "跳过", "未发现本站目标，继续下一站"
     if "未确认游戏暂停" in text or "暂停自动防御" in text:
@@ -76,6 +83,8 @@ def important(text):
             or (text.startswith("宝箱 #") and ("跳过" in text or "仍受阻" in text))
             or "今日列表已全部领取" in text):
         return "跳过", text
+    if text.startswith(("捕捉偏离点位", "捕捉回位", "二段跳后已脱离阻挡")):
+        return "恢复", text
     if text.startswith("步行受阻"):
         return "恢复", "步行受阻，尝试二段跳"
     if text.startswith("玩家水平移动受阻"):
@@ -130,6 +139,7 @@ class RunLog(QFrame):
         outer.addWidget(self.footer)
 
     def begin(self, title, *, worker=True):
+        self.ignores_changed = False
         self.view.clear()
         self.recent.clear()
         self.offset = 0
@@ -167,6 +177,8 @@ class RunLog(QFrame):
                 continue
             event = important(text.strip())
             if event:
+                if text.strip().startswith("无效点位") and "永久忽略" in text:
+                    self.ignores_changed = True
                 self.add(*event, stamp=prefix[:8])
         if final:
             self.following = False

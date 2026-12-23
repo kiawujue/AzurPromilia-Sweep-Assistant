@@ -38,10 +38,19 @@ local function catchLimit(d)
     local config=d.config
     return config:GetType():GetProperty('catchHp',flags):GetValue(config,nil)
 end
+local function colliderCenter(c)
+    local bounds=c.bounds
+    if bounds.size.sqrMagnitude>0 then return bounds.center end
+end
 local function aim(h)
     args1[0]=h.entity
     args2[0]=h.entity
     args2[1]=collider:Invoke(nil,flags,nil,args1,nil)
+    -- Aim at the body even when the assist ray only clips its edge.
+    if args2[1] then
+        local ok,center=pcall(colliderCenter,args2[1])
+        if ok and center then return center end
+    end
     return point:Invoke(nil,flags,nil,args2,nil)
 end
 local function row(h,origin,camera,active)
@@ -58,7 +67,19 @@ local function row(h,origin,camera,active)
     end)
     local ok,center=false,nil
     if active then ok,center=pcall(aim,h) end
-    local delta=camera:InverseTransformPoint(ok and center or pos+U.Vector3(0,0.9,0))
+    local anchor=ok and center or pos+U.Vector3(0,0.9,0)
+    local delta=camera.transform:InverseTransformPoint(anchor)
+    local side,up=delta.x,delta.y
+    local offset=-1
+    if active and delta.z>0 then
+        local p=camera:WorldToScreenPoint(anchor)
+        local height=U.Screen.height
+        local x,y=p.x-U.Screen.width*0.5,p.y-height*0.5
+        -- Use screen height for both axes so the tolerance is circular.
+        offset=math.sqrt(x*x+y*y)/height
+        local scale=2*delta.z*math.tan(math.rad(camera.fieldOfView)*0.5)/height
+        side,up=x*scale,y*scale
+    end
     args1[0]=h
     local busy=performing:Invoke(manager,flags,nil,args1,nil)
     local valid,hp,limit,idx,count,bar,cap=pcall(health,d)
@@ -67,8 +88,9 @@ local function row(h,origin,camera,active)
     local known,threshold=pcall(catchLimit,d)
     return table.concat({d.entityId,pet,rarity,u and u.ObjID or 0,g and g.GroupID or 0,
         u and u.ObjIndex or -1,busy and 1 or 0,
-        string.format('%.3f,%.3f,%.3f,%.3f,%.3f,%.3f',pos.x,pos.y,pos.z,delta.x,delta.y,delta.z),
-        hp,limit,known and threshold or -1,idx or -1,count or -1,bar,cap,checked and enraged or -1},',')
+        string.format('%.3f,%.3f,%.3f,%.3f,%.3f,%.3f',pos.x,pos.y,pos.z,side,up,delta.z),
+        hp,limit,known and threshold or -1,idx or -1,count or -1,bar,cap,checked and enraged or -1,
+        string.format('%.6f',offset)},',')
 end
 local stack=S.Enum.GetValues(typeof(CS.Azur.Gameplay.EUIGroup))[0]
 local function resultHint()
@@ -91,7 +113,7 @@ return function()
     if not player or not player:IsValid() or not U.Camera.main then return 'WAIT' end
     local d=player.entity.data
     local origin=d:GetPosition()
-    local camera=U.Camera.main.transform
+    local camera=U.Camera.main
     local a=instance
     local active=a.IsActive
     local h=a.HasAimedTarget and a.AimedMonster
@@ -112,11 +134,15 @@ return function()
         stock[#stock+1]=id..'='..C_BagMgr:getItemNumByItemId(id)
     end
     local ok,reject=pcall(rejection,a)
+    local cooldown=a.FireCooldown
     local first={math.floor(U.Time.realtimeSinceStartup*1000),W.Instance.CurWorldId,d.entityId,
-        active and 1 or 0,a.CurrentBallId,target,a.FireCooldown<=0 and 1 or 0,
+        active and 1 or 0,a.CurrentBallId,target,cooldown<=0 and 1 or 0,
         a.IsFireButtonHeld and 1 or 0,ok and reject or -1,
         table.concat(available,':'),table.concat(rate,':'),table.concat(stock,':')}
     local rows={}
+    if active and cooldown>0 then
+        rows[#rows+1]=string.format('COOLDOWN,%.4f',cooldown)
+    end
     local valid,x,y=pcall(resultHint)
     if not valid then return 'WAIT' end
     if x then rows[#rows+1]=table.concat({'RESULT',x,y},',') end

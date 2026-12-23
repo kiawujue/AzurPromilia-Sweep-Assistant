@@ -202,10 +202,8 @@ def check_map():
     ch.bind(pid)
     ch.send("probe")
     before = read()
-    if before.mode != "play" or before.top_page not in ("", "pageMainCity"):
-        raise RuntimeError("请先回到大世界并关闭其他界面")
 
-    def tap(code, previous, expected, message):
+    def tap(code, previous, expected, message, page=None):
         if game_pid() != pid:
             raise RuntimeError("游戏进程已变化")
         ch.key(code, True)
@@ -220,9 +218,14 @@ def check_map():
                 frame = read()
             except (OSError, ValueError):
                 continue
-            if frame.seq != previous.seq and frame.mode == expected:
+            if (frame.seq != previous.seq and frame.mode == expected
+                    and (page is None or frame.top_page == page)):
                 return frame
         raise RuntimeError(message)
 
+    if before.top_page == "pageMainMenu":
+        before = tap(27, before, "play", "未确认从暂停菜单返回大世界", "pageMainCity")
+    if before.mode != "play" or before.top_page not in ("", "pageMainCity"):
+        raise RuntimeError("请先回到大世界并关闭其他界面")
     opened = tap(ord("M"), before, "map", "未观察到地图打开，请检查 M 键绑定和后台输入兼容性。")
     tap(27, opened, "play", "已打开地图，未确认关闭，请检查游戏画面。")
