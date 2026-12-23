@@ -49,6 +49,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+import background
 import launch
 import rotation as rot
 import sharing
@@ -894,7 +895,7 @@ class Editor(QWidget):
         self.defense_button.setObjectName("test")
         self.defense_button.setToolTip(
             "用当前角色测试 60 秒。自行引敌，格挡或闪避后自动左键反击。"
-            "勾选自动破防时优先按 F。不会锁敌、切人或执行其他动作。Esc 停止。"
+            "勾选自动破防时优先按 F。不会锁敌、切人或执行其他动作。"
         )
 
     def build_sequences(self):
@@ -951,9 +952,9 @@ class Editor(QWidget):
         self.test_button.setObjectName("test")
         self.test_button.setIcon(icon("play"))
         self.test_button.setToolTip(
-            "中键锁敌，距离过远时会冲刺接近并实际出招。不会保存修改，Esc 停止。"
+            "中键锁敌，距离过远时会冲刺接近并实际出招。不会保存修改。"
         )
-        self.info = self.note("锁敌、冲刺接近并实际出招 · Esc 停止")
+        self.info = self.note("锁敌、冲刺接近并实际出招")
         self.info.setTextFormat(Qt.PlainText)
         self.info.setMinimumWidth(0)
         self.info.setWordWrap(True)
@@ -1427,10 +1428,10 @@ class Editor(QWidget):
         self.test_button.setEnabled(not defense_only)
         self.defense_button.setEnabled(defense_only)
         active = self.defense_button if defense_only else self.test_button
-        active.setText("停止测试 · Esc")
+        active.setText(f"停止测试 · {background.shortcut()}")
         active.setIcon(icon("stop", "#b04c38"))
         self.info.setText(
-            "请自行引敌 · 测试防御与反击，Esc 停止" if defense_only else "正在切换到游戏，等待锁定"
+            f"请自行引敌 · 测试防御与反击，{background.shortcut()} 停止" if defense_only else "等待锁定"
         )
         self.monitor.start()
 
@@ -1451,7 +1452,8 @@ class Editor(QWidget):
     def check_test(self):
         if self.test_handle is None:
             return
-        if win32api.GetAsyncKeyState(win32con.VK_ESCAPE) & 0x8000:
+        if (background.stop_pressed() if background.enabled
+                else win32api.GetAsyncKeyState(win32con.VK_ESCAPE) & 0x8000):
             self.stop_test()
         done = launch.finished(self.test_handle)
         if done or not launch.CANCEL.exists():

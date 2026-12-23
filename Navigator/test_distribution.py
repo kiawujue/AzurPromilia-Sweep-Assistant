@@ -112,7 +112,7 @@ class DistributionTests(TestCase):
                     rows = [(not s.members, path.index(s.line) + 1) for s in u.chart.spots]
                     self.assertEqual(
                         rows,
-                        sorted(rows, key=lambda pair: (pair[0], -pair[1] if reverse else pair[1])),
+                        sorted(rows, reverse=reverse),
                     )
                 for reverse in (False, True):
                     u.places.horizontalHeader().sectionClicked.emit(1)

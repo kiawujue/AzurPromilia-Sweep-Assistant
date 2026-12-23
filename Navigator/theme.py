@@ -171,9 +171,10 @@ QTableWidget {border:none;background:white;outline:none;selection-color:#174fa9;
 QHeaderView::section {background:#f2f7fe;color:#4c6686;border:none;padding:8px 0;font-size:12px;font-weight:bold;}
 QHeaderView::up-arrow {image:url("@assets/up.svg");width:14px;height:14px;}
 QHeaderView::down-arrow {image:url("@assets/down.svg");width:14px;height:14px;}
-QTableWidget#places::item {border:none;border-bottom:1px solid #edf3fb;}
-QTableWidget#places::item:hover {background:#edf5ff;}
-QTableWidget#places::item:selected {background:#dfedff;color:#174fa9;}
+QTableWidget#places::item {background:transparent;border:none;}
+QLabel#guideAvatar {background:#ebf3ff;border:1px solid #d4e4fb;border-radius:13px;}
+QLabel#guideAvatar[rare="true"] {background:#ffe19a;border:1px solid #e9bd55;}
+QTableWidget#pets {selection-background-color:transparent;}
 QTableWidget#pets::item {border:none;background:transparent;}
 QTableWidget#pets::item:hover {background:#ccdef7;border-radius:12px;}
 QScrollBar:vertical {width:8px;background:transparent;}

@@ -9,7 +9,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 import win32con as vk
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QCheckBox
 
 import boss_avoid
 import chest_routes
@@ -43,6 +43,189 @@ class ChestTests(TestCase):
         self.collector = chests.Collector(self.feed, True, Mock(), self.daily)
         self.mover = Mock()
         self.mover.next.side_effect = lambda f: f
+
+    def test_scan_visits_both_maps_including_boss_landings(self):
+        import model
+        import tracker
+
+        driver = Mock()
+        current = self.frame
+        def wait(predicate, *args, **kwargs):
+            nonlocal current
+            current = replace(current, seq=current.seq+15, group_start=current.seq+1,
+                              groups_ready=True, groups={1: (1, "1", "C")})
+            self.assertTrue(predicate(current))
+            return current
+        def transfer(spot, f, node):
+            nonlocal current
+            self.assertEqual(f, current)
+            current = replace(f, world=spot.world, scene=spot.world, x=spot.x, z=spot.z)
+            return current
+        driver.wait.side_effect = wait
+        driver.transfer.side_effect = transfer
+        with patch("tracker.log"):
+            tracker.scan_maps(driver, progress=self.tmp / "progress.json")
+        nodes = [c.args[2] for c in driver.transfer.call_args_list]
+        self.assertCountEqual(nodes, [k for w in (101, 100) for k in model.transfer_nodes(w)])
+        for world in (101, 100):
+            pins = model.transfer_nodes(world)
+            path = [pins[k] for k in nodes if k in pins]
+            self.assertEqual(path, tracker.scan_order(reversed(list(pins.values()))))
+            for corner, point in ((min, path[0]), (max, path[-1])):
+                x, z = corner(p.x for p in path), corner(p.z for p in path)
+                self.assertEqual(point, min(path, key=lambda p: (p.x-x)**2 + (p.z-z)**2))
+        self.assertTrue(set(model.BOSSES) <= set(nodes))
+        self.assertFalse(set(nodes) & model.BORDERS)
+
+    def test_scan_drag_shortens_first_attempt_only(self):
+        import tracker
+
+        driver = object.__new__(tracker.Driver)
+        driver.move = Mock()
+        driver.pause = Mock()
+        def drag(fast, previous=None):
+            driver.scanning_map = fast
+            driver.pause.reset_mock()
+            with patch("tracker.drag_start", return_value=(100, 100)), patch("tracker.Inputs") as inputs, \
+                    patch("tracker.time.sleep") as sleep:
+                driver.drag(self.frame, 300, 200, previous)
+                inputs.return_value.clear.assert_called_once()
+                driver.move.assert_called_with(self.frame, 400, 300)
+                return sum(c.args[0] for c in driver.pause.call_args_list + sleep.call_args_list)
+        self.assertLess(drag(True), drag(False))
+        self.assertEqual(drag(True, (100, 100)), drag(False, (100, 100)))
+
+    def test_scan_can_leave_on_first_complete_landing(self):
+        import tracker
+        import model
+
+        frame = self.frame
+        node = next(iter(model.transfer_nodes(frame.world).values()))
+        driver = Mock()
+        driver.wait.side_effect = [frame]
+        def transfer(spot, first, pin):
+            self.assertTrue(driver.scanning_map)
+            return replace(first, scene=first.world, seq=first.seq+6, group_start=first.seq+2,
+                           groups_ready=True, groups={1: (1, "1", "C")})
+        driver.transfer.side_effect = transfer
+        with patch("tracker.log"), patch("tracker.transfer_nodes", side_effect=lambda w: (
+            {node.id: node} if w == frame.world else {}
+        )):
+            tracker.scan_maps(driver, progress=self.tmp / "quick.json")
+        self.assertFalse(driver.scanning_map)
+        driver.wait.assert_called_once()
+
+    def test_daily_scan_resumes_interrupted_follow_after_boss(self):
+        import tracker
+        import model
+
+        path = self.tmp / "progress.json"
+        frame = self.frame
+        nodes = list(model.transfer_nodes(frame.world).values())
+        normal = next(n for n in nodes if n.id not in model.BOSSES)
+        boss = min((n for n in nodes if n.id in model.BOSSES), key=lambda n: n.z)
+        last = next(n for n in nodes if n.id not in (normal.id, boss.id))
+        driver = Mock()
+        driver.transfer.return_value = frame
+        driver.wait.side_effect = [frame, frame, frame, RuntimeError("stop")]
+        with patch("tracker.log"), patch("tracker.transfer_nodes", side_effect=lambda w: (
+            {n.id: n for n in (normal, boss, last)} if w == frame.world else {}
+        )):
+            with self.assertRaisesRegex(RuntimeError, "stop"):
+                tracker.scan_maps(driver, progress=path)
+            driver.transfer.reset_mock()
+            driver.wait.side_effect = None
+            driver.wait.return_value = frame
+            tracker.scan_maps(driver, daily=True, progress=path)
+            order = tracker.scan_order([normal, boss, last])
+            self.assertIn(boss, order[:2])
+            self.assertEqual([c.args[2] for c in driver.transfer.call_args_list], [order[-1].id])
+            driver.transfer.reset_mock()
+            self.assertEqual(tracker.scan_maps(driver, daily=True, progress=path), tracker.EMPTY_SWEEP)
+            driver.transfer.assert_not_called()
+            tracker.scan_maps(driver, progress=path)
+            self.assertEqual(driver.transfer.call_count, 3)
+
+    def test_completion_requires_confirmed_pickups(self):
+        driver = Mock()
+        self.collector.snapshot = Mock(return_value=(self.frame, replace(self.sample, remote={})))
+        self.collector.run = Mock(return_value=0)
+        with patch("model.read", return_value=self.frame):
+            chests.run_worlds(driver, self.collector)
+            self.assertFalse(self.daily.finished())
+            self.daily.mark(self.box)
+            chests.run_worlds(driver, self.collector)
+            self.assertTrue(self.daily.finished())
+            self.collector.snapshot.return_value = self.frame, replace(
+                self.sample, remote={}, active={8: replace(self.box, id=8)}
+            )
+            chests.run_worlds(driver, self.collector)
+            self.assertFalse(self.daily.finished())
+
+    def test_saved_curves_survive_rotating_daily_positions(self):
+        import model
+        self.enterContext(patch("sweep.drawing", return_value=self.tmp / "route.json"))
+        self.enterContext(patch("chest_routes.DATA", self.tmp))
+        nodes = {333: model.Node(333, 0, 0, 100, -1, "起点")}
+        def shape_for(box, height):
+            legs = [chests.sweep.Leg(box.point, 0, 333)]
+            result = chest_routes.geometry(101, legs, nodes, None)
+            result.edges[0].insert(0, 0.5, height)
+            chest_routes.save_geometry(result)
+        shape_for(self.box, 107)
+        shape_for(replace(self.box, x=50), 113)
+        for x, height in ((0, 107), (50, 113)):
+            today = replace(self.box, x=x, id=999)
+            legs, origin = chest_routes.saved_layout(101, {999: today}, nodes)
+            shape = chest_routes.geometry(101, legs, nodes, origin)
+            self.assertEqual(shape.edges[0].knots[1].y, height)
+            self.assertEqual(legs[0].spot.line, 999)
+
+    def test_missing_stop_is_a_bend_and_manual_daily_edits_win(self):
+        import model
+        self.enterContext(patch("sweep.drawing", return_value=self.tmp / "route.json"))
+        self.enterContext(patch("chest_routes.DATA", self.tmp))
+        nodes = {333: model.Node(333, 0, 0, 100, -1, "起点")}
+        end = replace(self.box, x=15, id=6)
+        legs = [chests.sweep.Leg(self.box.point, 0, 333), chests.sweep.Leg(end.point, 0, None)]
+        day_one = chest_routes.geometry(101, legs, nodes, None)
+        day_one.edges[1].insert(0, 0.5, 123)
+        chest_routes.save_geometry(day_one)
+        def load(extra=False):
+            today = replace(end, id=789)
+            boxes = {789: today}
+            if extra:
+                boxes[88] = replace(self.box, id=88, x=40)
+            legs, start = chests.route_layout(101, boxes, nodes, False)
+            return chest_routes.geometry(101, legs, nodes, start)
+        current = load()
+        self.assertEqual(len(current.edges), 1)
+        self.assertFalse(current.changed(current.edges[0]))
+        edge = current.execution_edges()[0]
+        self.assertEqual([k.line for k in edge.knots], [None, None, None, 789])
+        self.assertEqual(edge.knots[-2].y, 123)
+        for height, extra in ((130, False), (140, False), (150, True)):
+            old = load(extra).old_draft()
+            old.edges[0].knots[-2].y = height
+            old.edges[0].rebuild()
+            self.assertTrue(old.can_save())
+            chest_routes.save_geometry(old)
+        self.assertEqual(load(True).execution_edges()[0].knots[-2].y, 150)
+        self.assertEqual(load().execution_edges()[0].knots[-2].y, 140)
+        old = load().old_draft()
+        old.restore_version(0)
+        self.assertEqual(old.edges[0].knots[-2].y, 130)
+        chest_routes.save_geometry(old)
+        current = load()
+        self.assertEqual(current.execution_edges()[0].knots[-2].y, 130)
+        current.edges[0].insert(0, 0.5, 180)
+        chest_routes.save_geometry(current)
+        after = load()
+        self.assertEqual(after.execution_edges()[0].knots[1].y, 180)
+        self.assertEqual(after.old_draft().edges[0].knots[-2].y, 130)
+        after.reset()
+        chest_routes.save_geometry(after)
+        self.assertEqual(load().execution_edges()[0].knots[-2].y, 130)
 
     def test_decode_two_maps_and_reject_stale_or_unsynced_data(self):
         line = "101,101,1000,5,1;5,ChestSilver,0,100,1,1;9,Chest,0,0,0,0;3,Chest,1,0,0,-1;8,Ore,1,1,1,1|100;5,ChestSilver,0,100,1,1"
@@ -782,7 +965,8 @@ class ChestTests(TestCase):
         knot = draft.edges[0].insert(0, 0.5, 107)
         knot.x = 3
         self.assertFalse(shape.changed(shape.edges[0]))
-        draft.save()
+        self.enterContext(patch("chest_routes.filename", return_value=draft.file))
+        chest_routes.save_geometry(draft)
         with patch("chests.ChestTravel") as mock:
             self.collector.run(Mock(), 101, self.sample.active)
             self.assertTrue(any(p.y == 107 for p in mock.return_value.fly.call_args.args[3]))
@@ -795,6 +979,7 @@ class ChestTests(TestCase):
         self.assertEqual(chest_routes.library(100).selected, "system")
         with patch("chests.ChestTravel") as mock:
             driver = Mock()
+            driver.prepare_opener.return_value = self.frame
             self.collector.run(driver, 101, self.sample.active)
             driver.transfer.assert_called_once_with(self.box.point, self.frame, 333)
             self.assertEqual(mock.return_value.fly.call_args.args[3][1].x, 3)
@@ -817,6 +1002,11 @@ class ChestTests(TestCase):
             stop=Mock(),
             boss_settings=SimpleNamespace(avoid=False),
         )
+        host.preview_check = QCheckBox()
+        host.strict_check = QCheckBox()
+        host.queue_preview = host.toggle_preview = host.toggle_strict = host.add_height_input = Mock()
+        self.feed.file = self.tmp / "sample.txt"
+        self.enterContext(patch("chest_routes.filename", return_value=self.tmp / "shape.json"))
         page = ChestPage(host)
         self.addCleanup(page.close)
         page.feed = self.feed
@@ -854,6 +1044,21 @@ class ChestTests(TestCase):
         self.assertFalse(page.edit_btn.isEnabled())
         app.processEvents()
 
+    def test_scan_launch_is_not_a_stationary_test(self):
+        with (
+            patch.object(launch, "game_pid", return_value=1),
+            patch.object(launch, "is_elevated", return_value=False),
+            patch.object(launch, "LOG", self.tmp / "out.log"),
+            patch.object(launch, "CANCEL", self.tmp / "stop"),
+            patch.object(launch.shell, "ShellExecuteEx", return_value={"hProcess": 123}) as run,
+        ):
+            self.assertEqual(launch.start(None, scheduled=True, scan_maps=True, daily_scan=True), 123)
+        args = run.call_args.kwargs["lpParameters"]
+        self.assertIn("--scan-maps", args)
+        self.assertIn("--daily-scan", args)
+        self.assertIn("--scheduled", args)
+        self.assertNotIn("--test", args)
+
     def test_launch_dispatches_to_chests_only(self):
         token = "a" * 32
         with (
@@ -880,6 +1085,10 @@ class ChestTests(TestCase):
             ready_reason=lambda world: "",
             boss_settings=SimpleNamespace(avoid=True),
         )
+        host.preview_check = QCheckBox()
+        host.strict_check = QCheckBox()
+        host.queue_preview = host.toggle_preview = host.toggle_strict = host.add_height_input = Mock()
+        self.feed.file = self.tmp / "sample.txt"
         page = ChestPage(host)
         self.addCleanup(page.close)
         page.feed = self.feed

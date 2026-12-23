@@ -235,6 +235,8 @@ class CrossSweepTests(TestCase):
         u.include_boss.click()
         u.avoid_check.click()
         t = tasks.Tasks(u, self.tmp / "tasks.json")
+        self.enterContext(patch("tasks.LOG", self.tmp / "tracking.log"))
+        self.enterContext(patch("launch.LOG", self.tmp / "tracking.log"))
         t.name.setText("往返")
         t.items = [[101, book.NAME, self.goal.pet, None], [100, book.NAME, 500024, None]]
         with (
@@ -250,7 +252,7 @@ class CrossSweepTests(TestCase):
             self.assertEqual(u.world, 100)
             t.tick()
             self.assertEqual(t.phase, "finishing")
-            start.assert_called_with(None, pause_only=True, scheduled=True)
+            start.assert_called_with(None, pause_only=True, scheduled=True, task_started=t.task_started)
             t.tick()
             self.assertFalse(t.active)
             self.assertEqual(start.call_count, 3)
@@ -331,6 +333,7 @@ class CrossSweepTests(TestCase):
         d.spot = self.goal
         d.guard = d.pause = d.focus_game = Mock()
         d.transfer = Mock()
+        d.prepare_opener = lambda plan, current, **kwargs: current
         good = replace(self.arrival, groups={
             self.goal.object_id: (self.goal.group_id, "1" * self.goal.capacity, "L")
         })

@@ -17,6 +17,34 @@ report(refresh,scan,groupPart,slotPart)
 ]]
 end
 
+-- Four native markers may remain while only two groups still have sync data.
+local markerTest=assert(compile([[
+local W,field,emit,world,map,T,S=...
+]]..functions.."\n"..[[
+sceneMap=function() return map end
+nativeMarkers(world)
+]]))
+local markers={Count=4}
+function markers:GetEnumerator()
+    local i=0
+    return {MoveNext=function(self)
+        i=i+1
+        self.Current={Key=i,Value={WorldMapId=i}}
+        return i<=4
+    end}
+end
+local markerRows={}
+markerTest({SpecialMonsterHudManager={m_MainScreenTipsTargets=markers}},
+    function(o,k) return o[k] end,
+    function(...) markerRows[#markerRows+1]=table.concat({...},",") end,
+    101,{GetServerData=function(_,id)
+        if id<=2 then
+            return {mapId=101,objectId=id,_syncData={HaveSpecial=true,SpecialIndex=0,SpecialType=5}}
+        end
+    end},{TDWorldmapTable={GetData=function(id,w) return {id=id,cityId=w,expandId=42} end}},
+    {Convert={ToInt32=tonumber}})
+assert(table.concat(markerRows,"|")=="MARKER,101,1,42,0,5|MARKER,101,2,42,0,5|MARKER,101,3|MARKER,101,4")
+
 local mod = assert(loadfile("kibo.navigator/main.lua"))()
 local seq, world, mode, ready, result = 0, 100, "play", true, nil
 local output, files, warnings = "", {}, {}

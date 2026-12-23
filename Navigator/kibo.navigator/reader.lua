@@ -110,8 +110,40 @@ local function rarities(sync,units,bits)
  end
  return table.concat(values)
 end
+-- The native marker list can outlive the loaded enemy units and a map slice.
+-- These hints belong to the catalogue only. Never invent a member or a live mask.
+local function nativeMarkers(w)
+ local hud=W.SpecialMonsterHudManager
+ local targets=field(hud,'m_MainScreenTipsTargets')
+ if not targets or targets.Count==0 then return end
+ local m=sceneMap()
+ local function detail(id)
+  local sr=m:GetServerData(id)
+  if not sr or sr.mapId~=w or sr.objectId~=id or sr.complete then return end
+  local sync=field(sr,'_syncData')
+  if not sync or not sync.HaveSpecial then return end
+  local cfg=T.TDWorldmapTable.GetData(id,w)
+  if not cfg or cfg.cityId~=w or cfg.id~=id then return end
+  local gid=cfg.expandId
+  if sync.RandomResults and sync.RandomResults.Count>0 then gid=randomGroup(sync) end
+  if gid and gid>0 then return gid,sync.SpecialIndex,rarityCode(sync.SpecialType) end
+ end
+ local it=targets:GetEnumerator()
+ while it:MoveNext() do
+  local id=it.Current.Key
+  if id>0 and it.Current.Value.WorldMapId==id then
+   local ok,gid,slot,code=pcall(detail,id)
+   if ok and gid and slot and slot>=0 and code and code:match('^[1-5]$') then
+    emit('MARKER',w,id,gid,slot,code)
+   else
+    emit('MARKER',w,id)
+   end
+  end
+ end
+end
 local function snapshot(m,w)
  emit('PART',w,groupPart)
+ if groupPart==1 then pcall(nativeMarkers,w) end
  local loaded={}
  local it=W.EnemyGroupMgr:GetAllCreateEnemyGroupUnits():GetEnumerator()
  while it:MoveNext() do

@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 
 import chest_routes
 import chests
+import background
 import launch
 import safe_route
 import sharing
@@ -142,7 +143,7 @@ class ChestPage(QWidget):
         )
         self.go.clicked.connect(self.start)
         bar.addWidget(self.go)
-        self.stop = QPushButton("停止  Esc")
+        self.stop = QPushButton(f"停止  {background.shortcut()}")
         self.stop.setObjectName("stop")
         self.stop.clicked.connect(host.stop)
         self.stop.hide()
@@ -226,7 +227,10 @@ class ChestPage(QWidget):
         self.picker.setMinimumWidth(110)
         self.picker.activated.connect(self.choose)
         row.addWidget(self.picker, 1)
-        self.edit_btn = button("编辑", self.edit)
+        self.edit_btn = button("编辑当天", self.edit)
+        self.old_btn = button("编辑旧路径", lambda: self.edit(old=True))
+        self.old_btn.setToolTip("淡色线为旧连续路径。当天路段未手动修改时沿用旧路径，缺失宝箱仅作为途经点。")
+        self.old_btn.hide()
         self.record_btn = button("录制路径", self.record)
         self.record_btn.setToolTip("在本图传送点附近开始，到宝箱旁按 F7。未录制的宝箱由系统补齐。")
         self.picker.setToolTip("每张地图单独选择。先走录制段，其余宝箱使用默认路径。")
@@ -241,6 +245,12 @@ class ChestPage(QWidget):
         self.name.setMaxLength(40)
         row.addWidget(self.name, 1)
         self.switch = button("高度图", self.change_view)
+        self.versions = ComboBox()
+        self.versions.setAccessibleName("旧路径历史版本")
+        self.versions.setToolTip("选择版本载入编辑区，保存时会新增一个版本。重置可恢复最初的连续路径。")
+        self.versions.activated.connect(self.restore_version)
+        self.versions.setMinimumWidth(155)
+        row.addWidget(self.versions)
         self.mark_btn = button("标记 F7", self.mark)
         self.undo_btn = button("撤销", self.undo)
         self.remove_btn = button("删点", lambda: self.adjust("delete"))
@@ -294,7 +304,8 @@ class ChestPage(QWidget):
             self.undo_btn.setEnabled(bool(self.chart.shape.history))
             v = self.chart.shape.active
             self.remove_btn.setEnabled(bool(v and v.vertex))
-            self.status.setText(self.chart.toolTip() + "  保存后生效。")
+            mode = "编辑旧路径" if self.chart.shape.editing_old else "编辑当天路径"
+            self.status.setText(mode + " · " + self.chart.toolTip() + "  保存后生效。")
         self.chart.redraw()
         self.host.queue_preview()
 
@@ -359,18 +370,34 @@ class ChestPage(QWidget):
             b.setEnabled(not on)
         for b in (self.switch, self.remove_btn, self.reset_btn):
             b.setVisible(self.chart.editing)
+        self.versions.setVisible(bool(self.chart.editing and self.chart.shape.editing_old))
         self.mark_btn.setVisible(bool(self.capture))
         self.name.setVisible(bool(self.capture))
         self.undo_btn.setEnabled(True)
 
-    def edit(self):
+    def edit(self, *, old=False):
         if not self.chart.shape or self.host.worker:
             return
-        self.chart.shape = self.chart.shape.draft()
+        self.chart.shape = self.chart.shape.old_draft() if old else self.chart.shape.draft()
+        if old:
+            self.versions.clear()
+            self.versions.addItem("旧路径历史版本", None)
+            versions = self.chart.shape.versions
+            for i in reversed(range(len(versions))):
+                self.versions.addItem(f"版本 {i + 1} · {versions[i]['time'][5:16]}", i)
+            self.versions.setEnabled(bool(versions))
         self.chart.editing = True
         self.chart.set_profile(self.chart.profile)
         self.toggle_draft(True)
         self.changed()
+
+    def restore_version(self, index):
+        version = self.versions.itemData(index)
+        if version is not None and self.chart.editing and self.chart.shape.editing_old:
+            self.chart.shape.restore_version(version)
+            self.versions.setCurrentIndex(0)
+            self.chart.set_profile(self.chart.profile)
+            self.changed()
 
     def adjust(self, action):
         getattr(self.chart.shape, action)()
@@ -552,7 +579,7 @@ class ChestPage(QWidget):
         self.stop.show()
         self.go.hide()
         self.refresh_btn.setEnabled(False)
-        self.status.setText("野生宝箱扫荡中 · Esc 停止")
+        self.status.setText(f"野生宝箱扫荡中 · {background.shortcut()} 停止")
 
     def tick(self):
         f = self.host.frame
@@ -603,6 +630,12 @@ class ChestPage(QWidget):
                     self.tabs.button(f.world).setChecked(True)
                     self.signature = None
             self.saved = {**self.collected, **self.daily.read()}
+            if sample and not self.running:
+                if self.left_count():
+                    if self.daily.finished():
+                        self.daily.set_finished(False)
+                elif sample.remote is not None and self.saved and not self.daily.finished():
+                    self.daily.set_finished(True)
             if self.busy():
                 self.chart.hero = f if connected and f.world == self.world else None
                 if self.capture:
@@ -678,6 +711,9 @@ class ChestPage(QWidget):
         if chart.shape and chart.shape.error:
             raise ValueError(chart.shape.error)
         self.edit_btn.setEnabled(bool(chart.shape))
+        self.old_btn.setVisible(bool(chart.shape and chart.shape.alternatives))
+        self.edit_btn.setToolTip("已编辑的当天路段优先使用，未编辑的路段沿用淡色旧路径。")
+        execution = chart.shape.execution_edges() if chart.shape else []
         chart.tracks = {l.spot.line: l.recording for l in legs if l.recording}
         chart.route = [leg.spot for leg in legs]
         chart.transfers = {leg.spot.line: nodes[leg.node] for leg in legs if leg.node is not None}
@@ -691,7 +727,7 @@ class ChestPage(QWidget):
             origin = chart.transfers.get(point.line, prev)
             if avoid and origin:
                 chart.detours[point.line] = safe_route.guide(
-                    chart.shape.edges[index].points
+                    execution[index].points
                     if chart.shape
                     else chart.tracks[point.line].points
                     if point.line in chart.tracks

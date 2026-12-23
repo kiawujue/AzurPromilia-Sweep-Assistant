@@ -106,6 +106,8 @@ class TaskTests(TestCase):
             patch("tasks.monotonic", return_value=100) as clock,
             patch("tasks.CANCEL") as cancel,
         ):
+            self.enterContext(patch("tasks.LOG", Path(tmp) / "tracking.log"))
+            self.enterContext(patch("launch.LOG", Path(tmp) / "tracking.log"))
             u = app.App()
             u.timer.stop()
             try:
@@ -114,6 +116,7 @@ class TaskTests(TestCase):
                 f.seq += 12
                 u.poll()
                 self.assertIn("刷新完成", u.message.text())
+                u.by_family.click()
                 u.search.setText("迅狼")
                 entry = u.book[u.world, u.mode][u.pet]
                 tasks.library(u.world, u.mode, u.pet).save("用户路径", [entry.legs[0].spot.line])
@@ -133,7 +136,7 @@ class TaskTests(TestCase):
                 t.show_add()
                 t.route.setCurrentIndex(1)
                 t.append()
-                t.mode.setCurrentIndex(1)
+                t.show_add()
                 t.append()
                 self.assertEqual(len(t.items), 2)
                 t.fold.click()
@@ -157,7 +160,7 @@ class TaskTests(TestCase):
                 self.assertTrue(start.call_args.kwargs["family"])
                 t.tick()
                 self.assertEqual(t.phase, "finishing")
-                start.assert_called_with(None, pause_only=True, scheduled=True)
+                start.assert_called_with(None, pause_only=True, scheduled=True, task_started=t.task_started)
                 t.tick()
                 self.assertFalse(t.active)
                 self.assertEqual(start.call_count, 3)
@@ -170,7 +173,7 @@ class TaskTests(TestCase):
                 t.tick()
                 clock.return_value = 210
                 t.tick()
-                start.assert_called_with(None, pause_only=True, scheduled=True)
+                start.assert_called_with(None, pause_only=True, scheduled=True, task_started=t.task_started)
                 t.tick()
                 clock.return_value = 239
                 t.tick()
@@ -178,7 +181,7 @@ class TaskTests(TestCase):
                 self.assertIsNone(t.worker)
                 clock.return_value = 240
                 t.tick()
-                start.assert_called_with(None, resume_only=True)
+                start.assert_called_with(None, resume_only=True, task_started=t.task_started)
                 t.tick()
                 t.tick()
                 self.assertEqual(start.call_count, 8)
@@ -402,6 +405,7 @@ class BossTaskTests(TestCase):
         )
         driver = object.__new__(tracker.Driver)
         driver.wait = Mock(return_value=frame)
+        driver.prepare_opener = lambda plan, current, **kwargs: current
         driver.guard = driver.pause = driver.focus_game = driver.transfer = Mock()
         with (
             patch.object(tracker, "spawn_groups", return_value=self.catalog),

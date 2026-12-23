@@ -448,6 +448,8 @@ class Chart(QWidget, RouteView):
             and self.route[0].line not in self.transfers
         ):
             points.append(self.route_start)
+        for alt in getattr(self.shape, "alternatives", {}).values():
+            points.extend(alt.points)
         if self.showing_detours:
             points.extend(v for v in self.route if hasattr(v, "line"))
             for _, leg in self.detour_legs():
@@ -529,11 +531,32 @@ class Chart(QWidget, RouteView):
             p.restore()
         previous = getattr(self, "route_start", None)
         detours = self.showing_detours
+        alternatives = getattr(self.shape, "alternatives", {})
+        running_old = set()
+        if alternatives:
+            for edge in self.shape.edges:
+                if edge.key not in alternatives:
+                    continue
+                if detours and not self.shape.changed(edge):
+                    # The detour layer paints the old route; retain today's
+                    # direct option as the editable, full-opacity reference.
+                    running_old.add(edge.knots[-1].line)
+                    self.paint_leg(p, xy, edge.points, edge.transfer)
+                    continue
+                alt = alternatives[edge.key]
+                p.save()
+                p.setOpacity(0.32)
+                self.paint_leg(p, xy, alt.points, alt.transfer)
+                p.restore()
         if detours:
             self.segments = []
             self.hit_items = []
             for line, points in self.detour_legs():
+                p.save()
+                if line in running_old:
+                    p.setOpacity(0.32)
                 self.paint_leg(p, xy, points, line in self.transfers)
+                p.restore()
         elif self.trace:
             path = QPolygonF([xy(v) for v in self.trace])
             for color, width in [("#18374e", 4), ("#ffe483", 2)]:

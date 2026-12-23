@@ -164,7 +164,7 @@ def check():
         )
         assert q and milp
         assert not any((HOME / "Navigator" / name).exists() for name in (
-            "tasks.json", "rotation.json", "catch_rules.json", "refresh.json"
+            "tasks.json", "rotation.json", "catch_rules.json", "refresh.json", "map-scan-daily.json"
         ))
         import catch_rules
         import rotation
@@ -207,14 +207,19 @@ def check():
             f"[Loader]\nEnabled=1\nGame={game}\nLibrary={host}\n", encoding="utf16"
         )
         assert linked_root(root) == lua
-        session = bridge.Session(lua)
-        session.connect()
-        assert session.folder.name == model.READER_ID
-        assert (session.folder / "mod.ini").read_bytes() == session.manifest
-        assert (session.folder / "reader.lua").is_file()
-        assert not (lua / "mods/kibo.navigator").exists()
-        session.close()
-        assert not session.folder.exists()
+        for background in (False, True):
+            session = bridge.Session(lua)
+            session.connect(background=background)
+            try:
+                assert session.folder.name == model.READER_ID
+                assert (session.folder / "mod.ini").read_bytes() == session.manifest
+                reader = (session.folder / "reader.lua").read_bytes()
+                assert (b"local name='KiboBackground'" in reader) == background
+                assert b"__PROFILE__" not in reader
+                assert not (lua / "mods/kibo.navigator").exists()
+            finally:
+                session.close()
+            assert not session.folder.exists()
 
 
 if __name__ == "__main__":

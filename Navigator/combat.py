@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 import win32api as api
 import win32con as vk
 
+import background
 import model
 import rotation as rot
 from boss_avoid import station_arena
@@ -143,11 +144,16 @@ class Inputs:
 
     def turn(self, dx, dy=0):
         self.driver.guard()
-        api.mouse_event(vk.MOUSEEVENTF_MOVE, dx, dy, 0, 0)
+        if background.enabled:
+            background.channel.send("turn", dx, dy)
+        else:
+            api.mouse_event(vk.MOUSEEVENTF_MOVE, dx, dy, 0, 0)
 
     def press(self, key):
         self.driver.guard()
-        if key in BUTTONS:
+        if background.enabled:
+            background.channel.key(key, True)
+        elif key in BUTTONS:
             api.mouse_event(BUTTONS[key][0], 0, 0)
         else:
             api.keybd_event(key, api.MapVirtualKey(key, 0), 0, 0)
@@ -155,7 +161,9 @@ class Inputs:
 
     def release(self, key):
         if key in self.held:
-            if key in BUTTONS:
+            if background.enabled:
+                background.channel.key(key, False)
+            elif key in BUTTONS:
                 api.mouse_event(BUTTONS[key][1], 0, 0)
             else:
                 api.keybd_event(key, api.MapVirtualKey(key, 0), vk.KEYEVENTF_KEYUP, 0)
@@ -1174,13 +1182,13 @@ class Battle:
             self.counter_window.observe(f, self.skill_sample)
 
     def defense_key(self, cue, hero):
-        if cue in ("parry", "yellow") and hero.counter:
+        if cue == "parry" and hero.counter:
             return "right"
         if hero.dodge:
             return vk.VK_LSHIFT
-        color = "尝试格挡" if cue in ("parry", "yellow") else "尝试闪避"
+        action = "尝试格挡" if cue == "parry" else "尝试闪避"
         self.log(
-            f"{rot.name(hero.role)} · {color} · Lua 闪避 {hero.dodge} 格挡 {hero.counter} · 无可用应对"
+            f"{rot.name(hero.role)} · {action} · Lua 闪避 {hero.dodge} 格挡 {hero.counter} · 无可用应对"
         )
 
     def can_break(self, f):
@@ -1329,7 +1337,7 @@ class Battle:
         next_status = 0
         try:
             mode = "破防优先" if self.plan.auto_break else "破防关闭"
-            self.log(f"防御测试 60 秒 · 反击 {self.plan.counter_time:g} 秒 · {mode} · Esc 停止")
+            self.log(f"防御测试 60 秒 · 反击 {self.plan.counter_time:g} 秒 · {mode} · {background.shortcut()} 停止")
             while True:
                 f = self.poll(False)
                 now = time.monotonic()

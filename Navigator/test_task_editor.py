@@ -26,6 +26,8 @@ class TaskEditorTests(TestCase):
     def setUp(self):
         self.qt = QApplication.instance() or QApplication([])
         self.tmp = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch("tasks.LOG", self.tmp / "tracking.log"))
+        self.enterContext(patch("launch.LOG", self.tmp / "tracking.log"))
         self.enterContext(
             patch.object(
                 sweep, "drawing", side_effect=lambda w, p, m: self.tmp / f"s-{w}-{p}-{m}.json"
@@ -49,7 +51,7 @@ class TaskEditorTests(TestCase):
                     entries[pet] = book.Entry(
                         [spot], set(), [sweep.Leg(spot, 1, next(iter(host.pools[w])))]
                     )
-        self.lib = tasks.library(100, book.NAME, host.pet)
+        self.lib = tasks.library(100, book.FAMILY, host.pet)
         self.lib.save("北侧", [500001])
         self.t = tasks.Tasks(host, self.tmp / "tasks.json")
         host.setAttribute(Qt.WA_DontShowOnScreen)
@@ -66,6 +68,50 @@ class TaskEditorTests(TestCase):
 
     def row(self, i):
         return self.t.steps.itemWidget(self.t.steps.item(i))
+
+    def test_daily_scan_and_finished_chests_skip_before_launch(self):
+        from chests import Daily
+
+        t = self.t
+        self.host.frame = model.Frame(1, 100, 0, 0, 0, 1920, 1080, "play")
+        self.host.ready_reason = lambda world, **opts: None
+        t.name.setText("每日刷新")
+        t.show_add()
+        t.step_type.setCurrentIndex(t.step_type.findData(tasks.SCAN))
+        t.frequency.setCurrentIndex(t.frequency.findData("daily"))
+        t.append()
+        self.assertEqual(t.items, [[0, tasks.SCAN, 0, "daily"]])
+        t.edit(0)
+        self.assertEqual(t.frequency.currentData(), "daily")
+        t.cancel_edit()
+        t.items.insert(0, [0, tasks.CHESTS, 0, None])
+        Daily(self.tmp / "routes" / "chests").set_finished(True)
+        tasks.start.side_effect = None
+        with (
+            patch("tasks.win32api.GetAsyncKeyState", return_value=0),
+            patch("tasks.finished", return_value=True),
+            patch("tasks.win32process.GetExitCodeProcess", return_value=0),
+        ):
+            t.run()
+            self.assertTrue(tasks.start.call_args.kwargs["scan_maps"])
+            self.assertFalse(t.done_today(t.items[1]))
+            self.assertTrue(tasks.start.call_args.kwargs["daily_scan"])
+            import json
+            t.file.with_name("map-scan-daily.json").write_text(json.dumps({
+                "day": tasks.date.today().isoformat(), "nodes": sorted(tasks.scan_nodes())
+            }), "utf8")
+            t.tick()
+            t.tick()
+            self.assertFalse(t.active)
+            self.assertTrue(t.done_today(t.items[1]))
+            self.assertFalse(t.done_today([0, tasks.SCAN, 0, "follow"]))
+            tasks.start.reset_mock()
+            t.run()
+            tasks.start.assert_not_called()
+            self.assertFalse(t.active)
+            with patch("tasks.date") as day:
+                day.today.return_value.isoformat.return_value = "2099-01-01"
+                self.assertFalse(t.done_today(t.items[1]))
 
     def test_skip_empty_once_then_recheck_after_loop_interval(self):
         t, host = self.t, self.host
@@ -93,7 +139,7 @@ class TaskEditorTests(TestCase):
             t.run()
             self.assertTrue(t.active)
             self.assertEqual(t.round, 2)
-            tasks.start.assert_called_once_with(None, pause_only=True, scheduled=True)
+            tasks.start.assert_called_once_with(None, pause_only=True, scheduled=True, task_started=t.task_started)
             t.tick()
             self.assertEqual(t.phase, "waiting")
             now.return_value = 30
@@ -101,16 +147,16 @@ class TaskEditorTests(TestCase):
             self.assertEqual(tasks.start.call_count, 1)
             now.return_value = 31
             t.tick()
-            tasks.start.assert_called_with(None, resume_only=True)
+            tasks.start.assert_called_with(None, resume_only=True, task_started=t.task_started)
             t.tick()
             self.assertEqual(t.phase, "refresh")
             t.tick()
-            tasks.start.assert_called_with(None, pause_only=True, scheduled=True)
+            tasks.start.assert_called_with(None, pause_only=True, scheduled=True, task_started=t.task_started)
             self.assertEqual(t.round, 3)
             t.tick()
             now.return_value = 61
             t.tick()
-            tasks.start.assert_called_with(None, resume_only=True)
+            tasks.start.assert_called_with(None, resume_only=True, task_started=t.task_started)
             t.tick()
             host.frame.groups[500001] = (3, "1", "L")
             t.tick()
@@ -120,11 +166,12 @@ class TaskEditorTests(TestCase):
 
     def test_stop_during_interval_requests_pause_once(self):
         self.t.active = True
+        self.t.task_started = 123
         self.t.stopping = False
         tasks.start.side_effect = None
         self.t.stop()
         self.t.stop()
-        tasks.start.assert_called_once_with(None, pause_only=True)
+        tasks.start.assert_called_once_with(None, pause_only=True, task_started=123)
         self.assertTrue(self.t.stopping)
 
     def test_once_skips_consecutive_empty_items_and_late_worker_check(self):
@@ -154,7 +201,7 @@ class TaskEditorTests(TestCase):
             t.tick()
             self.assertEqual(tasks.start.call_args.kwargs["pet"], 500206)
             t.tick()
-            tasks.start.assert_called_with(None, pause_only=True, scheduled=True)
+            tasks.start.assert_called_with(None, pause_only=True, scheduled=True, task_started=t.task_started)
             t.tick()
             self.assertFalse(t.active)
             self.assertIn("已跳过 1 项", t.status.text())
@@ -163,6 +210,7 @@ class TaskEditorTests(TestCase):
         t = self.t
         self.host.nav = QWidget()
         t.active, t.stopping, t.phase, t.due = True, False, "waiting", 0
+        t.task_started = 123
         tasks.start.side_effect = None
         with (
             patch("tasks.win32api.GetAsyncKeyState", return_value=1),
@@ -172,8 +220,54 @@ class TaskEditorTests(TestCase):
             t.tick()
             t.tick()
         self.assertFalse(t.active)
-        tasks.start.assert_called_once_with(None, pause_only=True)
+        tasks.start.assert_called_once_with(None, pause_only=True, task_started=123)
         self.assertIn("已停止任务", t.status.text())
+
+    def test_unique_steps_and_family_scope(self):
+        t = self.t
+        other = self.host.book[101, book.FAMILY]
+        other[500001] = other[500518]
+        t.show_add()
+        self.assertFalse(hasattr(t, "mode"))
+        t.more.click()
+        self.assertEqual(t.items, [[100, book.FAMILY, 500001, None]])
+        t.search.setText("伶牙狼")
+        self.assertFalse(t.apply_button.isEnabled())
+        t.world.setCurrentIndex(t.world.findData(101))
+        self.assertEqual(t.pet.currentData(), 500001)
+        t.more.click()
+        for kind in (tasks.SCAN, tasks.CHESTS, tasks.SPECIAL):
+            idx = t.step_type.findData(kind)
+            t.step_type.setCurrentIndex(idx)
+            t.more.click()
+            self.assertFalse(t.step_type.model().item(idx).isEnabled())
+            t.step_type.setCurrentIndex(idx)
+            t.append()
+            self.assertEqual(sum(x[1] == kind for x in t.items), 1)
+        t.cancel_edit()
+        t.edit(0)
+        self.assertEqual(t.pet.currentData(), 500001)
+        t.world.setCurrentIndex(t.world.findData(101))
+        self.assertNotEqual(t.pet.currentData(), 500001)
+        t.cancel_edit()
+        t.edit(4)
+        self.assertTrue(t.apply_button.isEnabled())
+        t.world.setCurrentIndex(0)
+        t.append()
+        self.assertEqual(len(t.items), 5)
+        self.assertEqual(t.items[4][0], 0)
+
+    def test_legacy_steps_migrate_without_overwriting_until_save(self):
+        import json
+        old = [[100, book.NAME, 500092, "former"], [100, book.FAMILY, 500001, None],
+               [0, tasks.SCAN, 0, "daily"], [0, tasks.SCAN, 0, "follow"]]
+        raw = json.dumps([dict(name="old", repeat=False, interval=5, items=old)])
+        self.t.file.write_text(raw, "utf8")
+        editor = tasks.Tasks(self.host, self.t.file)
+        self.assertEqual(editor.items, [[100, book.FAMILY, 500001, None], old[2]])
+        self.assertEqual(self.t.file.read_text("utf8"), raw)
+        self.assertTrue(editor.save())
+        self.assertEqual(next(self.tmp.glob("tasks.*.bak")).read_text("utf8"), raw)
 
     def test_filter_both_catalogues_and_add_consecutively(self):
         t = self.t
@@ -187,12 +281,11 @@ class TaskEditorTests(TestCase):
         self.assertEqual(t.pet.currentData(), 500206)
         self.assertFalse(t.preview.pixmap().isNull())
         t.more.click()
-        self.assertEqual(t.items, [[100, book.NAME, 500206, None]])
+        self.assertEqual(t.items, [[100, book.FAMILY, 500206, None]])
         self.assertTrue(t.add_panel.isVisible())
         t.world.setCurrentIndex(1)
         t.search.setText("木兜兜")
-        self.assertEqual(t.pet.currentData(), 500516)
-        t.mode.setCurrentIndex(1)
+        self.assertEqual(t.pet.currentData(), 500518)
         self.assertEqual(t.pet.count(), 1)
         self.assertEqual(t.chosen.text(), "森浮浮族")
         t.apply_button.click()
@@ -200,6 +293,126 @@ class TaskEditorTests(TestCase):
         self.assertTrue(t.main.isVisible())
         self.assertFalse(t.empty.isVisible())
         self.assertTrue(any(not v.pixmap().isNull() for v in self.row(1).findChildren(QLabel)))
+
+    def test_special_legacy_world_and_shared_family(self):
+        import json
+        t = self.t
+        self.host.book[101, book.FAMILY][500001] = self.host.book[100, book.FAMILY][500001]
+        config = tasks.catch_rules.task_cards()
+        config["overrides"] = {"500001": 1000001, "500092": 1000001}
+        data = [dict(name="old", repeat=False, interval=5, items=[[101, tasks.SPECIAL, 0, config]])]
+        t.file.write_text(json.dumps(data), "utf8")
+        restored = tasks.Tasks(self.host, t.file)
+        self.assertEqual(restored.items, [[0, tasks.SPECIAL, 0, config]])
+        restored.edit(0)
+        self.assertTrue(restored.world.isHidden())
+        self.assertEqual(restored.cards.grid.rowCount(), 3)
+        self.assertEqual(restored.cards.config(), config)
+
+    def test_flawless_global_and_family_cards_round_trip(self):
+        rules = tasks.catch_rules
+        panel = tasks.TaskCards(self.t, {500001, 500518}, rules.task_cards())
+        panel.default.setCurrentIndex(panel.default.findData(rules.FLAWLESS))
+        local = panel.choices[500518]
+        local.setCurrentIndex(local.findData(rules.FLAWLESS))
+        config = panel.config()
+        self.assertEqual(config["card"], rules.FLAWLESS)
+        self.assertEqual(config["overrides"], {str(p): rules.FLAWLESS for p in (500516, 500517, 500518)})
+        restored = tasks.TaskCards(self.t, {500001, 500518}, config)
+        self.assertEqual(restored.default.currentData(), rules.FLAWLESS)
+        self.assertEqual(restored.choices[500518].currentData(), rules.FLAWLESS)
+        stock = {rules.FLAWLESS: 3, rules.RAINBOW: 9}
+        self.assertEqual(rules.StationRules(config).card_for_actor(500001, stock), rules.FLAWLESS)
+        config["card"] = rules.task_cards()["card"]
+        self.assertEqual(rules.StationRules(config).card_for_actor(500516, stock), rules.FLAWLESS)
+
+    def test_inline_cards_group_all_forms_and_keep_legacy_settings(self):
+        t = self.t
+        t.show_add()
+        t.world.setCurrentIndex(t.world.findData(101))
+        t.step_type.setCurrentIndex(t.step_type.findData(tasks.SPECIAL))
+        panel = t.cards
+        self.assertTrue(t.world.isHidden())
+        self.assertEqual(panel.grid.rowCount(), 3)
+        for choice in (panel.default, *panel.choices.values()):
+            self.assertGreaterEqual(choice.findData(tasks.catch_rules.FLAWLESS), 0)
+            self.assertEqual(choice.findData(tasks.catch_rules.RAINBOW), -1)
+        self.assertEqual([panel.grid.horizontalHeaderItem(i).text() for i in range(3)],
+                         ["奇波种族", "幻彩抓闪光", "种族用卡"])
+        for row, family in enumerate(panel.choices):
+            self.assertIs(panel.grid.cellWidget(row, 2), panel.choices[family])
+            self.assertIs(panel.grid.cellWidget(row, 1), panel.rainbow[family].parentWidget())
+        panel.rainbow[500518].click()
+        self.assertEqual(t.card_config["rainbow_families"], [500518])
+        self.assertFalse(panel.rainbow[500001].isChecked())
+        row = list(panel.choices).index(500518)
+        self.assertEqual(panel.grid.item(row, 0).text(), "森浮浮族")
+        panel.search.setText("木兜兜")
+        self.assertFalse(panel.grid.isRowHidden(row))
+        panel.search.setText("500516")
+        self.assertTrue(panel.grid.isRowHidden(row))
+        panel.choices[500518].setCurrentIndex(1)
+        config = panel.config()
+        self.assertEqual(set(config["overrides"]), {"500516", "500517", "500518"})
+        self.assertIn("1 个种族", tasks.card_summary(config))
+        config["overrides"].pop("500516")
+        legacy = tasks.TaskCards(t, {500518}, config)
+        self.assertEqual(legacy.config(), config)
+        legacy.choices[500518].setCurrentIndex(0)
+        self.assertFalse(legacy.config()["overrides"])
+
+    def test_mixed_schedule_inline_cards_and_dispatch(self):
+        t, host = self.t, self.host
+        host.ready_reason = lambda world, **kwargs: None
+        host.boss_settings = tasks.Policy()
+        host.frame = state = model.Frame(1, 100, 0, 0, 0, 1920, 1080, "play")
+        host.catalog = {p: e.spots[0] for p, e in host.book[100, book.NAME].items()}
+        t.name.setText("组合任务")
+        t.show_add()
+        t.step_type.setCurrentIndex(t.step_type.findData(tasks.CHESTS))
+        t.more.click()
+        t.step_type.setCurrentIndex(t.step_type.findData(tasks.SPECIAL))
+        self.assertTrue(t.apply_button.isEnabled())
+        panel = t.cards
+        self.assertFalse(panel.isWindow())
+        self.assertEqual(set(panel.choices), set(host.catalog) | {500518})
+        self.assertFalse(state.rarities)
+        self.assertTrue(all(c.currentData() is None for c in panel.choices.values()))
+        panel.default.setCurrentIndex(1)
+        panel.choices[500001].setCurrentIndex(1)
+        panel.auto.click()
+        self.assertFalse(panel.choices[500001].isEnabled())
+        self.assertTrue(panel.rainbow[500001].isEnabled())
+        panel.rainbow[500001].click()
+        panel.auto.click()
+        t.append()
+        t.show_add()
+        t.append()
+        self.assertTrue(t.save())
+        self.assertEqual(t.items[1][3]["overrides"], {"500001": 1000001, "500092": 1000001})
+        self.assertEqual(tasks.Tasks(host, t.file).items, t.items)
+        t.edit(1)
+        self.assertTrue(t.cards.rainbow[500001].isChecked())
+        self.assertFalse(t.cards.rainbow[500518].isChecked())
+        t.cancel_edit()
+        tasks.start.side_effect = None
+        with (
+            patch("tasks.win32api.GetAsyncKeyState", return_value=0),
+            patch("tasks.finished", return_value=True),
+            patch("tasks.win32process.GetExitCodeProcess", return_value=0),
+        ):
+            t.run()
+            self.assertEqual(tasks.start.call_args.kwargs["chest_route"], "scheduled")
+            t.tick()
+            payload = tasks.start.call_args.kwargs["special_task"]
+            self.assertEqual(payload["cards"], t.items[1][3])
+            self.assertEqual(set(payload["routes"]), {"100", "101"})
+            self.assertTrue(all(payload["routes"].values()))
+            t.tick()
+            self.assertEqual(tasks.start.call_args.kwargs["pet"], host.pet)
+            t.tick()
+            t.tick()
+            self.assertFalse(t.active)
 
     def test_save_requires_a_changed_complete_task(self):
         t = self.t
@@ -242,10 +455,9 @@ class TaskEditorTests(TestCase):
         self.assertEqual(t.route.currentData(), self.lib.selected)
         t.world.setCurrentIndex(1)
         t.cancel_edit()
-        self.assertEqual(t.items, [[100, 0, 500001, self.lib.selected]])
+        self.assertEqual(t.items, [[100, book.FAMILY, 500001, self.lib.selected]])
         t.edit(0)
         t.world.setCurrentIndex(1)
-        t.mode.setCurrentIndex(1)
         t.apply_button.click()
         self.assertEqual(t.items, [[101, book.FAMILY, 500518, None]])
         self.assertEqual(t.file.read_bytes(), original)
@@ -309,7 +521,7 @@ class TaskEditorTests(TestCase):
 
     def test_drag_arrows_and_delete_edit_only_this_draft(self):
         t = self.t
-        a, b, c = [100, 0, 500001, None], [100, 0, 500206, None], [101, 3, 500518, None]
+        a, b, c = [100, 3, 500001, None], [100, 3, 500206, None], [101, 3, 500518, None]
         t.items = [a, b, c]
         t.name.setText("路线")
         t.save()

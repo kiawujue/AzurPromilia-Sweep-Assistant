@@ -6,6 +6,7 @@ from collections import deque
 from dataclasses import replace
 
 import win32api
+import background
 import win32con as vk
 
 from aiming import active_attacker
@@ -516,11 +517,17 @@ class Travel:
         if not MOVE_DIRECTIONS.intersection(keys):
             self.walk_start = None
         for code in list(self.held - keys):
-            win32api.keybd_event(code, win32api.MapVirtualKey(code, 0), vk.KEYEVENTF_KEYUP, 0)
+            if background.enabled:
+                background.channel.key(code, False)
+            else:
+                win32api.keybd_event(code, win32api.MapVirtualKey(code, 0), vk.KEYEVENTF_KEYUP, 0)
             self.held.discard(code)
         for code in sorted(keys - self.held, key=lambda k: k == vk.VK_SHIFT):
             self.d.guard()
-            win32api.keybd_event(code, win32api.MapVirtualKey(code, 0), 0, 0)
+            if background.enabled:
+                background.channel.key(code, True)
+            else:
+                win32api.keybd_event(code, win32api.MapVirtualKey(code, 0), 0, 0)
             self.held.add(code)
 
     def hold(self, key, duration):
@@ -638,6 +645,11 @@ class Travel:
     def needs_battle(self, frame):
         if not frame.in_battle or frame.mount != 0:
             self.leaving_combat = False
+            return False
+        if getattr(self.d, "capture_only", False) is True:
+            # Keep following the route on foot until aggro clears. A new leg
+            # uses its own teleport, even when the previous catch drew aggro.
+            self.leaving_combat = True
             return False
         return not self.leaving_combat or active_attacker(frame, self.spot) is not None
 
@@ -1152,6 +1164,8 @@ class Travel:
 
     def route_plunge(self, f, bottom):
         """Brake, dismount once, tap attack in the air and suspend navigation until touchdown."""
+        if getattr(self.d, "capture_only", False) is True:
+            return None
         from boss_avoid import crosses
 
         def clear(v):

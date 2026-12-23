@@ -162,6 +162,8 @@ class Frame:
     group_start: int | None = None
     walk_enabled: bool | None = None
     mount_floor: bool | None = None
+    # Native HUD evidence is display-only, independent of route and capture state.
+    markers: dict[int, tuple[int, int, int] | None] = field(default_factory=dict)
 
     def refreshed_after(self, previous):
         """All slices must be newer than the action being checked."""
@@ -633,6 +635,14 @@ def parse(text):
             if len(xyz) != 3 or not all(map(isfinite, xyz)):
                 raise ValueError("出生坐标无效")
             f.born[int(v[0])] = xyz
+        elif tag == "MARKER" and len(v) in (2, 5):
+            world, obj, *detail = map(int, v)
+            if world == f.world and obj > 0:
+                f.markers.setdefault(obj, None)
+                if detail:
+                    gid, slot, code = detail
+                    if gid > 0 and slot >= 0 and 0 < code < len(RARITIES):
+                        f.markers[obj] = gid, slot, code
         elif tag == "RARITY":
             oid, gid, codes = v
             state = f.groups.get(int(oid))

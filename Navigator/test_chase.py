@@ -1156,7 +1156,7 @@ class ChaseTests(TestCase):
         self.b.acquire()
         self.b.watch = Mock()
         self.b.watch.sample.side_effect = lambda now: (
-            "red" if now > 0.03 and vk.VK_LSHIFT not in self.sim.down else None
+            "dodge" if now > 0.03 and vk.VK_LSHIFT not in self.sim.down else None
         )
 
         def dodge(key):

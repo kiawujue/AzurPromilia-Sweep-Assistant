@@ -1,6 +1,7 @@
 """Saved sweep queues. Waiting never creates an input worker."""
 
 import json
+from datetime import date
 from math import ceil
 from time import monotonic, strftime, time
 
@@ -26,6 +27,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+import background
+import catch_rules
 import route_book as book
 import sweep
 from boss_settings import Policy
@@ -34,9 +37,71 @@ from launch import CANCEL, LOG, finished, last_message, reset_log, start
 from model import DATA, WORLDS, located, nearest, same_site, target
 from path_library import Library
 from region_bosses import boss_for
+from catalogue_ui import rare_icon
+from task_cards import TaskCards
 from task_widgets import Queue, SavedTask, TargetGrid, avatar
-from theme import ComboBox, icon
-from tracker import EMPTY_SWEEP, SweepGroups
+from theme import STYLE, ComboBox, icon
+from tracker import EMPTY_SWEEP, SweepGroups, scan_nodes, scanned_nodes
+
+
+CHESTS = "chests"
+SPECIAL = "special"
+SCAN = "scan_maps"
+FREQUENCY = {"follow": "跟随任务类型", "daily": "每日一次"}
+TITLES = {CHESTS: "野生宝箱扫荡", SPECIAL: "特殊奇波捕捉", SCAN: "一键扫图"}
+STEP_ICONS = {CHESTS: "chest", SPECIAL: "star", SCAN: "map"}
+
+
+def valid_step(item):
+    if not isinstance(item, list) or len(item) != 4:
+        return False
+    world, mode, pet, arg = item
+    if mode == SCAN:
+        return world == pet == 0 and isinstance(arg, str) and arg in FREQUENCY
+    if mode == CHESTS:
+        return item == [0, CHESTS, 0, None]
+    if mode == SPECIAL:
+        return (world == 0 or world in WORLDS) and pet == 0 and catch_rules.valid_task_cards(arg)
+    return all(type(v) is int for v in item[:3]) and isinstance(arg, (str, type(None)))
+
+
+def family_of(pet):
+    return book.FORMS[pet]["chain"][-1] if pet in book.FORMS else pet
+
+
+def step_key(item):
+    world, mode, pet, _ = item
+    return mode if mode in TITLES else (world, family_of(pet))
+
+
+def normalize_steps(items):
+    """Migrate the picker without changing the original recording libraries."""
+    seen, result = set(), []
+    for item in items:
+        key = step_key(item)
+        if key in seen:
+            continue
+        seen.add(key)
+        if item[1] == SPECIAL:
+            item = [0, SPECIAL, 0, item[3]]
+        elif item[1] == book.NAME:
+            # Form-specific recordings belong to a separate route library.
+            item = [item[0], book.FAMILY, family_of(item[2]), None]
+        result.append(item)
+    return result
+
+
+def step_name(item):
+    return TITLES.get(item[1]) or "扫荡" + target_label(item[2], item[1])
+
+
+def card_summary(config):
+    count = len(set(config.get("rainbow_families", [])))
+    extra = f" · {count} 个种族幻彩抓闪光" if count else ""
+    if config["auto"]:
+        return "最高级常规卡" + (extra or " · 不使用幻彩")
+    families = {book.FORMS[int(p)]["chain"][-1] for p in config["overrides"]}
+    return f"全局用卡 · {catch_rules.NAMES[config['card']]}   /   {len(families)} 个种族单独设置{extra}"
 
 
 def library(world, mode, pet):
@@ -103,6 +168,37 @@ def resolve_task(app, item):
     }
 
 
+def capture_routes(host, world, items):
+    """Freeze existing paths only. The worker chooses live stations after loading the map."""
+    routes = []
+    seen = set()
+
+    def add(item):
+        key = tuple(item)
+        if key not in seen:
+            seen.add(key)
+            routes.append(resolve_task(host, item))
+
+    for item in items:
+        if item[0] == world and item[1] not in TITLES:
+            add(item)
+    for mode in (book.NAME, book.FAMILY):
+        for pet, entry in host.book[world, mode].items():
+            if not entry.legs:
+                continue
+            selected = library(world, mode, pet).selected
+            if selected:
+                try:
+                    add([world, mode, pet, selected])
+                except (ValueError, KeyError, IndexError):
+                    # A saved recording may reference an obsolete composition.
+                    pass
+            add([world, mode, pet, None])
+    if not routes:
+        raise ValueError(f"{WORLDS[world]}没有可用的图鉴路径")
+    return routes
+
+
 def route_empty(host, lines, pet, policy, shared=()):
     frame = getattr(host, "frame", None)
     if not frame or not lines:
@@ -125,7 +221,7 @@ def shared_targets(host, items, index, args):
     stops = [target(line, host.catalog) for line in args["sweep"]]
     extra = set()
     for i, item in enumerate(items):
-        if i == index or item[0] != w:
+        if i == index or item[0] != w or item[1] in TITLES:
             continue
         try:
             planned = resolve_task(host, item)
@@ -306,7 +402,7 @@ class Tasks(QWidget):
         self.editing = None
         self.selected_routes = {}
         self.route_error = ""
-        self.setStyleSheet(STYLES)
+        self.setStyleSheet(STYLES if host.styleSheet() else STYLE + STYLES)
         outer = column(self, gap=0)
         body = row(outer, 12)
         self.left = QFrame()
@@ -353,12 +449,7 @@ class Tasks(QWidget):
                     or type(t["repeat"]) != bool
                     or type(t["interval"]) != int
                     or not isinstance(t["items"], list)
-                    or any(
-                        len(x) != 4
-                        or not all(type(v) == int for v in x[:3])
-                        or not isinstance(x[3], (str, type(None)))
-                        for x in t["items"]
-                    )
+                    or not all(valid_step(x) for x in t["items"])
                     for t in data
                 ):
                     raise ValueError("格式错误")
@@ -418,7 +509,7 @@ class Tasks(QWidget):
         self.count = label("", "taskCount")
         tools.addWidget(self.count)
         tools.addStretch()
-        self.add_button = button(tools, "添加扫荡", self.show_add, "plus")
+        self.add_button = button(tools, "添加任务", self.show_add, "plus")
         self.contents = QWidget()
         main.addWidget(self.contents, 1)
         content = column(self.contents)
@@ -441,12 +532,12 @@ class Tasks(QWidget):
         art.setAlignment(Qt.AlignCenter)
         art.setPixmap(avatar(500518, book.FAMILY))
         empty.addWidget(art)
-        title = label("添加第一项扫荡", "taskTitle")
+        title = label("添加第一项任务", "taskTitle")
         title.setAlignment(Qt.AlignCenter)
         empty.addWidget(title)
         b = row(empty)
         b.addStretch()
-        button(b, "选择奇波", self.show_add, "plus", "taskMain")
+        button(b, "添加任务", self.show_add, "plus", "taskMain")
         b.addStretch()
         empty.addStretch()
         self.collapsed = QWidget()
@@ -467,6 +558,13 @@ class Tasks(QWidget):
         head = row(layout)
         self.heading = label("", "taskHead")
         head.addWidget(self.heading)
+        self.step_type = Choice()
+        self.step_type.setAccessibleName("任务类型")
+        self.step_type.setMinimumWidth(172)
+        self.step_type.addItem(icon("book"), "奇波扫荡", "sweep")
+        for kind, name in TITLES.items():
+            self.step_type.addItem(icon(STEP_ICONS[kind]), name, kind)
+        head.addWidget(self.step_type)
         self.matches = label("", "taskCount")
         head.addWidget(self.matches)
         head.addStretch()
@@ -479,19 +577,15 @@ class Tasks(QWidget):
         self.world.setAccessibleName("区域")
         for k, v in WORLDS.items():
             self.world.addItem(icon("map"), v, k)
-        self.mode = Choice()
-        self.mode.addItem(icon("book"), "按名称", book.NAME)
-        self.mode.addItem(icon("team"), "按种族", book.FAMILY)
-        self.mode.setAccessibleName("选择方式")
         self.search = QLineEdit()
         self.search.setClearButtonEnabled(True)
         self.find_target = QShortcut(QKeySequence.Find, self.add_panel)
         self.find_target.activated.connect(self.search.setFocus)
         self.find_target.activated.connect(self.search.selectAll)
         self.search.setToolTip("输入名称或进化形态筛选，按回车确认选择  ·  Ctrl+F")
-        self.search.setPlaceholderText("搜索奇波名称、种族或进化形态")
+        self.search.setPlaceholderText("搜索种族或进化形态")
         self.search.addAction(icon("search"), QLineEdit.LeadingPosition)
-        for obj, weight in [(self.world, 5), (self.mode, 4), (self.search, 12)]:
+        for obj, weight in [(self.world, 5), (self.search, 12)]:
             obj.setFixedHeight(37)
             filters.addWidget(obj, weight)
         self.pet = TargetGrid()
@@ -500,7 +594,32 @@ class Tasks(QWidget):
         self.no_match = label("未找到匹配的奇波，换个名称或区域试试")
         self.no_match.setAlignment(Qt.AlignCenter)
         layout.addWidget(self.no_match, 1)
-        summary = QFrame()
+        self.other = QFrame()
+        self.other.setObjectName("taskFoot")
+        layout.addWidget(self.other, 1)
+        info = column(self.other, 22, 14)
+        info.addStretch()
+        self.other_icon = QLabel()
+        self.other_icon.setAlignment(Qt.AlignCenter)
+        info.addWidget(self.other_icon)
+        self.other_title = label("", "taskHead")
+        self.other_note = label("")
+        self.other_note.setWordWrap(True)
+        for widget in (self.other_title, self.other_note):
+            widget.setAlignment(Qt.AlignCenter)
+            info.addWidget(widget)
+        self.frequency = Choice()
+        self.frequency.setAccessibleName("扫图频率")
+        for value, title in FREQUENCY.items():
+            self.frequency.addItem(title, value)
+        self.frequency.setMinimumWidth(200)
+        info.addWidget(self.frequency, 0, Qt.AlignCenter)
+        info.addStretch()
+        self.cards_area = QFrame()
+        self.cards_layout = column(self.cards_area, 0)
+        layout.addWidget(self.cards_area, 1)
+        self.cards = None
+        summary = self.summary = QFrame()
         summary.setObjectName("taskFoot")
         layout.addWidget(summary)
         selected = QHBoxLayout(summary)
@@ -526,14 +645,64 @@ class Tasks(QWidget):
         self.notice.setWordWrap(True)
         actions.addWidget(self.notice, 1)
         self.more = button(actions, "添加并继续", lambda: self.append(again=True), "plus")
-        self.apply_button = button(actions, "添加扫荡", self.append, "check", "taskMain")
+        self.apply_button = button(actions, "添加任务", self.append, "check", "taskMain")
+        self.card_config = catch_rules.task_cards()
+        self.frequency.currentIndexChanged.connect(self.describe)
+        self.step_type.currentIndexChanged.connect(self.change_step)
         self.search.textChanged.connect(self.targets)
         self.search.returnPressed.connect(self.append)
-        self.mode.currentIndexChanged.connect(self.targets)
-        self.world.currentIndexChanged.connect(self.targets)
+        self.world.currentIndexChanged.connect(self.change_step)
         self.pet.currentRowChanged.connect(self.routes)
         self.pet.itemActivated.connect(lambda item: self.append())
         self.route.currentIndexChanged.connect(self.describe)
+
+    def change_step(self, *, preferred=None):
+        kind = self.step_type.currentData()
+        sweep_step = kind == "sweep"
+        for widget in (self.search, self.summary, self.matches):
+            widget.setVisible(sweep_step)
+        self.find_target.setEnabled(sweep_step)
+        self.world.setVisible(sweep_step)
+        self.other.setVisible(kind in (CHESTS, SCAN))
+        self.frequency.setVisible(kind == SCAN)
+        self.cards_area.setVisible(kind == SPECIAL)
+        if sweep_step:
+            self.targets(preferred=preferred)
+            return
+        self.pet.hide()
+        self.no_match.hide()
+        if kind == SCAN:
+            self.other_icon.setPixmap(icon("map", "#2462ce", 32).pixmap(32, 32))
+            self.other_title.setText(TITLES[kind])
+            self.other_note.setText(
+                "从当前地图开始，依次传送到两张地图的星脉节点、简易节点和 BOSS 传送点。\n每站刷新图鉴后立即前往下一站。"
+            )
+        elif kind == CHESTS:
+            self.other_icon.setPixmap(icon("chest", "#2462ce", 32).pixmap(32, 32))
+            self.other_title.setText(TITLES[kind])
+            self.other_note.setText(
+                "从角色所在地图开始，依次扫荡两张地图的野生宝箱。\n沿用宝箱页的路径设置，跳过当天已领取的宝箱。"
+            )
+        else:
+            self.show_cards()
+        self.describe()
+
+    def show_cards(self):
+        if self.cards is not None:
+            self.cards_layout.removeWidget(self.cards)
+            self.cards.hide()
+            self.cards.deleteLater()
+        families = {family for world in WORLDS for family in self.host.book[world, book.FAMILY]}
+        # Include alternate rolls and merge shared evolution chains across maps.
+        families.update(spot.chain[-1] for spot in getattr(self.host, "catalog", {}).values()
+                        if spot.world in WORLDS)
+        self.cards = TaskCards(self.cards_area, families, self.card_config)
+        self.cards_layout.addWidget(self.cards)
+        self.cards.changed.connect(self.update_cards)
+
+    def update_cards(self):
+        self.card_config = self.cards.config()
+        self.describe()
 
     def change_kind(self, i):
         self.interval.setEnabled(i == 1)
@@ -551,7 +720,9 @@ class Tasks(QWidget):
     def save_error(self):
         name = self.name.text().strip()
         if not name or not self.items:
-            return "请填写名称并添加扫荡内容。"
+            return "请填写名称并添加任务内容。"
+        if len({step_key(item) for item in self.items}) != len(self.items):
+            return "任务中有重复项，请移除后再保存。"
         if any(i != self.index and t["name"] == name for i, t in enumerate(self.data)):
             return "任务名称重复"
         return ""
@@ -614,7 +785,7 @@ class Tasks(QWidget):
             self.list.setCurrentRow(i)
         self.delete_button.setEnabled(i >= 0)
         t = self.data[i] if i >= 0 else {"name": "", "repeat": False, "interval": 60, "items": []}
-        self.items = t["items"].copy()
+        self.items = normalize_steps(t["items"])
         self.name.setText(t["name"])
         self.kind.setCurrentIndex(int(t["repeat"]))
         self.interval.setValue(t["interval"])
@@ -623,7 +794,11 @@ class Tasks(QWidget):
         self.contents.show()
         self.render()
         self.dirty()
-        self.status.setText("拖动调整顺序，双击可编辑" if self.items else "保存后可在左侧切换任务")
+        if self.items != t["items"]:
+            self.status.setText("已更新旧任务设置，重复项保留首项。保存时备份旧配置。")
+            self.save_button.setEnabled(not self.save_error())
+        else:
+            self.status.setText("拖动调整顺序，双击可编辑" if self.items else "保存后可在左侧切换任务")
 
     def toggle(self):
         self.contents.setVisible(self.contents.isHidden())
@@ -651,9 +826,9 @@ class Tasks(QWidget):
 
     def render_step(self, i, item):
         w, m, p, key = item
-        title = target_label(p, m)
+        title = step_name(item)
         entry = QListWidgetItem()
-        entry.setData(Qt.AccessibleTextRole, f"扫荡{title}")
+        entry.setData(Qt.AccessibleTextRole, title)
         entry.setSizeHint(QSize(0, 78))
         self.steps.addItem(entry)
         widget = QWidget()
@@ -666,27 +841,38 @@ class Tasks(QWidget):
         layout.addWidget(grip)
         layout.addWidget(label(f"{i + 1:02}", "taskIndex"))
         image = label("")
-        if p in book.FORMS:
+        if m in TITLES:
+            image.setAlignment(Qt.AlignCenter)
+            image.setPixmap(rare_icon() if m == SPECIAL else icon(STEP_ICONS[m], "#2462ce", 32).pixmap(32, 32))
+        elif p in book.FORMS:
             image.setPixmap(avatar(p, m))
         image.setFixedSize(80, 58)
         layout.addWidget(image)
         titlebox = QVBoxLayout()
         titlebox.setSpacing(4)
         titlebox.setAlignment(Qt.AlignVCenter)
-        titlebox.addWidget(label("扫荡" + title, "taskTitle"))
+        titlebox.addWidget(label(title, "taskTitle"))
         line = row(titlebox, 4)
         line.addWidget(mark("pin", size=14))
-        line.addWidget(label(WORLDS.get(w, "未知区域")))
+        line.addWidget(label("全部地图" if m == SPECIAL else "两张地图" if m in (CHESTS, SCAN) else WORLDS.get(w, "未知区域")))
         line.addStretch()
         layout.addLayout(titlebox, 4)
-        choice = Choice()
-        choice.setObjectName("rowRoute")
-        choice.setAccessibleName(f"第 {i + 1} 项的扫荡路径")
-        route_choices(choice, item[:3], key)
-        choice.setMinimumWidth(135)
-        choice.setMaximumWidth(316)
-        choice.activated.connect(lambda: self.set_route(i, choice))
-        layout.addWidget(choice, 5)
+        if m in TITLES:
+            detail = label(
+                FREQUENCY[key] if m == SCAN else
+                card_summary(key) if m == SPECIAL else "沿用宝箱路径 · 跳过已领取"
+            )
+            detail.setWordWrap(True)
+            layout.addWidget(detail, 5)
+        else:
+            choice = Choice()
+            choice.setObjectName("rowRoute")
+            choice.setAccessibleName(f"第 {i + 1} 项的扫荡路径")
+            route_choices(choice, item[:3], key)
+            choice.setMinimumWidth(135)
+            choice.setMaximumWidth(316)
+            choice.activated.connect(lambda: self.set_route(i, choice))
+            layout.addWidget(choice, 5)
         layout.addSpacing(4)
         button(layout, "编辑", lambda: self.edit(i), "edit", "taskCompact")
         up = button(layout, "", lambda: self.reorder(i, i - 1), "up", "taskIcon", "上移")
@@ -719,27 +905,40 @@ class Tasks(QWidget):
         if 0 <= index < len(self.items):
             self.open_picker(index)
 
+    def refresh_types(self):
+        self.taken = {step_key(item) for i, item in enumerate(self.items) if i != self.editing}
+        for kind in TITLES:
+            option = self.step_type.model().item(self.step_type.findData(kind))
+            option.setEnabled(kind not in self.taken)
+            option.setToolTip("本任务已添加，可在列表中编辑" if kind in self.taken else "")
+
     def open_picker(self, index):
         self.editing = index
+        self.refresh_types()
         self.contents.show()
         self.caption()
         editing = index is not None
         if editing:
             world, mode, pet, key = self.items[index]
         else:
-            world, mode, pet, key = self.host.world, self.host.mode, self.host.pet, None
+            world, mode, pet, key = self.host.world, book.FAMILY, family_of(self.host.pet), None
         self.more.setVisible(not editing)
-        self.heading.setText(f"编辑第 {index + 1} 项扫荡" if editing else "选择扫荡目标")
-        self.apply_button.setText("完成编辑" if editing else "添加扫荡")
+        self.heading.setText(f"编辑第 {index + 1} 项" if editing else "添加任务")
+        self.apply_button.setText("完成编辑" if editing else "添加任务")
+        with QSignalBlocker(self.frequency):
+            self.frequency.setCurrentIndex(self.frequency.findData(key if mode == SCAN else "follow"))
+        self.card_config = key if mode == SPECIAL else catch_rules.task_cards()
+        with QSignalBlocker(self.step_type):
+            self.step_type.setCurrentIndex(max(0, self.step_type.findData(mode)))
         self.pages.setCurrentWidget(self.add_panel)
         self.left.setEnabled(False)
-        with QSignalBlocker(self.world), QSignalBlocker(self.mode), QSignalBlocker(self.search):
+        with QSignalBlocker(self.world), QSignalBlocker(self.search):
             self.world.setCurrentIndex(max(0, self.world.findData(world)))
-            self.mode.setCurrentIndex(max(0, self.mode.findData(mode)))
             self.search.clear()
-        self.selected_routes = {(world, mode, pet): key}
-        self.targets(preferred=pet)
-        self.search.setFocus()
+        self.selected_routes = {} if mode in TITLES else {(world, mode, pet): key}
+        self.change_step(preferred=pet)
+        if mode not in TITLES:
+            self.search.setFocus()
 
     def cancel_edit(self):
         self.editing = None
@@ -747,7 +946,7 @@ class Tasks(QWidget):
         self.left.setEnabled(not self.active)
 
     def targets(self, *, preferred=None):
-        world, mode = self.world.currentData(), self.mode.currentData()
+        world, mode = self.world.currentData(), book.FAMILY
         entries = self.host.book.get((world, mode), {})
         if preferred is None:
             previous = self.pet.currentData()
@@ -761,6 +960,8 @@ class Tasks(QWidget):
         query = self.search.text().strip().casefold()
         results = []
         for p in entries:
+            if (world, p) in self.taken:
+                continue
             form = book.FORMS[p]
             chain = form["chain"]
             title = book.title(p, mode)
@@ -787,7 +988,9 @@ class Tasks(QWidget):
                 self.pet.scrollToItem(self.pet.currentItem())
                 if selected == 0:
                     self.pet.scrollToTop()
-        self.matches.setText(f"{len(results)} 个")
+        self.no_match.setText("没有可添加的种族，已添加的种族可在任务列表中编辑。"
+                              if not query else "没有匹配的可选种族，已添加的种族不会重复显示。")
+        self.matches.setText(f"{len(results)} 个种族")
         self.pet.setVisible(bool(results))
         self.no_match.setVisible(not results)
         self.routes()
@@ -795,7 +998,7 @@ class Tasks(QWidget):
     def routes(self):
         if self.pages.currentWidget() is not self.add_panel and not self.pet.count():
             return
-        target = (self.world.currentData(), self.mode.currentData(), self.pet.currentData())
+        target = (self.world.currentData(), book.FAMILY, self.pet.currentData())
         if not target[-1]:
             self.preview.clear()
             self.chosen.setText("未选择奇波")
@@ -811,7 +1014,33 @@ class Tasks(QWidget):
         self.describe()
 
     def describe(self):
-        item = [c.currentData() for c in (self.world, self.mode, self.pet, self.route)]
+        kind = self.step_type.currentData()
+        key = kind if kind in TITLES else (self.world.currentData(), self.pet.currentData())
+        if key in getattr(self, "taken", set()):
+            self.notice.setText("本任务已添加该项，请在列表中编辑。")
+            self.notice.setStyleSheet("color:#b04c38")
+            self.apply_button.setEnabled(False)
+            self.more.setEnabled(False)
+            return
+        if kind in TITLES:
+            if kind == SCAN:
+                note = ("跳过今天已扫过的传送点和 BOSS 点，包含跟随任务类型的扫图记录。午夜重置。"
+                        if self.frequency.currentData() == "daily" else "每轮执行一次扫图")
+            elif kind == CHESTS:
+                note = "两图宝箱今日已领完时自动跳过"
+            else:
+                if not catch_rules.valid_task_cards(self.card_config):
+                    self.notice.setText("请重新选择全局用卡")
+                    self.apply_button.setEnabled(False)
+                    self.more.setEnabled(False)
+                    return
+                note = card_summary(self.card_config)
+            self.notice.setText(note)
+            self.notice.setStyleSheet("color:#58728e")
+            self.apply_button.setEnabled(True)
+            self.more.setEnabled(True)
+            return
+        item = [self.world.currentData(), book.FAMILY, self.pet.currentData(), self.route.currentData()]
         valid = False
         if item[2] is None:
             note = ""
@@ -835,7 +1064,18 @@ class Tasks(QWidget):
         self.describe()
         if not self.apply_button.isEnabled():
             return
-        item = [c.currentData() for c in (self.world, self.mode, self.pet, self.route)]
+        kind = self.step_type.currentData()
+        if kind == SCAN:
+            item = [0, SCAN, 0, self.frequency.currentData()]
+        elif kind == CHESTS:
+            item = [0, kind, 0, None]
+        elif kind == SPECIAL:
+            item = [0, kind, 0, self.card_config]
+        else:
+            item = [self.world.currentData(), book.FAMILY, self.pet.currentData(), self.route.currentData()]
+        if any(step_key(old) == step_key(item) for i, old in enumerate(self.items) if i != self.editing):
+            self.notice.setText("本任务已添加该项，请在列表中编辑。")
+            return
         if self.editing is None:
             i = len(self.items)
             self.items.append(item)
@@ -845,9 +1085,14 @@ class Tasks(QWidget):
         self.render(i)
         self.dirty()
         if again:
-            self.search.clear()
+            self.refresh_types()
+            with QSignalBlocker(self.search):
+                self.search.clear()
+            with QSignalBlocker(self.step_type):
+                self.step_type.setCurrentIndex(0)
+            self.change_step()
             self.search.setFocus()
-            self.notice.setText(f"已加入{book.title(item[2], item[1])} · 共 {len(self.items)} 项")
+            self.notice.setText(f"已加入{step_name(item)} · 共 {len(self.items)} 项")
         else:
             self.cancel_edit()
             self.steps.setFocus()
@@ -894,6 +1139,14 @@ class Tasks(QWidget):
             return False
         if self.draft() == self.original:
             return True
+        if self.index >= 0 and normalize_steps(self.original["items"]) != self.original["items"]:
+            try:
+                backup = self.file.with_suffix(f".{strftime('%Y%m%d-%H%M%S')}.bak")
+                with backup.open("xb") as out:
+                    out.write(self.file.read_bytes())
+            except OSError as exc:
+                self.status.setText(f"旧任务备份失败 · {exc}")
+                return False
         data = self.data.copy()
         i = self.index if self.index >= 0 else len(data)
         data[i : i + 1] = [self.draft()]
@@ -935,11 +1188,11 @@ class Tasks(QWidget):
         self.due = 0
         self.phase = "sweep"
         self.stopping = False
-        win32api.GetAsyncKeyState(win32con.VK_ESCAPE)
+        win32api.GetAsyncKeyState(win32con.VK_F5 if background.enabled else win32con.VK_ESCAPE)
         self.tick()
 
     def show_running(self, on):
-        self.run_button.setText("停止任务 · Esc" if on else "启动任务")
+        self.run_button.setText(f"停止任务 · {background.shortcut()}" if on else "启动任务")
         self.run_button.setIcon(icon("stop" if on else "play", "#ffffff", 16))
         self.run_button.setToolTip("停止任务" if on else "保存并启动当前任务")
         self.run_button.setObjectName("taskStop" if on else "taskMain")
@@ -1007,10 +1260,21 @@ class Tasks(QWidget):
         finally:
             self.launching = False
 
-    def next_item(self, *, empty=False):
+    def done_today(self, item):
+        if item[1] == CHESTS:
+            from chests import Daily
+
+            return Daily(self.file.parent / "routes" / "chests").finished()
+        if item[1] == SCAN and item[3] == "daily":
+            path = self.file.with_name("map-scan-daily.json")
+            return scan_nodes() <= scanned_nodes(path, date.today().isoformat())
+        return False
+
+    def next_item(self, *, empty=False, daily=False):
         if empty:
             item = self.items[self.pos]
-            message = f"第 {self.round} 轮 · {book.title(item[2], item[1])} 已无可扫荡点位"
+            reason = "今日已完成" if daily else "已无可执行点位"
+            message = f"第 {self.round} 轮 · {step_name(item)} {reason}"
             self.record_event(message)
             self.run_message.emit("跳过", message)
         self.skipped += int(empty)
@@ -1020,7 +1284,7 @@ class Tasks(QWidget):
         if not self.kind.currentIndex():
             status = "剩余子路径均已扫荡完成" if empty else "任务完成"
             self.completion_text = (
-                f"{status} · 已执行 {self.pos - self.skipped} 项扫荡 · 已跳过 {self.skipped} 项"
+                f"{status} · 已执行 {self.pos - self.skipped} 项任务 · 已跳过 {self.skipped} 项"
             )
             if self.dispatched:
                 self.menu_worker("finishing")
@@ -1035,7 +1299,7 @@ class Tasks(QWidget):
         if not self.active:
             return
         # The worker owns Esc during a sweep, including its own map navigation.
-        if self.worker is None and win32api.GetAsyncKeyState(win32con.VK_ESCAPE) & 0x8001:
+        if self.worker is None and background.stop_pressed():
             self.stop()
         if not self.active:
             return
@@ -1048,7 +1312,7 @@ class Tasks(QWidget):
             self.worker_finished.emit()
             self.worker.Close()
             self.worker = None
-            win32api.GetAsyncKeyState(win32con.VK_ESCAPE)
+            background.reset_shortcut()
             empty = self.phase == "sweep" and code == EMPTY_SWEEP
             if self.stopping or (code and not empty):
                 reason = last_message().split("  ·  ", 1)[-1] or "扫荡未完成"
@@ -1076,9 +1340,17 @@ class Tasks(QWidget):
         if self.phase == "waiting":
             left = self.due - monotonic()
             if left <= 0:
+                try:
+                    if all(self.done_today(item) for item in self.items):
+                        self.due = monotonic() + self.interval.value()
+                        self.status.setText("今日任务均已完成，保持暂停，等待下一轮检查")
+                        return
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    self.finish(f"无法读取每日任务记录 · {exc}")
+                    return
                 self.menu_worker("resuming")
             else:
-                self.status.setText(f"游戏已暂停 · 距第 {self.round} 轮还有 {ceil(left)} 秒 · Esc 停止")
+                self.status.setText(f"游戏已暂停 · 距第 {self.round} 轮还有 {ceil(left)} 秒 · {background.shortcut()} 停止")
             return
         if self.phase == "refresh":
             f = self.host.frame
@@ -1093,6 +1365,13 @@ class Tasks(QWidget):
             while True:
                 item = self.items[self.pos]
                 self.steps.setCurrentRow(self.pos)
+                if self.done_today(item):
+                    self.next_item(empty=True, daily=True)
+                    if not self.active or self.worker is not None:
+                        return
+                    continue
+                if item[1] in TITLES:
+                    break
                 args = resolve_task(self.host, item)
                 args["shared"] = shared_targets(self.host, self.items, self.pos, args)
                 if not task_empty(self.host, args):
@@ -1103,16 +1382,35 @@ class Tasks(QWidget):
             if self.host.frame and self.host.frame.top_page == "pageMainMenu":
                 self.menu_worker("resuming")
                 return
-            if reason := self.host.ready_reason(item[0]):
+            world, mode, _, config = item
+            if mode in TITLES:
+                world = self.host.frame.world if self.host.frame else self.host.world
+            if mode in (SPECIAL, SCAN):
+                reason = self.host.ready_reason(world, test_path=True)
+            else:
+                reason = self.host.ready_reason(world)
+            if reason:
                 raise ValueError(reason)
-            if item[0] != self.host.world:
-                self.host.choose_world(item[0])
+            if world != self.host.world:
+                self.host.choose_world(world)
+            if mode == SPECIAL:
+                args = {"special_task": {
+                    "cards": config,
+                    "markers": {str(w): view.markers for w, view in
+                                getattr(getattr(self.host, "kibo", None), "display", {}).items() if view},
+                    "routes": {str(w): capture_routes(self.host, w, self.items) for w in WORLDS},
+                }}
+            elif mode == SCAN:
+                args = {"scan_maps": True, "daily_scan": config == "daily"}
+            elif mode == CHESTS:
+                args = {"chest_route": "scheduled", "avoid_boss": self.host.boss_settings.avoid}
+            first = None if mode in TITLES else args["sweep"][0]
             self.launching = True
             try:
-                message = f"第 {self.round} 轮 · {self.pos + 1}/{len(self.items)} · 扫荡{book.title(item[2], item[1])}"
+                message = f"第 {self.round} 轮 · {self.pos + 1}/{len(self.items)} · {step_name(item)}"
                 self.record_event(message)
                 self.run_message.emit("进度", message)
-                self.worker = start(args["sweep"][0], scheduled=True, task_started=self.task_started, **args)
+                self.worker = start(first, scheduled=True, task_started=self.task_started, **args)
                 self.worker_started.emit()
                 self.dispatched = True
             finally:
@@ -1125,9 +1423,7 @@ class Tasks(QWidget):
                 self.form.setEnabled(False)
                 self.stop()
                 return
-            self.status.setText(
-                f"第 {self.round} 轮   ·   {self.pos + 1}/{len(self.items)}   ·   扫荡{book.title(item[2], item[1])}"
-            )
+            self.status.setText(message)
         except (
             ValueError,
             KeyError,

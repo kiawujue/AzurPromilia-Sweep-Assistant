@@ -1,6 +1,8 @@
 """Per-map chest recordings and system route geometry."""
 
 import json
+from copy import deepcopy
+from datetime import datetime
 from itertools import pairwise
 from math import hypot, isfinite
 from types import SimpleNamespace
@@ -58,7 +60,7 @@ def document(world, book, chart):
             raise ValueError("当前地图没有可导出的默认路径")
         # Preserve control handles and heights, without the player's daily history.
         data = {"legs": []}
-        for spot, edge in zip(chart.route, chart.shape.edges, strict=True):
+        for spot, edge in zip(chart.route, chart.shape.execution_edges(), strict=True):
             node = chart.transfers.get(spot.line)
             data["legs"].append({
                 "id": spot.line, "box": [spot.x, spot.y, spot.z],
@@ -74,6 +76,7 @@ def _snapshot(data, active, nodes, world):
     if not isinstance(data["legs"], list) or not 1 <= len(data["legs"]) <= 1000:
         raise ValueError
     total = 0
+    matches = match_stops(((r["id"], *r["box"]) for r in data["legs"]), active)
     for row in data["legs"]:
         ident, node = row["id"], row["node"]
         if type(ident) is not int or ident <= 0 or ident in seen:
@@ -94,6 +97,7 @@ def _snapshot(data, active, nodes, world):
         x, y, z = row["box"]
         if not all(isfinite(v) for v in (x, y, z)) or hypot(x-knots[-1].x, z-knots[-1].z) > 8.1:
             raise ValueError
+        ident = matches.get(ident, ident)
         box = active.get(ident)
         if box is None:
             continue
@@ -160,10 +164,11 @@ def recorded(book, active, nodes):
             raise ValueError
         legs = []
         start = 0
+        matches = match_stops(((k, *xyz) for k, xyz in zip(data["lines"], data["boxes"])), active)
         for line, xyz, a, b in zip(data["lines"], data["boxes"], cuts[:-1], cuts[1:], strict=True):
             if not 0 <= a < b < len(pts):
                 raise ValueError
-            box = active.get(line)
+            box = active.get(matches.get(line, line))
             if box is None:
                 continue
             if (
@@ -187,39 +192,199 @@ def recorded(book, active, nodes):
 
 
 def save_geometry(shape):
-    # Curve keys include the preceding stop (or warp). Save that topology
-    # atomically with the handles, so moving the player cannot orphan edits.
-    stops, transfers = shape.source
-    if any(shape.changed(edge) for edge in shape.edges):
-        p = shape.start
-        shape.data["chest_layout"] = {
-            "start": [p.x, p.y, p.z] if p is not None else None,
-            "stops": [
-                [s.line, s.x, s.y, s.z, transfers[s.line].id if s.line in transfers else None]
-                for s in stops
-            ],
+    if getattr(shape, "editing_old", False):
+        shape.validate()
+        data = json.loads(shape.file.read_text("utf8"))
+        edges = {
+            shape.fallback_ids[edge.key]: [k.geometry() for k in edge.knots]
+            for edge in shape.edges
         }
-    else:
-        shape.data.pop("chest_layout", None)
+        data.setdefault("chest_versions", []).append({
+            "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "points": sorted(shape.spawn_set),
+            "edges": edges,
+        })
+        sharing.write_json(shape.file, data)
+        shape.saved_geometry = shape.geometry()
+        return
+    stops, transfers = shape.source
+    p = shape.start
+    layout = {
+        "start": [p.x, p.y, p.z] if p is not None else None,
+        "stops": [
+            [s.line, s.x, s.y, s.z, transfers[s.line].id if s.line in transfers else None]
+            for s in stops
+        ],
+    }
+    # Keep the original layouts, never the subset rebound to today's live IDs.
+    history = []
+    if shape.file.is_file():
+        original = json.loads(shape.file.read_text("utf8"))
+        history = layouts(original, shape.world)
+        shape.data["chest_versions"] = original.get("chest_versions", [])
+    def signature(data):
+        return [row[1:] for row in data["stops"]]
+    shape.data["chest_history"] = [
+        h for h in history if signature(h["chest_layout"]) != signature(layout)
+    ]
+    shape.data["chest_layout"] = layout
     shape.save()
+
+
+def layouts(data, world):
+    """Oldest first. Recover orphaned pre-migration edges from confirmed pickup XYZs."""
+    history = list(data.get("chest_history", []))
+    layout = data.get("chest_layout")
+    if not layout:
+        return history
+    current = {k: v for k, v in data.items() if k not in ("chest_history", "chest_versions")}
+    ids = {s[0] for s in layout["stops"]}
+    orphan = {k: v for k, v in data.get("curves", {}).items() if int(k.split("-")[1]) not in ids}
+    if orphan:
+        positions = {}
+        for path in sorted((DATA / "routes" / "chests").glob("????-??-??.json")):
+            try:
+                for w, ident, _, x, y, z in json.loads(path.read_text("utf8")):
+                    if w == world:
+                        positions[ident] = [ident, x, y, z, None]
+            except (OSError, TypeError, ValueError):
+                continue
+        old = {}
+        for key in orphan:
+            origin, end = key.split("-")
+            target = int(end)
+            if target not in positions:
+                continue
+            if origin.startswith("n"):
+                positions[target][-1] = int(origin[1:])
+            elif int(origin[1:]) in positions:
+                source = int(origin[1:])
+                old[source] = positions[source]
+            old[target] = positions[target]
+        if old:
+            history.insert(0, {"chest_layout": {"start": None, "stops": list(old.values())},
+                               "curves": orphan})
+    history.append(current)
+    return history
+
+
+def match_stops(stops, points):
+    """Daily object IDs rotate. Bind only unique 3D matches, once per chest."""
+    available = dict(points)
+    matches = {}
+    for old, x, y, z, *_ in stops:
+        near = [k for k, p in available.items() if hypot(p.x-x, p.y-y, p.z-z) <= 0.5]
+        if old in near or len(near) == 1:
+            current = old if old in near else near[0]
+            matches[old] = current
+            del available[current]
+    return matches
+
+
+def position_key(x, y, z):
+    return f"{x:.2f},{y:.2f},{z:.2f}"
+
+
+def skipped_segments(saved, mapping):
+    """Turn missing intermediate chests into bends, never pickup targets."""
+    origin, previous, bends, via = None, 0, [], []
+    edited = False
+    for ident, x, y, z, node in saved["chest_layout"]["stops"]:
+        if node is not None:
+            origin, bends, via, edited = f"n{node}", [], [], False
+        source = f"n{node}" if node else f"s{previous}"
+        curve = saved.get("curves", {}).get(f"{source}-{ident}", [])
+        edited |= bool(curve)
+        previous = ident
+        if ident in mapping:
+            if origin and bends and edited:
+                yield f"{origin}-{mapping[ident]}", (via, bends + curve)
+            origin, bends, via, edited = f"s{mapping[ident]}", [], [], False
+        else:
+            via.append(position_key(x, y, z))
+            anchor = saved.get("anchors", {}).get(str(ident))
+            if anchor:
+                x, z, left, right = anchor
+            else:
+                left = right = (0, 0)
+            height = saved.get("heights", {}).get(str(ident), y)
+            edited |= bool(anchor) or height != y
+            bends.extend(curve)
+            bends.append([x, height, z, left, right])
+
+
+def bind_geometry(data, spots):
+    if not spots or not data.get("chest_layout"):
+        return data
+    points = {s.line: s for s in spots}
+    result = {"heights": {}, "anchors": {}, "curves": {}, "_old": {},
+              "chest_versions": data.get("chest_versions", [])}
+    for saved in layouts(data, spots[0].world):
+        layout = saved["chest_layout"]
+        mapping = match_stops(layout["stops"], points)
+        result["_old"].update(skipped_segments(saved, mapping))
+        result["chest_layout"] = {**layout, "stops": [
+            [mapping[k], *rest] for k, *rest in layout["stops"] if k in mapping
+        ]}
+        # Reuse an edge only when both endpoints match. An explicit reset
+        # supersedes older edits for that exact edge, never other approaches.
+        previous = 0
+        for ident, *_, node in layout["stops"]:
+            if ident in mapping and (node or not previous or previous in mapping):
+                end = mapping[ident]
+                for field in ("heights", "anchors"):
+                    value = saved.get(field, {}).get(str(ident))
+                    if value is None:
+                        result[field].pop(str(end), None)
+                    else:
+                        result[field][str(end)] = value
+                origin = f"n{node}" if node else f"s{previous}"
+                current = f"n{node}" if node else f"s{mapping.get(previous, 0)}"
+                key = f"{current}-{end}"
+                handles = saved.get("curves", {}).get(f"{origin}-{ident}")
+                if handles is None:
+                    result["curves"].pop(key, None)
+                else:
+                    result["curves"][key] = handles
+            previous = ident
+    return result
 
 
 def saved_layout(world, boxes, nodes):
     path = filename(world, 0, "chests")
     if not boxes or not path.is_file():
         return None
-    data = json.loads(path.read_text("utf8")).get("chest_layout")
-    if not data:
-        return None
-    start = XYZ(*data["start"]) if data["start"] is not None else None
-    legs = []
-    for ident, x, y, z, node in data["stops"]:
-        box = boxes.get(ident)
-        if box is None or hypot(box.x-x, box.y-y, box.z-z) > 0.5:
-            return None
-        if node is not None and node not in nodes:
-            return None
-        legs.append(sweep.Leg(box.point, 0, node))
+    candidates = []
+    for saved in layouts(json.loads(path.read_text("utf8")), world):
+        data = saved["chest_layout"]
+        matches = match_stops(data["stops"], boxes)
+        candidates.append((len(matches), data, matches))
+    start, legs, used = None, [], set()
+    # Prefer the most complete match, newest first for ties. Additional
+    # layouts must start a new section at an actual transfer point.
+    for _, data, matches in sorted(reversed(candidates), key=lambda c: -c[0]):
+        pending_node = None
+        section_started = False
+        for ident, x, y, z, node in data["stops"]:
+            if node is not None:
+                pending_node = node
+            if ident not in matches or matches[ident] in used:
+                continue
+            if pending_node is not None and pending_node not in nodes:
+                continue
+            if legs and not section_started and pending_node is None:
+                continue
+            if not legs and pending_node is None:
+                if data["start"] is None:
+                    continue
+                start = XYZ(*data["start"])
+            box = boxes[matches[ident]]
+            legs.append(sweep.Leg(box.point, 0, pending_node))
+            used.add(box.id)
+            section_started = True
+            pending_node = None
+        if len(used) == len(boxes):
+            break
     if not legs or (start is None and legs[0].node is None):
         return None
     # Older saves sometimes captured the mounted player's position instead
@@ -237,13 +402,90 @@ def saved_layout(world, boxes, nodes):
     return legs, start
 
 
+class ChestShape(Shape):
+    editing_old = False
+
+    def load_alternatives(self):
+        self.alternatives = {}
+        self.fallback_ids = {}
+        old = self.data.pop("_old", {})
+        self.spawn_set = {position_key(*coords[:3]) for coords in self.base.values()}
+        self.versions = self.data.pop("chest_versions", [])
+        self.templates = {}
+        for edge in self.edges:
+            if edge.key not in old:
+                continue
+            start, end = edge.knots[0], edge.knots[-1]
+            via, vertices = old[edge.key]
+            origin = edge.key.split("-")[0] if edge.transfer else position_key(*self.base[start.line][:3])
+            key = ">".join([origin, *via, position_key(*self.base[end.line][:3])])
+            self.fallback_ids[edge.key] = key
+            knots = [deepcopy(start)]
+            knots.extend(Knot(x, y, z, tuple(l), tuple(r)) for x, y, z, l, r in vertices)
+            knots.append(deepcopy(end))
+            alt = Edge(edge.key, knots, edge.transfer)
+            alt.rebuild()
+            self.templates[edge.key] = deepcopy(alt)
+            self.alternatives[edge.key] = alt
+        if self.alternatives:
+            # Most similar set of daily spawn coordinates wins. For equal
+            # overlap prefer the user's most recently saved revision.
+            def score(version):
+                points = set(version["points"])
+                return len(points & self.spawn_set) / len(points | self.spawn_set)
+            keys = set(self.fallback_ids.values())
+            self.versions = [v for v in self.versions if keys.intersection(v["edges"])]
+            for version in sorted(self.versions, key=score):
+                self.apply_version(self.alternatives.values(), version)
+            self.old_draft().validate()
+
+    def apply_version(self, edges, version):
+        for edge in edges:
+            values = version["edges"].get(self.fallback_ids[edge.key])
+            if values is None:
+                continue
+            start, end = edge.knots[0], edge.knots[-1]
+            start.right, end.left = tuple(values[0][4]), tuple(values[-1][3])
+            edge.knots = [start, *(Knot(x, y, z, tuple(l), tuple(r))
+                                    for x, y, z, l, r in values[1:-1]), end]
+            edge.rebuild()
+
+    def restore_version(self, index):
+        self.checkpoint()
+        self.apply_version(self.edges, self.versions[index])
+        self.select([])
+
+    def old_draft(self):
+        draft = self.draft()
+        draft.editing_old = True
+        draft.edges = list(draft.alternatives.values())
+        draft.alternatives = {}
+        draft.saved_geometry = draft.geometry()
+        draft.original_edges = list(draft.templates.values())
+        return draft
+
+    def reset(self):
+        if not self.editing_old:
+            return super().reset()
+        self.checkpoint()
+        self.edges = deepcopy(self.original_edges)
+        self.select([])
+
+    def execution_edges(self):
+        return [edge if self.changed(edge) else self.alternatives.get(edge.key, edge)
+                for edge in self.edges]
+
+
 def geometry(world, legs, nodes, start):
     transfers = {leg.spot.line: nodes[leg.node] for leg in legs if leg.node is not None}
-    return Shape(
+    shape = ChestShape(
         world,
         0,
         "chests",
         [leg.spot for leg in legs],
         transfers,
         start=start if legs and legs[0].node is None else None,
+        bind_data=bind_geometry,
     )
+    shape.load_alternatives()
+    return shape

@@ -139,7 +139,7 @@ enabled=true
         self.installed["mod.ini"] = self.manifest
         self.reloading = None
 
-    def connect(self):
+    def connect(self, *, background=False):
         if self.reloading is not None:
             raise ValueError("正在自动重载助手读取模块")
         if not valid(self.root):
@@ -149,6 +149,9 @@ enabled=true
         folder = json.dumps((DATA / "routes").resolve().as_posix() + "/", ensure_ascii=False)
         folder = folder.replace("]", r"\093")  # Keep the outer Lua long string intact.
         overlay = (BASE / "route_preview.lua").read_text("utf8").replace("__PROFILE__", folder)
+        if background:
+            controller = (BASE / "background.lua").read_text("utf8").replace("__PROFILE__", folder)
+            overlay = controller + "\n" + overlay
         files["reader.lua"] = files["reader.lua"].replace(b"-- ROUTE_PREVIEW", overlay.encode("utf8"))
         files["mod.ini"] = self.manifest
         if not self.owned and not self.lock.tryLock(0):

@@ -118,7 +118,7 @@ class Edge:
 
 class Shape:
     def __init__(
-        self, world, pet, mode, stops, transfers, *, start=None, recording=None
+        self, world, pet, mode, stops, transfers, *, start=None, recording=None, bind_data=None
     ):
         self.start = start
         self.file = None if recording else filename(world, pet, mode)
@@ -148,6 +148,8 @@ class Shape:
                     if self.file.is_file()
                     else {}
                 )
+            if bind_data is not None:
+                self.data = bind_data(self.data, stops)
             self.build(self.data)
             self.validate()
         except (

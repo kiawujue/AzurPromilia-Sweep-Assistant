@@ -10,6 +10,7 @@ import win32con as vk
 
 import catch_rules as rules
 import boss_avoid
+import background
 import model
 import rotation
 from following import XYZ
@@ -343,7 +344,10 @@ def choose(spot, options, s, f, tracked, completed=(), *, pending=(), preferred=
             continue
         if not rule:
             continue
-        card = rule.card_for(rarity, s.stock)
+        if isinstance(options, rules.StationRules) and not rule.requires_rainbow(rarity):
+            card = options.card_for_actor(m.pet, s.stock)
+        else:
+            card = rule.card_for(rarity, s.stock)
         if not pending and rule.requires_rainbow(rarity) and s.stock.get(rules.RAINBOW) == 0:
             raise RainbowEmpty(m.key)
         # Finish aiming before reconsidering distance. Defer damage-only bosses.
@@ -523,6 +527,11 @@ class Catcher:
             m = seen.get(slot)
             codes = f.rarities.get(p.object_id, "")
             known = alive == "1" and p.slot < len(codes) and codes[p.slot] in "012345"
+            if (known and state[2] == "C" and isinstance(self.options, rules.StationRules)
+                    and m and m.rarity in range(1, 6) and f.foes.get(m.entity) == slot
+                    and f.local_rarities.get(m.entity) == m.rarity):
+                # The on-site actor and capture sample agree before the remote row updates.
+                known = False
             key = (rules.family(p.pet), int(codes[p.slot])) if known else None
             if key in self.options:
                 # Missing rows and '?' cannot erase a known protected member.
@@ -711,7 +720,7 @@ class Catcher:
         cue = self.watch.sample(now)
         if not cue:
             return False
-        if cue in ("parry", "yellow") and hero.counter:
+        if cue == "parry" and hero.counter:
             key = "right"
         elif hero.dodge:
             key = vk.VK_LSHIFT
@@ -730,7 +739,10 @@ class Catcher:
         self.driver.guard()
         if card in s.available and s.card in s.available:
             delta = 120 if s.available.index(card) < s.available.index(s.card) else -120
-            win32api.mouse_event(vk.MOUSEEVENTF_WHEEL, 0, 0, delta, 0)
+            if background.enabled:
+                background.channel.send("wheel", delta)
+            else:
+                win32api.mouse_event(vk.MOUSEEVENTF_WHEEL, 0, 0, delta, 0)
 
     def walk(self, f, goal, distance, exempt=None):
         # One short step per scan so incoming attacks can interrupt navigation.
@@ -822,7 +834,7 @@ class Catcher:
                 receipt = next((r for r in self.receipts if entity in r), None)
                 if receipt is not None:
                     self.receipts.remove(receipt)
-                elif self.options.get(original.key) is rules.SPECIAL or not (
+                elif isinstance(self.options, rules.StationRules) or self.options.get(original.key) is rules.SPECIAL or not (
                     shot.spent or (shot.busy_at is not None and original.obj)
                 ):
                     continue

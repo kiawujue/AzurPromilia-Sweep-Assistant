@@ -277,6 +277,10 @@ class TestDemo(unittest.TestCase):
         with patch.object(tracker, "read", side_effect=frames) as read:
             d.wait_for_arrival(SPOT, first, n, first.seq)
             self.assertEqual(read.call_count, len(frames))
+        d.scanning_map = True
+        with patch.object(tracker, "read", side_effect=frames[:5]) as read:
+            self.assertEqual(d.wait_for_arrival(SPOT, first, n, first.seq), frames[4])
+            self.assertEqual(read.call_count, 5)
 
     def test_ui(self):
         q = QApplication.instance() or QApplication([])

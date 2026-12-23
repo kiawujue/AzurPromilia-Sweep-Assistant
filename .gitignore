@@ -24,6 +24,7 @@ __pycache__/
 /Navigator/skill_samples/
 /Navigator/cancel.flag
 /Navigator/refresh.json
+/Navigator/map-scan-daily.json
 /Navigator/rotation*.json
 /Navigator/tasks.json
 /Navigator/catch_rules.json

@@ -19,6 +19,7 @@ CARDS = {
     1000005: "鎏光",
     1000009: "无瑕",
 }
+FLAWLESS = 1000009
 RAINBOW = 1000091
 SHINY = RARITIES.index("闪光")
 NAMES = {**CARDS, RAINBOW: "幻彩"}
@@ -106,6 +107,49 @@ class SpecialRule(Rule):
 # Use the same keys for split-group planning, catalogue checks and live actors.
 SPECIAL = SpecialRule(enabled=True)
 SPECIAL_TARGETS = {(pet, rarity): SPECIAL for pet in FAMILIES for rarity in range(1, len(RARITIES))}
+
+
+def task_cards():
+    return {"auto": False, "rainbow_families": [], "card": next(iter(CARDS)), "overrides": {}}
+
+
+def valid_task_cards(config):
+    return (
+        isinstance(config, dict)
+        and type(config.get("auto")) is bool
+        and isinstance(config.get("rainbow_families", []), list)
+        and all(type(p) is int and p in FORMS and FORMS[p]["chain"][-1] == p
+                for p in config.get("rainbow_families", []))
+        and type(config.get("card")) is int and config["card"] in NAMES
+        and isinstance(config.get("overrides"), dict)
+        and all(isinstance(p, str) and p.isdecimal() and int(p) in FORMS
+                and type(card) is int and card in NAMES
+                for p, card in config["overrides"].items())
+    )
+
+
+class StationRules(dict):
+    """Match all non-normal rarities, but only inside the current station."""
+
+    def __init__(self, config):
+        if not valid_task_cards(config):
+            raise ValueError("特殊奇波用卡配置无效")
+        # SPECIAL itself also enables opportunistic catches outside the station.
+        # A legacy task-wide flag does not identify any selected families.
+        selected = set(config.get("rainbow_families", []))
+        normal = Rule(enabled=True)
+        shiny = Rule(enabled=True, rainbow=True)
+        super().__init__({key: shiny if key[0] in selected and key[1] == SHINY else normal
+                          for key in SPECIAL_TARGETS})
+        self.config = config
+
+    def card_for_actor(self, pet, stock):
+        if self.config["auto"]:
+            return best_card(stock)
+        card = self.config["overrides"].get(str(pet), self.config["card"])
+        if card == RAINBOW:
+            raise ValueError("旧任务选择了幻彩卡，请重新设置常规用卡。幻彩卡仅用于勾选的纯闪光目标。")
+        return card if stock.get(card, 0) > 0 else None
 
 
 def active(rules):

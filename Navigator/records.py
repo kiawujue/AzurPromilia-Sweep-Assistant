@@ -1,10 +1,10 @@
-"""Latest confirmed observation per world and map object, never used for tracking."""
+"""Per-world observations and location hints. Hints never authorize a throw."""
 
 import json
 import math
 import time
 
-from model import WORLDS, Frame, alive, refresh_text
+from model import RARITY_ORDER, WORLDS, Frame, alive, refresh_text
 
 
 def _valid_id(value):
@@ -61,6 +61,56 @@ def _add(frame, obj, row):
         frame.born[obj] = tuple(xyz)
     if len(row) == 6 and row[5]:
         frame.rarities[obj] = row[5]
+
+
+def special_hints(previous, frame):
+    """Remember locations across partial radar reads. Never modify actor data."""
+    hints = previous.copy()
+    for obj, detail in frame.markers.items():
+        if detail or obj not in hints:
+            hints[obj] = detail
+    for obj, row in frame.groups.items():
+        codes = frame.rarities.get(obj, "")
+        if obj not in hints and (not isinstance(codes, str) or not codes.strip("0?")):
+            continue
+        if not _valid_id(obj) or not isinstance(row, (tuple, list)) or len(row) != 3:
+            continue
+        gid, mask, source = row
+        if not _valid_id(gid) or not isinstance(mask, str) or source not in ("C", "L"):
+            continue
+        detail = hints.get(obj)
+        if not mask.strip("0") or (detail and (
+            detail[0] != gid or detail[1] >= len(mask) or mask[detail[1]] == "0"
+        )):
+            hints.pop(obj, None)
+        if not _valid_codes(codes, mask):
+            continue
+        rare = [(gid, i, int(c)) for i, c in enumerate(codes) if mask[i] == "1" and c in "12345"]
+        if rare:
+            hints[obj] = max(rare, key=lambda item: RARITY_ORDER.index(item[2]))
+        elif source == "L" and "?" not in mask and all(
+            bit == "0" or code == "0" for bit, code in zip(mask, codes)
+        ):
+            hints.pop(obj, None)
+    return hints
+
+
+def saved_hints(data):
+    result = {}
+    if isinstance(data, dict):
+        for key, value in data.items():
+            try:
+                world, obj = map(int, key.split("/"))
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if world not in WORLDS or obj <= 0:
+                continue
+            if value is None:
+                result.setdefault(world, {})[obj] = None
+            elif (isinstance(value, list) and len(value) == 3 and _valid_id(value[0])
+                  and type(value[1]) is int and value[1] >= 0 and _valid_id(value[2]) and value[2] <= 5):
+                result.setdefault(world, {})[obj] = tuple(value)
+    return result
 
 
 class LiveRarities:
@@ -125,6 +175,7 @@ class History:
         self.path = path
         self._live = LiveRarities()
         self.entries = {}
+        self.hints = {}
         self.saved = 0
         self.changed = False
         self.error = ""
@@ -133,6 +184,7 @@ class History:
                 data = json.loads(path.read_text("utf8"))
                 if not isinstance(data, dict):
                     raise TypeError("刷新记录格式无效")
+                self.hints = saved_hints(data.get("special_markers"))
                 self.entries = {f"{world}/{obj}": row for world, obj, row in _records(data)}
             except (OSError, ValueError, TypeError):
                 self.error = "上次刷新记录读取失败"
@@ -144,6 +196,8 @@ class History:
             if world not in result:
                 result[world] = _frame(world)
             _add(result[world], obj, row)
+        for world, frame in result.items():
+            frame.markers = special_hints({}, frame) | self.hints.get(world, {})
         return result
 
     def stamp(self, world, obj):
@@ -169,6 +223,10 @@ class History:
             or f.scene not in (0, f.world)
         ):
             return
+        hints = special_hints(self.hints.get(f.world, {}), f)
+        if hints != self.hints.get(f.world, {}):
+            self.hints[f.world] = hints
+            self.changed = True
         self._live.begin(f)
         now = int(time.time())
         for obj, state in f.groups.items():
@@ -204,7 +262,9 @@ class History:
         if self.path and self.entries:
             try:
                 tmp = self.path.with_suffix(".tmp")
-                tmp.write_text(json.dumps(self.entries, separators=(",", ":")), "utf8")
+                hints = {f"{w}/{obj}": v for w, rows in self.hints.items() for obj, v in rows.items()}
+                data = self.entries | {"special_markers": hints} if hints else self.entries
+                tmp.write_text(json.dumps(data, separators=(",", ":")), "utf8")
                 tmp.replace(self.path)
                 self.error = ""
             except OSError:

@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from uuid import uuid4
 
 import win32api
 import win32con
@@ -10,6 +11,7 @@ import win32event
 import win32security
 from win32com.shell import shell, shellcon
 
+import background
 from model import BASE, DATA, ROOT, game_pid
 from tracker import CANCEL, LOG
 
@@ -74,6 +76,9 @@ def start(
     task_started=None,
     test_path=False,
     chest_route=None,
+    special_task=None,
+    scan_maps=False,
+    daily_scan=False,
     avoid_boss=False,
     include_boss=True,
     from_menu=False,
@@ -94,6 +99,8 @@ def start(
         reset_log()
     args = ["-I", str(BASE / "tracker.py"), str(int(line)) if line is not None else "0"]
     args.extend(["--lua-root", str(ROOT), "--user-data", str(DATA), "--game-pid", str(pid)])
+    if background.enabled:
+        args.append("--background")
     if avoid_boss:
         args.append("--avoid-boss")
     if not include_boss:
@@ -135,7 +142,11 @@ def start(
         args.append("--pause")
     elif resume_only:
         args.append("--resume")
-    elif line is None and chest_route is None:
+    elif scan_maps:
+        args.append("--scan-maps")
+        if daily_scan:
+            args.append("--daily-scan")
+    elif line is None and chest_route is None and special_task is None:
         args.append("--defense-test" if defense_test else "--test")
         if defense_test:
             if counter_time is not None:
@@ -144,15 +155,27 @@ def start(
                 args.append("--no-auto-break")
             if break_time is not None:
                 args.extend(["--break-time", str(break_time)])
-    result = shell.ShellExecuteEx(
-        fMask=shellcon.SEE_MASK_NOCLOSEPROCESS,
-        lpVerb="open",
-        lpFile=str(Path(sys.executable).with_name("pythonw.exe")),
-        lpParameters=subprocess.list2cmdline(args),
-        lpDirectory=str(BASE),
-        nShow=0,
-    )
-    return result["hProcess"]
+    # The full catalogue can exceed the Windows command-line limit.
+    payload = None
+    try:
+        if special_task is not None:
+            token = uuid4().hex
+            payload = DATA / f"capture-{token}.json"
+            payload.write_text(json.dumps(special_task), "utf8")
+            args.extend(["--special-task", token])
+        result = shell.ShellExecuteEx(
+            fMask=shellcon.SEE_MASK_NOCLOSEPROCESS,
+            lpVerb="open",
+            lpFile=str(Path(sys.executable).with_name("pythonw.exe")),
+            lpParameters=subprocess.list2cmdline(args),
+            lpDirectory=str(BASE),
+            nShow=0,
+        )
+        return result["hProcess"]
+    except Exception:
+        if payload:
+            payload.unlink(missing_ok=True)
+        raise
 
 
 def finished(handle):

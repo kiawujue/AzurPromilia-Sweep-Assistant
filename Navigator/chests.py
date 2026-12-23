@@ -203,6 +203,17 @@ class Daily:
     def path(self):
         return self.folder / (self.today().isoformat() + ".json")
 
+    def finished(self):
+        return self.path().with_suffix(".done").is_file()
+
+    def set_finished(self, done):
+        flag = self.path().with_suffix(".done")
+        if done:
+            flag.parent.mkdir(parents=True, exist_ok=True)
+            flag.touch(exist_ok=True)
+        else:
+            flag.unlink(missing_ok=True)
+
     def numbers(self, world, points=()):
         # Keep display order separate from confirmed pickups and route IDs.
         path = self.folder / f"numbers-{world}.json"
@@ -864,7 +875,7 @@ class Collector:
             shape = chest_routes.geometry(world, legs, nodes, start)
             if shape.error:
                 raise ValueError(shape.error)
-            tracks = {edge.knots[-1].line: edge for edge in shape.edges}
+            tracks = {edge.knots[-1].line: edge for edge in shape.execution_edges()}
         numbers = self.daily.numbers(world, [leg.spot for leg in legs])
         pending = pending_legs(legs, stops)
         pending_node = None
@@ -1232,6 +1243,8 @@ def run_worlds(driver, collector):
         raise ValueError("请先进入新芽山谷或弗利斯城邦")
     driver.spot = Spot(world, 0, "宝箱", "宝箱", 0, initial.x, initial.y, initial.z)
     total = 0
+    day = collector.daily.today()
+    pending = set()
     for dest in [world, *[w for w in WORLDS if w != world]]:
         driver.deadline = time.monotonic() + 180
         f, sample = collector.snapshot(driver)
@@ -1289,6 +1302,7 @@ def run_worlds(driver, collector):
         if f.world != dest:
             raise RuntimeError("未到达宝箱所在地图")
         while True:
+            pending.update((dest, k) for k in sample.active)
             history = collector.daily.read()
             stops = remaining(sample.active, history)
             collector.log(f"{WORLDS[dest]} · 野生宝箱 {len(stops)} 个")
@@ -1306,5 +1320,8 @@ def run_worlds(driver, collector):
                 collector.log("月卡处理后从本段传送点重走，跳过已领取宝箱")
             finally:
                 driver.replay_on_reset = False
+    if day == collector.daily.today():
+        # A clean worker exit can still include skipped or unconfirmed pickups.
+        collector.daily.set_finished(pending <= collector.daily.read().keys())
     driver.finish_summary = f"两图宝箱扫荡结束 · 本次确认领取 {total} 个"
     collector.log(driver.finish_summary)

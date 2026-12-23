@@ -37,6 +37,43 @@ class KiboCacheTests(TestCase):
             nodes=model.waypoints()[100],
         )
 
+    def test_native_markers_fill_display_only_and_never_guess_mixed_forms(self):
+        text = (
+            "13\nP\t100\t0\t0\t0\t1920\t1080\tplay\n"
+            "MARKER\t100\t4500229\t5260\t1\t5\n"
+            "MARKER\t100\t4500229\nMARKER\t101\t4500030\n"
+            "G\t4500143\t5407\t111\tC\nGROUPS\t100\t1\t9\nEND\t100"
+        )
+        frame = model.parse(text)
+        self.assertEqual(frame.markers, {4500229: (5260, 1, 5)})
+        spot = next(s for s in self.catalog.values() if s.world == 100 and s.object_id == 4500229)
+        self.cache.observe(frame)
+        self.assertEqual(self.cache.catalogue_rarity(spot, 500147), "闪光星彩")
+        self.assertEqual(self.cache.catalogue_rarity(spot, 500148), "未知")
+        self.assertNotIn(4500229, self.cache.current.groups)
+        self.assertNotIn(4500229, self.cache.by_world[100].rarities)
+        self.cache.observe(replace(frame, markers={4500229: None}))
+        self.cache.observe(replace(frame, markers={}))
+        self.assertEqual(self.cache.catalogue_rarity(spot, 500147), "闪光星彩")
+        self.assertFalse(self.cache.current.markers)
+
+    def test_unknown_special_survives_refresh_until_local_confirmation(self):
+        obj = 4500117
+        spot = next(s for s in self.catalog.values() if s.world == 100 and s.object_id == obj)
+        remote = replace(self.f, groups={obj: (5182, "111", "C")}, rarities={obj: "000"})
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "refresh.json"
+            history = History(path)
+            for frame in (replace(remote, markers={obj: None}), remote):
+                self.cache.observe(frame)
+                history.observe(frame)
+                self.assertEqual(self.cache.catalogue_rarity(spot, None), "特殊")
+            cache = KiboCache(self.catalog, History(path))
+            self.assertEqual(cache.catalogue_rarity(spot, None), "特殊")
+            cache.observe(replace(remote, groups={obj: (5182, "111", "L")}))
+            self.assertEqual(cache.catalogue_rarity(spot, None), "普通")
+            self.assertNotIn(obj, cache.display[100].markers)
+
     def test_group_snapshot_must_start_after_the_action_to_be_fresh(self):
         text = "13\nP\t100\t0\t0\t0\t1920\t1080\tplay\nG\t4500143\t5407\t111\tC\n"
         text += "GROUPS\t100\t1\t9\nEND\t100"

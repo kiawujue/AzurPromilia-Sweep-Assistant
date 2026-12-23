@@ -52,7 +52,11 @@ def chest_vertices(track):
 def geometry(world, route, transfers, shape=None, tracks=None, detours=None, *, chest_chart=None):
     """Use the chart's samples for lines, and its knots, never curve samples, for labels."""
     stops = [p for p in route if hasattr(p, "line")]
-    edges = {e.knots[-1].line: e for e in shape.edges} if shape else {}
+    edges = {}
+    if shape:
+        active = (shape.execution_edges() if hasattr(shape, "execution_edges")
+                  and not getattr(chest_chart, "editing", False) else shape.edges)
+        edges = {e.knots[-1].line: e for e in active}
     rows, markers = [], {}
     previous = getattr(chest_chart, "route_start", None)
     bends = []

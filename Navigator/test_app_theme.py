@@ -54,6 +54,34 @@ class WindowTests(TestCase):
         for _ in range(4):
             self.qt.processEvents()
 
+    def test_background_choice_requires_risk_acknowledgement(self):
+        from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QMessageBox
+
+        u = self.u
+        u.frame = None
+        warnings = []
+        def click(name):
+            dialog = self.qt.activeModalWidget()
+            if dialog.icon() == QMessageBox.Warning:
+                warnings.append((dialog.text(), dialog.defaultButton().text()))
+            next(b for b in dialog.buttons() if b.text() == name).click()
+        def choose_background(answer):
+            QTimer.singleShot(0, lambda: click(answer))
+            click("后台模式")
+        with patch.object(u, "attach") as attach:
+            QTimer.singleShot(0, lambda: choose_background("取消"))
+            u.toggle_connection()
+            attach.assert_not_called()
+            QTimer.singleShot(0, lambda: choose_background("继续使用后台模式"))
+            u.toggle_connection()
+            attach.assert_called_once_with(use_background=True)
+            attach.reset_mock()
+            QTimer.singleShot(0, lambda: click("前台模式"))
+            u.toggle_connection()
+            attach.assert_called_once_with()
+        self.assertEqual(warnings, [("使用后台模式会提高账号风险。", "取消")] * 2)
+
     def test_connection_waits_for_new_reader_and_cleans_up(self):
         with TemporaryDirectory() as tmp, patch.dict(os.environ):
             root = Path(tmp)
@@ -84,6 +112,12 @@ class WindowTests(TestCase):
                     self.assertIsNotNone(u.frame)
                     self.assertEqual(u.connect.text(), "已连接")
                     self.assertEqual(u.game_pid, 42)
+                    self.assertTrue(u.connect.isEnabled())
+                    u.connect.click()
+                    self.assertIsNone(u.frame)
+                    self.assertNotIn("KIBO_GAME_PID", os.environ)
+                    self.assertFalse(u.session.owned)
+                    self.assertEqual(u.connect.text(), "连接游戏")
                 finally:
                     u.close()
             self.assertFalse(list((root / "mods").iterdir()))
@@ -149,6 +183,84 @@ class WindowTests(TestCase):
                     u.pets.currentRow() * cols + u.pets.currentColumn(), u.ids.index(pet)
                 )
         u.cancel_system()
+
+    def test_script_start_opens_log_and_keeps_owner_available(self):
+        for owner in (0, 1, 2, 4):
+            self.u.switch_page(0)
+            self.u.begin_run(owner, "测试")
+            self.assertEqual(self.u.stack.currentIndex(), 5)
+            self.assertTrue(self.u.pages.button(5).isChecked())
+            self.assertTrue(self.u.pages.button(owner).isEnabled())
+            self.u.end_run()
+
+    def test_station_header_sorts_without_changing_route(self):
+        from PySide6.QtCore import QPoint
+
+        u = self.u
+        self.resize(1230, 680)
+        u.pets.setCurrentCell(*divmod(u.ids.index(500147), u.pets.columnCount()))
+        route = list(u.path)
+        header = u.places.horizontalHeader()
+        self.assertFalse(header.isSortIndicatorShown())
+        for col in (1, 2, 3, 4, 5, 0):
+            x = header.sectionViewportPosition(col) + header.sectionSize(col) // 2
+            for descending in (False, True):
+                QTest.mouseClick(header.viewport(), Qt.LeftButton, pos=QPoint(x, 12))
+                self.assertEqual((u.sort_column, u.descending), (col, descending))
+                self.assertEqual(u.path, route)
+                self.assertEqual(header.sortIndicatorSection(), col)
+                self.assertGreaterEqual(u.places.columnWidth(3), 68)
+                self.assertEqual(u.places.horizontalScrollBar().maximum(), 0)
+
+    def test_catalogue_rarity_changes_without_count_change(self):
+        u = self.u
+        self.resize(1230, 680)
+        u.pets.setCurrentCell(*divmod(u.ids.index(500147), u.pets.columnCount()))
+        frame = u.kibo.display[100]
+        for code in ("0", "1", "2", "3", "4", "5", "?", "0"):
+            with self.subTest(code=code):
+                # Slot zero is another form in the same family.
+                frame.rarities[4500229] = "0" + code * 2
+                u.update_status()
+                rare = code in "12345"
+                self.assertEqual(u.tiles[500147][0].badge.isVisible(), rare)
+                self.assertFalse(u.tiles[500148][0].badge.isVisible())
+                self.assertEqual(u.places.item(0, 3).font().bold(), rare)
+                self.assertFalse(u.places.item(0, 2).font().bold())
+                for col in range(u.places.columnCount()):
+                    item = u.places.item(0, col)
+                    self.assertEqual(item.data(Qt.BackgroundRole) is not None, rare)
+                u.places.viewport().grab()
+        frame.rarities[4500229] = "500"
+        u.update_status()
+        self.assertFalse(u.tiles[500147][0].badge.isVisible())
+        u.by_family.click()
+        self.assertTrue(u.tiles[u.pet][0].badge.isVisible())
+        self.assertEqual(u.places.item(0, 3).text(), "闪光星彩")
+        u.search.setText("没有匹配项")
+        self.assertFalse(u.pet_hints.up.isVisible() or u.pet_hints.down.isVisible())
+        self.assertFalse(u.place_hints.up.isVisible() or u.place_hints.down.isVisible())
+
+    def test_rare_markers_follow_both_scrollbars(self):
+        u = self.u
+        self.resize(1030, 600)
+        for table, hints in ((u.pets, u.pet_hints), (u.places, u.place_hints)):
+            table.setRowCount(40)
+            self.qt.processEvents()
+            hints.set_rows([0, 39])
+            bar = table.verticalScrollBar()
+            for value, above, below in (
+                (0, False, True),
+                (bar.maximum() // 2, True, True),
+                (bar.maximum(), True, False),
+            ):
+                bar.setValue(value)
+                self.assertEqual(hints.up.isVisible(), above)
+                self.assertEqual(hints.down.isVisible(), below)
+            hints.set_rows([])
+            self.assertFalse(hints.up.isVisible() or hints.down.isVisible())
+        self.assertGreaterEqual(u.places.columnWidth(3), 68)
+        self.assertEqual(u.places.horizontalScrollBar().maximum(), 0)
 
     def test_search_empty_state_and_task_exit_confirmation(self):
         u = self.u

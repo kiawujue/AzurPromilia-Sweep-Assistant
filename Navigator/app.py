@@ -14,8 +14,8 @@ from PySide6.QtCore import (
     QCoreApplication,
     QEvent,
     QLockFile,
-    QSignalBlocker,
     QRectF,
+    QSignalBlocker,
     QSize,
     Qt,
     QTimer,
@@ -46,15 +46,23 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+import background
 import rotation
 import route_book as book
 import route_preview
 import safe_route
 import sharing
 import sweep
-from userdata import HEIGHT_RANGE, STRICT_HEIGHT_FILE, STRICT_NAVIGATION, read_strict_height
 from boss_settings import Policy, Settings, has_boss
 from bridge import Session
+from catalogue_ui import (
+    RARE_NAMES,
+    PortraitTile,
+    RareScrollHints,
+    StationDelegate,
+    StationHeader,
+    set_rarity,
+)
 from catch_page import CatchPage
 from chart import Chart
 from dialog_style import dialog_parent, install_dialog_style
@@ -69,13 +77,14 @@ from model import (
     BASE,
     DATA,
     FORMS,
+    RARITIES,
+    RARITY_ORDER,
     STATE,
     WORLDS,
     ReaderTimeout,
     alive,
     game_pid,
     nearest,
-    rarity_text,
     read,
     refresh_text,
     snapshot,
@@ -86,12 +95,26 @@ from model import (
 from multi_check import CheckDrag
 from path_library import Capture, Library
 from records import History
+from region_bosses import boss_for
 from run_log import RunLog
 from scaled_window import ScaledWindow
-from region_bosses import boss_for
 from system_path import Shape
 from tasks import Tasks, route_empty
-from theme import ASSETS, STYLE, ComboBox, icon, nav_icon, paint_sky, sync_scroll_widgets
+from theme import (
+    ASSETS,
+    STYLE,
+    ComboBox,
+    icon,
+    nav_icon,
+    paint_sky,
+    sync_scroll_widgets,
+)
+from userdata import (
+    HEIGHT_RANGE,
+    STRICT_HEIGHT_FILE,
+    STRICT_NAVIGATION,
+    read_strict_height,
+)
 
 BOSS_SETTING = DATA / "routes" / "avoid-boss.json"
 
@@ -137,8 +160,10 @@ def card(parent, weight):
     return layout
 
 
-def table(columns):
+def table(columns, header_type=None):
     t = QTableWidget(0, len(columns))
+    if header_type:
+        t.setHorizontalHeader(header_type(t))
     t.setHorizontalHeaderLabels(columns)
     t.setSelectionBehavior(QAbstractItemView.SelectRows)
     t.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -295,7 +320,8 @@ class App(QWidget):
         except (OSError, ValueError):
             self.active_plan.setText("战斗方案读取失败")
         self.connect = QPushButton("连接游戏")
-        self.connect.clicked.connect(self.attach)
+        self.disconnect_pending = False
+        self.connect.clicked.connect(self.toggle_connection)
         self.connect.setCursor(Qt.PointingHandCursor)
         details.addWidget(self.connect)
         self.connect.setToolTip("自动识别蓝色星原进程，未识别时手动选择窗口")
@@ -401,17 +427,17 @@ class App(QWidget):
         self.reflow.setSingleShot(True)
         self.reflow.timeout.connect(self.fit_catalogue)
         left.addWidget(self.pets, 1)
+        self.pet_hints = RareScrollHints(self.pets, self.stack.widget(0), offset=15)
         self.no_matches = label("没有匹配的奇波，试试其他名称。")
         self.no_matches.setWordWrap(True)
         self.no_matches.setAlignment(Qt.AlignCenter)
         left.addWidget(self.no_matches, 1)
         mid = card(body, 33)
-        mid.parentWidget().setMinimumWidth(366)
         names = line(mid)
         names.setSpacing(6)
         self.avatar = QLabel()
         self.avatar.setFixedSize(48, 48)
-        self.avatar.setStyleSheet("background:#ebf3ff;border:1px solid #d4e4fb;border-radius:13px;")
+        self.avatar.setObjectName("guideAvatar")
         self.avatar.setAlignment(Qt.AlignCenter)
         names.addWidget(self.avatar)
         self.title = label("", "sub")
@@ -441,27 +467,31 @@ class App(QWidget):
         self.sweep_hint.setWordWrap(True)
         mid.addWidget(self.sweep_hint)
 
-        self.places = table(["类型", "数量", "刷新状态", "稀有度", "路径类型", "忽略"])
+        self.places = table(["类型", "数量", "刷新状态", "稀有度", "路径类型", "忽略"], StationHeader)
         self.places.setObjectName("places")
+        self.places.setItemDelegate(StationDelegate(self.places))
         self.places.setCursor(Qt.PointingHandCursor)
         self.places.setMouseTracking(True)
         self.places.setAccessibleName("扫荡点位")
-        self.places.setToolTip("点击行定位到地图 · 点击类型或数量表头排序")
+        self.places.setToolTip("点击行定位到地图 · 点击任意表头排序，再次点击反向排序")
         self.places.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.ignore_drag = CheckDrag(self.places, self.apply_ignores)
-        for col, width in [(0, 63), (1, 48), (2, 65), (4, 63), (5, 41)]:
+        fixed_widths = {0: 61, 1: 44, 2: 63, 4: 62, 5: 39}
+        for col, width in fixed_widths.items():
             self.places.horizontalHeader().setSectionResizeMode(col, QHeaderView.Fixed)
             self.places.setColumnWidth(col, width)
+        # Leave the stretch column space for four bold glyphs even with the scrollbar.
+        self.places.setMinimumWidth(sum(fixed_widths.values()) + 68 + 8)
         self.sort_column = 0
         self.descending = False
         header = self.places.horizontalHeader()
         header.setSectionsClickable(True)
-        header.setSortIndicatorShown(True)
         header.setSortIndicator(0, Qt.AscendingOrder)
         header.sectionClicked.connect(self.sort_places)
         self.places.itemSelectionChanged.connect(self.choose_spot)
         self.places.cellClicked.connect(self.locate_spot)
         mid.addWidget(self.places)
+        self.place_hints = RareScrollHints(self.places, self.stack.widget(0), offset=20)
         self.status_line = label("")
         self.status_line.setWordWrap(True)
         mid.addWidget(self.status_line)
@@ -587,7 +617,8 @@ class App(QWidget):
         self.go = button(bottom, "停止扫荡", self.stop)
         self.go.setObjectName("stop")
         self.go.hide()
-        bottom.addWidget(label("Esc  停止扫荡"))
+        self.stop_hint = label("Esc  停止扫荡")
+        bottom.addWidget(self.stop_hint)
         for control in self.findChildren(QPushButton) + self.findChildren(QRadioButton):
             control.setCursor(Qt.PointingHandCursor)
         self.world = 100
@@ -803,9 +834,7 @@ class App(QWidget):
         self.pets.setRowCount((len(self.ids) + cols - 1) // cols)
         self.tiles = {}
         for i, pet in enumerate(self.ids):
-            tile = QFrame()
-            tile.setObjectName("tile")
-            tile.setAttribute(Qt.WA_TransparentForMouseEvents)
+            tile = PortraitTile()
             layout = QVBoxLayout(tile)
             layout.setSpacing(0)
             layout.setContentsMargins(2, 5, 2, 4)
@@ -1000,15 +1029,38 @@ class App(QWidget):
             s.line: sum(self.target_pet is None or p.pet == self.pet for p in s.sites)
             for s in spots
         }
-        sign = -1 if self.descending else 1
+        def route_type(s):
+            if s.line in skipped:
+                return "不扫荡"
+            if s.line in blocked:
+                return "已绕开"
+            if s.line in ignored:
+                return "已忽略"
+            if s.line in included:
+                return "用户路径" if user else "默认路径"
+            return "—"
+
+        def ignore_level(s):
+            if s.line in ignored:
+                return 2
+            return int(bool(self.ignored & sweep.member_ids(s, self.target_pet)))
 
         def row_key(s):
-            number = numbers.get(s.line, 0)
-            if self.sort_column == 1:
-                return (sign * counts[s.line], not number, number)
-            return (not s.members, not number, sign * number)
+            col = self.sort_column
+            if col == 0:
+                return (not s.members, bool(boss_for(s)))
+            if col == 1:
+                return counts[s.line]
+            if col in (2, 3):
+                return self.status_rank(s)
+            if col == 4:
+                return ("默认路径", "用户路径", "已忽略", "已绕开", "不扫荡", "—").index(route_type(s))
+            return ignore_level(s)
 
-        self.chart.spots = sorted(spots, key=row_key)
+        # Stable ties retain route order. Sorting must never change self.path.
+        rows = sorted(spots, key=lambda s: numbers.get(s.line, len(ordered) + 1),
+                      reverse=self.sort_column == 0 and self.descending)
+        self.chart.spots = sorted(rows, key=row_key, reverse=self.descending)
         if self.chart.tracks:
             self.chart.transfers = {s.line: nodes[n] for s, n in zip(ordered, self.transfers) if n}
         elif user:
@@ -1087,16 +1139,8 @@ class App(QWidget):
                     + str(numbers.get(s.line, "—")),
                     counts[s.line],
                     "未知",
-                    "未知",
-                    "不扫荡"
-                    if s.line in skipped
-                    else "已绕开"
-                    if s.line in blocked
-                    else "已忽略"
-                    if s.line in ignored
-                    else ("用户路径" if user else "默认路径")
-                    if s.line in included
-                    else "—",
+                    "",
+                    route_type(s),
                     "",
                 )
                 for s in self.chart.spots
@@ -1135,8 +1179,19 @@ class App(QWidget):
         self.choose_spot()
         self.queue_preview()
 
+    def status_rank(self, station):
+        s = self.kibo.display_spot(station, self.target_pet)
+        if self.sort_column == 2:
+            return ("未知", "未刷新", "未刷满", "已刷新", "已刷满").index(
+                refresh_text(s, self.kibo.display.get(self.world), self.target_pet)
+            )
+        value = self.kibo.catalogue_rarity(s, self.target_pet)
+        if value == "特殊":
+            return 0.5
+        return RARITY_ORDER.index(RARITIES.index(value)) if value in RARITIES else -1
+
     def sort_places(self, column):
-        if column not in (0, 1):
+        if not 0 <= column < self.places.columnCount():
             return
         selected = self.spot
         self.descending = not self.descending if self.sort_column == column else False
@@ -1144,6 +1199,10 @@ class App(QWidget):
         self.places.horizontalHeader().setSortIndicator(
             column, Qt.DescendingOrder if self.descending else Qt.AscendingOrder
         )
+        self.places.horizontalHeader().viewport().update()
+        self.resort_places(selected)
+
+    def resort_places(self, selected):
         self.preview()
         if selected in self.chart.spots:
             self.places.selectRow(self.chart.spots.index(selected))
@@ -1400,6 +1459,11 @@ class App(QWidget):
 
     def update_status(self):
         f = self.kibo.display.get(self.world)
+        if self.sort_column in (2, 3):
+            ranks = [self.status_rank(s) for s in self.chart.spots]
+            if ranks != sorted(ranks, reverse=self.descending):
+                self.resort_places(self.spot)
+                return
         unit = "个种族" if self.mode == book.FAMILY else "种奇波"
         recent = self.kibo.current if self.kibo.is_current(self.world) else None
         live = sum(self.kibo.is_current(self.world, obj) for obj in recent.groups) if recent else 0
@@ -1411,12 +1475,35 @@ class App(QWidget):
             if saved
             else ""
         )
+        tooltip = f"本次读取 {live} 组，沿用上次记录 {saved} 组。到站后重新核实。"
+        if f and f.markers:
+            confirmed = {
+                obj for obj, codes in f.rarities.items()
+                if obj in f.groups and any(
+                    bit == "1" and code in "12345"
+                    for bit, code in zip(f.groups[obj][1], codes)
+                )
+            }
+            count = len(confirmed | f.markers.keys())
+            note = f" · 特殊 {count} 处" + (f" · 已读 {live} 组" if recent else " · 上次记录")
+            tooltip += (
+                f"\n已记录特殊点位 {len(f.markers)} 处，合并当前点位并去重后共 {count} 处。"
+                "未加载区域可能还有特殊奇波。"
+            )
         self.summary.setText(f"{len(self.groups)} {unit}{note}")
-        self.summary.setToolTip(f"本次读取 {live} 组，沿用上次记录 {saved} 组。到站后重新核实。")
+        self.summary.setToolTip(tooltip)
+        rare_tiles = []
         for index, (pet, (tile, name)) in enumerate(self.tiles.items()):
             target = None if self.mode == book.FAMILY else pet
-            spots = self.groups[pet]
-            counts = [alive(self.kibo.display_spot(s, target), f, target) for s in spots]
+            spots = [self.kibo.display_spot(s, target) for s in self.groups[pet]]
+            counts = [alive(s, f, target) for s in spots]
+            has_rare = bool(f) and any(
+                (s.object_id in f.rarities or s.object_id in f.markers)
+                and self.kibo.catalogue_rarity(s, target) in RARE_NAMES
+                for s in spots
+            )
+            if has_rare:
+                rare_tiles.append(index // self.pets.columnCount())
             previous = sum(
                 n is not None and not self.kibo.is_current(self.world, s.object_id)
                 for s, n in zip(spots, counts)
@@ -1426,7 +1513,7 @@ class App(QWidget):
             value = str(n) if n or None not in counts else "?"
             color = "#14814d" if n else "#cb4139" if value == "0" else "#72888c"
             selected = pet == self.pet
-            key = (value, selected, previous, missing)
+            key = (value, selected, previous, missing, has_rare)
             if getattr(tile, "key", None) == key:
                 continue
             tile.key = key
@@ -1438,16 +1525,10 @@ class App(QWidget):
             cell = self.pets.item(*divmod(index, self.pets.columnCount()))
             cell.setToolTip(book.title(pet, self.mode) + " · " + " · ".join(info))
             cell.setData(Qt.AccessibleTextRole, f"{book.title(pet, self.mode)}，数量 {value}")
-            tile.setStyleSheet(
-                "QFrame#tile{margin:2px;border-radius:12px;"
-                + (
-                    "background:#e2efff;border:2px solid #3276d9;"
-                    if selected
-                    else "background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #f0f6ff,stop:1 #fbfdff);border:1px solid #dee9f6;"
-                )
-                + "}"
-            )
+            tile.set_highlight(has_rare, selected)
             name.setText(f'{book.title(pet, self.mode)}<b style="color:{color}">({value})</b>')
+        self.pet_hints.set_rows(rare_tiles)
+        rare_places = []
         for i, station in enumerate(self.chart.spots):
             s = self.kibo.display_spot(station, self.target_pet)
             item = self.places.item(i, 2)
@@ -1460,21 +1541,14 @@ class App(QWidget):
                     )
                 )
             )
-            rare = self.places.item(i, 3)
-            rare.setText(rarity_text(s, f, self.target_pet))
-            rare.setForeground(
-                QColor(
-                    {
-                        "闪光": "#976005",
-                        "异色": "#2463c9",
-                        "星彩": "#9341b3",
-                        "闪光异色": "#be4b32",
-                        "闪光星彩": "#be376c",
-                        "未知": "#7d91ab",
-                    }.get(rare.text(), "#354f70")
-                )
-            )
-            rare.setToolTip(f"{rare.text()} · {item.toolTip()}")
+            rarity = self.kibo.catalogue_rarity(s, self.target_pet)
+            if set_rarity(self.places, i, rarity):
+                rare_places.append(i)
+            self.places.item(i, 3).setToolTip(f"{rarity} · {item.toolTip()}")
+        self.place_hints.set_rows(rare_places)
+        if bool(rare_places) != bool(self.avatar.property("rare")):
+            self.avatar.setProperty("rare", bool(rare_places))
+            self.avatar.style().polish(self.avatar)
         self.chart.hero = self.frame if self.frame and self.frame.world == self.world else None
         self.chart.redraw()
         self.sweep_hint.setText(
@@ -1549,6 +1623,7 @@ class App(QWidget):
         self.run_log.begin(title, worker=owner != 2)
         for tab in self.pages.buttons():
             tab.setEnabled(self.pages.id(tab) in (owner, 5))
+        self.switch_page(5)
 
     def end_run(self, message=None, failed=False):
         self.run_log.finish(message, failed)
@@ -1673,7 +1748,86 @@ class App(QWidget):
         self.preview()
         self.message.setText("用户路径已删除，当前使用默认路径。")
 
-    def attach(self, _checked=False, *, resume_pid=None):
+    def toggle_connection(self):
+        if self.session.owned or self.frame is not None:
+            if self.capture or (self.chest_page and self.chest_page.busy()):
+                self.message.setText("请先结束路径录制或编辑。")
+                return
+            self.disconnect_pending = True
+            if self.tasks and self.tasks.active:
+                self.tasks.stop()
+            if self.worker:
+                CANCEL.touch()
+            if self.editor and self.editor.test_handle is not None:
+                self.editor.stop_test()
+            self.finish_disconnect()
+            return
+        choice = QMessageBox(dialog_parent(self))
+        choice.setWindowTitle("连接游戏")
+        choice.setText("选择运行模式")
+        choice.setInformativeText(
+            "前台模式需要游戏保持焦点，按 Esc 停止。\n"
+            "后台模式使用 Lua 输入，请勿最小化游戏，按 Ctrl+F5 停止并暂停游戏。"
+        )
+        front = choice.addButton("前台模式", QMessageBox.AcceptRole)
+        back = choice.addButton("后台模式", QMessageBox.ActionRole)
+        choice.addButton("取消", QMessageBox.RejectRole)
+        choice.setDefaultButton(front)
+        choice.exec()
+        if choice.clickedButton() is front:
+            self.attach()
+        elif choice.clickedButton() is back and self.confirm_background():
+            self.attach(use_background=True)
+
+    def confirm_background(self):
+        warning = QMessageBox(dialog_parent(self))
+        warning.setIcon(QMessageBox.Warning)
+        warning.setWindowTitle("后台模式风险提示")
+        warning.setText("使用后台模式会提高账号风险。")
+        warning.setInformativeText("请了解并自行评估风险后再决定是否继续。取消后不会连接游戏。")
+        proceed = warning.addButton("继续使用后台模式", QMessageBox.AcceptRole)
+        cancel = warning.addButton("取消", QMessageBox.RejectRole)
+        warning.setDefaultButton(cancel)
+        warning.setEscapeButton(cancel)
+        warning.exec()
+        return warning.clickedButton() is proceed
+
+    def finish_disconnect(self):
+        self.connect.setEnabled(False)
+        self.connect.setText("断开中…")
+        if (self.worker or (self.tasks and self.tasks.active)
+                or (self.editor and self.editor.test_handle is not None)):
+            return
+        self.disconnect_pending = False
+        try:
+            self.route_publisher.close()
+            if self.chest_page:
+                self.chest_page.disconnect_feed()
+            self.session.close()
+        except OSError as exc:
+            self.message.setText(f"断开时清理会话失败 · {exc}")
+        else:
+            self.message.setText("已断开游戏连接")
+        os.environ.pop("KIBO_GAME_PID", None)
+        self.frame = self.game_pid = self.connect_started = None
+        self.live = {}
+        self.kibo.current = None
+        self.kibo.by_world.clear()
+        self.set_input_mode(False)
+        self.state.setText("●  未连接")
+        self.state.setToolTip("")
+        self.connect.setText("连接游戏")
+        self.connect.setToolTip("选择前台模式或后台模式")
+        self.connect.setEnabled(True)
+
+    def set_input_mode(self, enabled):
+        background.enabled = enabled
+        self.stop_hint.setText(f"{background.shortcut()}  停止扫荡")
+        self.test_path_button.setToolTip(f"沿路径经过所有站点，不战斗、不捕捉，{background.shortcut()} 停止。")
+        if self.chest_page:
+            self.chest_page.stop.setText(f"停止  {background.shortcut()}")
+
+    def attach(self, _checked=False, *, resume_pid=None, use_background=False):
         from game_connection import game_window, resolve, session_root
 
         if (self.worker or self.capture or (self.tasks and self.tasks.active)
@@ -1694,9 +1848,10 @@ class App(QWidget):
             if root != self.session.root:
                 # Modules bind their state files at import. Reopen only after a clean close.
                 if dialog_parent(self).close():
-                    self.reconnect = selected
+                    self.reconnect = (pid, root, use_background)
                 return
-            self.session.connect()
+            self.session.connect(background=use_background)
+            self.set_input_mode(use_background)
             os.environ["KIBO_GAME_PID"] = str(pid)
             self.connect_started = monotonic()
             self.message.setText(f"已选择游戏进程 {pid}，等待 AzurLua 返回数据。")
@@ -1777,7 +1932,8 @@ class App(QWidget):
         self.go.setText("停止测试" if test_path else "停止扫荡")
         self.begin_run(0, f"{'测试路径' if test_path else '一键扫荡'} · {book.title(self.pet, self.mode)}")
         self.running(True)
-        self.message.setText("测试路径中 · 不战斗、不捕捉 · Esc 停止" if test_path else "扫荡中 · Esc 停止")
+        action = "测试路径中 · 不战斗、不捕捉" if test_path else "扫荡中"
+        self.message.setText(f"{action} · {background.shortcut()} 停止")
 
     def stop(self):
         CANCEL.touch()
@@ -1919,11 +2075,13 @@ class App(QWidget):
             if self.connect_started is not None:
                 self.message.setText(f"游戏已连接 · PID {self.game_pid}")
                 self.connect_started = None
-            self.state.setText(f"●  {WORLDS.get(f.world, f.world)}")
+            mode_name = "后台" if background.enabled else "前台"
+            self.state.setText(f"●  {mode_name} · {WORLDS.get(f.world, f.world)}")
             if self.state.styleSheet():
                 self.state.setStyleSheet("")
-            self.connect.setEnabled(False)
+            self.connect.setEnabled(True)
             self.connect.setText("已连接")
+            self.connect.setToolTip(f"{mode_name}模式 · 点击断开连接")
             self.state.setToolTip(f"游戏已连接 · PID {self.game_pid}")
         except (ValueError, OSError, KeyError, IndexError) as e:
             self.frame = None
@@ -1941,7 +2099,7 @@ class App(QWidget):
             if not self.state.styleSheet():
                 self.state.setStyleSheet("color:#976005")
             self.connect.setEnabled(True)
-            self.connect.setText("连接游戏")
+            self.connect.setText("断开连接" if self.session.owned else "连接游戏")
             if self.connect_started is not None:
                 if monotonic() - self.connect_started < 5:
                     self.connect.setEnabled(False)
@@ -2025,6 +2183,9 @@ class App(QWidget):
                 self.tasks.tick()
             self.sync_preview()
 
+        if self.disconnect_pending:
+            self.finish_disconnect()
+
     def closeEvent(self, event):
         if self.editor and self.editor.test_handle is not None:
             self.editor.stop_test()
@@ -2100,11 +2261,16 @@ if __name__ == "__main__":
     window = ScaledWindow(u)
     window.show()
     if "--connect" in sys.argv:
-        QTimer.singleShot(0, lambda: u.attach(resume_pid=int(pending) if pending.isdecimal() else None))
+        resume_background = os.environ.pop("KIBO_RESUME_BACKGROUND", "") == "1"
+        QTimer.singleShot(0, lambda: u.attach(
+            resume_pid=int(pending) if pending.isdecimal() else None,
+            use_background=resume_background,
+        ))
     result = app.exec()
     if u.reconnect:
-        pid, root = u.reconnect
+        pid, root, use_background = u.reconnect
         lock.unlock()
-        env = dict(os.environ, AZURLUA_ROOT=str(root), KIBO_GAME_PID=str(pid))
+        env = dict(os.environ, AZURLUA_ROOT=str(root), KIBO_GAME_PID=str(pid),
+                   KIBO_RESUME_BACKGROUND=str(int(use_background)))
         subprocess.Popen([sys.executable, "-B", str(BASE / "portable.py"), "--connect"], env=env)
     sys.exit(result)

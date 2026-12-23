@@ -1,6 +1,4 @@
 PySide6-Essentials==6.8.3
 pywin32>=306
-mss>=10,<11
 numpy>=1.26,<3
-opencv-python-headless>=4.10,<6
 scipy>=1.11,<2

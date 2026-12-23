@@ -2,8 +2,8 @@
 
 from dataclasses import replace
 
-from model import WORLDS
-from records import LiveRarities
+from model import RARITIES, WORLDS, rarity_text
+from records import LiveRarities, special_hints
 
 
 class KiboCache:
@@ -46,6 +46,27 @@ class KiboCache:
                     return variant
         return spot
 
+    def catalogue_rarity(self, spot, pet):
+        view = self.display.get(spot.world)
+        obj = spot.object_id
+        if not view or obj not in view.markers:
+            return rarity_text(spot, view, pet)
+        detail = view.markers[obj]
+        if detail:
+            gid, slot, code = detail
+            if gid == spot.group_id and any(
+                p.slot == slot and (pet is None or p.pet == pet) for p in spot.sites
+            ):
+                return RARITIES[code]
+        elif not spot.conditional and not spot.roaming and len(spot.sites) == spot.capacity:
+            # A group marker alone cannot identify a form in a mixed group.
+            if pet is None or spot.forms == (pet,):
+                known = rarity_text(spot, view, pet)
+                if self.is_current(spot.world, obj) and known in RARITIES[1:]:
+                    return known
+                return "特殊"
+        return rarity_text(spot, view, pet)
+
     def observe(self, frame):
         """Accept confirmed groups only. A missing row must not erase a known count."""
         self.current = None
@@ -78,6 +99,7 @@ class KiboCache:
             if shown != codes:
                 changes[obj] = shown
         previous = self.display.get(world)
+        hints = special_hints(previous.markers if previous else {}, self.current)
         if not changes and (previous is old or not previous):
             self.display[world] = merged
         else:
@@ -87,6 +109,9 @@ class KiboCache:
                 else self.current
             )
             self.display[world], _ = self._merge(view, previous)
+
+        if hints != frame.markers:
+            self.display[world] = replace(self.display[world], markers=hints)
 
     def _merge(self, frame, old):
         world = frame.world

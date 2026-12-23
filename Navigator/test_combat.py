@@ -7,8 +7,6 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-import cv2
-import numpy as np
 import win32file
 from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtGui import QWheelEvent
@@ -17,7 +15,6 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 
 import app
 import combat
-import defense
 import model
 import rotation as rot
 import tracker
@@ -1466,9 +1463,9 @@ class CombatTests(TestCase):
 
     def test_defense(self):
         h = rot.active(self.sim.f)
-        self.b.respond("yellow", h)
-        self.b.respond("red", h)
-        self.b.respond("yellow", replace(h, counter=0))
+        self.b.respond("parry", h)
+        self.b.respond("dodge", h)
+        self.b.respond("parry", replace(h, counter=0))
         self.assertEqual(
             self.sim.down,
             ["right", "left", combat.vk.VK_LSHIFT, "left", combat.vk.VK_LSHIFT, "left"],
@@ -1607,7 +1604,7 @@ class CombatTests(TestCase):
         self.b.acquire()
         self.b.plan = replace(rot.DEFAULT, defend=True, counter_time=0.6)
         self.b.watch = Mock()
-        cues = iter(["yellow"])
+        cues = iter(["parry"])
         self.b.watch.sample.side_effect = lambda now: next(cues, None) if now >= at else None
         base = decode(row())
         self.b.watch.observe.side_effect = lambda now, f: replace(
@@ -1703,42 +1700,6 @@ class CombatTests(TestCase):
             self.b.action(rot.Step(rot.XIAOYU, "heavy"))
         self.assertFalse(self.sim.held)
         self.assertEqual(self.sim.down, ["left", "right"])
-
-    def test_persistent_yellow_and_red_priority(self):
-        watch = defense.Watch.__new__(defense.Watch)
-        watch.pending = {}
-        watch.last = {}
-        watch.record("yellow", 0)
-        self.assertEqual(watch.sample(0), "yellow")
-        for n in range(1, 40):
-            watch.record("yellow", n / 20)
-        self.assertIsNone(watch.sample(2))
-        watch.record(None, 2.3)
-        watch.record("yellow", 2.4)
-        watch.record("red", 2.43)
-        self.assertEqual(watch.sample(2.44), "red")
-        self.assertIsNone(watch.sample(2.45))
-
-    def test_bloom_red_drives_dodge_and_counter(self):
-        frame = np.zeros((540, 960, 4), np.uint8)
-        cv2.line(frame, (400, 240), (560, 240), (8, 15, 255), 3)
-        cv2.line(frame, (480, 160), (480, 320), (8, 15, 255), 3)
-        cv2.circle(frame, (480, 240), 9, (255, 255, 255), -1)
-        cue = defense.identify(frame)
-        self.assertEqual(cue, "red")
-        self.b.respond(cue, rot.active(self.sim.f))
-        self.assertEqual(self.sim.down, [combat.vk.VK_LSHIFT, "left"])
-        self.assertFalse(self.sim.held)
-
-    def test_flash_cross(self):
-        for color, value in [("yellow", (10, 214, 255)), ("red", (8, 15, 255))]:
-            frame = np.zeros((540, 960, 4), np.uint8)
-            cv2.line(frame, (400, 240), (560, 240), value, 3)
-            self.assertIsNone(defense.identify(frame))
-            cv2.line(frame, (480, 160), (480, 320), value, 3)
-            self.assertEqual(defense.identify(frame), color)
-            cv2.circle(frame, (480, 240), 90, value, -1)
-            self.assertIsNone(defense.identify(frame))
 
     def test_editor(self):
         q = QApplication.instance() or QApplication([])
