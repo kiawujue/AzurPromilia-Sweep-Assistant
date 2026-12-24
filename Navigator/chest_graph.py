@@ -121,7 +121,7 @@ class ChestGraph(TaskShape):
             edge.rebuild()
             self.edges.append(edge)
             self.original[key] = self.signature(edge)
-        # Give isolated candidates a hit target even when both radii are zero.
+        # Keep a hit target for every chest while editing its connections.
         self.edges.extend(Edge(("station",k),[v],False) for k,v in stations.items())
         self.refresh_pads()
         self.initial = deepcopy((self.edges,self.vertices,self.extra_pads))

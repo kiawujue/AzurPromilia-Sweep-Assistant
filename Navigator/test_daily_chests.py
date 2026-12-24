@@ -62,19 +62,33 @@ class DailyTests(TestCase):
         self.assertCountEqual([l.spot.line for l in legs], active.keys())
         self.assertGreater(sum(l.node is not None for l in legs), 1)
 
-    def test_adjustable_radii(self):
-        daily.save_radii(120, 85)
-        board = daily.Board(101,{},{})
-        self.assertEqual(len(board.entries[1010010]),2)
-        for a,box in board.boxes.items():
-            dist,k = min((box.distance(b),k) for k,b in board.boxes.items() if k!=a)
-            if dist <= 85:
-                self.assertIn(k, board.network[a])
-            self.assertTrue(all(box.distance(board.boxes[b]) <= 85 for b in board.network[a]))
-        daily.save_radii(0,0)
-        empty = daily.Board(101,{}, {})
-        self.assertFalse(any(empty.entries.values()))
-        self.assertFalse(empty.neighbors)
+    def test_legacy_zero_chest_radius_and_automatic_connections(self):
+        path = daily.DATA / "routes" / "chest-radii.json"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("[120, 0]", "utf8")
+        self.assertEqual(daily.read_pad_radius(), 120)
+        self.assertEqual(len(daily.Board(101, {}, {}).entries[1010010]), 2)
+        from chest_graph import ChestGraph
+        for radius in (120, 0):
+            daily.save_pad_radius(radius)
+            for world in (100, 101):
+                board = daily.Board(world, {}, {})
+                for avoid in (False, True):
+                    board.route(avoid)
+                    self.assertEqual(len(board.neighbors), len(board.boxes) - 1)
+                    self.assertEqual(set(board.shortest()), set(board.boxes))
+                    self.assertEqual(set(board.shortest(next(iter(board.boxes)))), set(board.boxes))
+                    self.assertEqual(ChestGraph(board, []).reachable(), set(board.boxes))
+                    if radius == 0:
+                        self.assertEqual(sum(map(len, board.entries.values())), 1)
+
+    def test_reconnect_without_reinstating_deleted_edge(self):
+        a, b = next(iter(self.base.neighbors))
+        doc = daily.read(100)
+        doc["network"] = {"removed": [[a, b]], "vertices": {}, "edges": []}
+        board = daily.Board(100, {}, {}, data=doc)
+        self.assertNotIn(b, board.network[a])
+        self.assertEqual(set(board.shortest(a)), set(board.boxes))
 
     def test_fresh_route_matches_exhaustive_orders(self):
         import itertools
@@ -219,7 +233,7 @@ class DailyTests(TestCase):
         shape.update({station})
         shape.save_network()
         for radius in (150,180):
-            daily.save_radii(radius,200)
+            daily.save_pad_radius(radius)
             again = daily.Board(100,{1:box},{})
             leg = again.route(False)[0]
             self.assertEqual(leg.spot,box.point)

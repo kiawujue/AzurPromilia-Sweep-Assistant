@@ -306,7 +306,42 @@ class WiringTests(TestCase):
         self.assertEqual(lines[1].points, [extra.point, self.a.point])
         self.assertEqual(lines[-1].points, [other, self.b.point])
 
-    def test_mixed_modes_ignore_original_controls_at_50m(self):
+    def test_shared_pad_does_not_mix_an_independent_departure(self):
+        from route_overview import Leg
+
+        untouched = stop(4,0,160)
+        original = [self.pad, XYZ(-20,18,50), XYZ(-9,12,120), untouched.point]
+        extra = stop(3,60,4)
+        groups = [
+            [Leg(self.a,self.pad,[self.pad,self.a.point],automatic=True),
+             Leg(untouched,self.pad,original,automatic=True)],
+            [Leg(extra,self.pad,[self.pad,extra.point],automatic=True)],
+        ]
+        links = list(task_paths.layout(groups,10,single=True))
+        self.assertTrue(any(link.mixed for link in links))
+        saved = next(link for link in links if link.stop is untouched)
+        self.assertEqual(saved.points,original)
+        self.assertEqual(saved.node,self.pad)
+        self.assertFalse(saved.planned or saved.mixed)
+        self.assertNotIn("4",task_paths.worker_chains(links,{1,4},{}))
+
+    def test_same_predecessor_retains_curve_in_mixed_run(self):
+        from route_overview import Leg
+
+        extra = stop(3,60,4)
+        curve = [self.a.point, XYZ(125,14,12), self.b.point]
+        groups = [
+            [Leg(self.a,self.pad,[self.pad,self.a.point],automatic=True),
+             Leg(self.b,None,curve,automatic=True)],
+            [Leg(extra,self.pad,[self.pad,extra.point],automatic=True)],
+        ]
+        links = list(task_paths.layout(groups,10,single=True))
+        self.assertEqual([link.stop.ident for link in links],[3,1,2])
+        self.assertEqual(links[-1].points,curve)
+        self.assertFalse(links[-1].mixed)
+        self.assertTrue(links[-1].planned)
+
+    def test_replan_inserted_stops_at_50m(self):
         from route_overview import Leg
 
         extra = stop(3, 60, 8)

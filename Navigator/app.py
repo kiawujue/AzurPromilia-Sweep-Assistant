@@ -355,8 +355,14 @@ class App(QWidget):
         self.preview_check = QCheckBox("游戏内显示路径")
         self.preview_check.setChecked(route_preview.SETTING.is_file())
         self.preview_check.setCursor(Qt.PointingHandCursor)
-        self.preview_check.setToolTip("显示当前奇波或野生宝箱路线。扫荡、测试和定时任务仅显示正在执行的那一项。")
+        self.preview_check.setToolTip("显示当前路线。定时任务显示游戏所在地图的全部任务路线，粉色为混合路段。")
         self.preview_check.clicked.connect(self.toggle_preview)
+        box = self.overview.preview_check
+        box.setToolTip(self.preview_check.toolTip())
+        box.setChecked(self.preview_check.isChecked())
+        self.preview_check.toggled.connect(box.setChecked)
+        box.toggled.connect(self.preview_check.setChecked)
+        box.clicked.connect(self.toggle_preview)
         self.worldbar.addWidget(self.preview_check)
         self.strict_check = QCheckBox("精密导航")
         self.strict_check.setChecked(STRICT_NAVIGATION.is_file())
@@ -2175,7 +2181,7 @@ class App(QWidget):
     def sync_preview(self):
         scheduled = self.tasks and self.tasks.active
         worker = self.tasks.worker if scheduled else self.worker
-        if not self.preview_check.isChecked() or (scheduled and worker is None):
+        if not self.preview_check.isChecked():
             if self.route_publisher.header:
                 self.route_publisher.close()
             return
@@ -2183,7 +2189,14 @@ class App(QWidget):
             chest = self.chest_page if self.chest_page and not scheduled and (
                 self.stack.currentIndex() == 4 or self.chest_page.running
             ) else None
-            if chest and (worker is None or chest.running):
+            page = self.stack.currentIndex()
+            if scheduled or (self.tasks and worker is None and (
+                page == 2 or (page == 5 and self.overview.owner == 2)
+            )):
+                world = self.frame.world if self.frame else self.overview.chart.world
+                data = self.overview.game_preview(world) if world in self.pools else ("", {})
+                self.route_publisher.update_schedule(data, worker is not None)
+            elif chest and (worker is None or chest.running):
                 self.route_publisher.update(chest.chart, chest.running, chest=True)
             else:
                 self.route_publisher.update(self.chart, worker is not None)

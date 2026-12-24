@@ -114,6 +114,38 @@ class TaskEditorTests(TestCase):
                 day.today.return_value.isoformat.return_value = "2099-01-01"
                 self.assertFalse(t.done_today(t.items[1]))
 
+    def test_round_limit_counts_complete_passes_and_survives_export(self):
+        t = self.t
+        t.name.setText("循环测试")
+        t.kind.setCurrentIndex(1)
+        t.items = [[0, tasks.SCAN, 0, "follow"]]
+        self.assertEqual(t.rounds.text(), "∞")
+        t.rounds.setValue(2)
+        doc = tasks.task_document(self.host, t.draft())
+        task, _ = tasks.unpack_task(self.host, doc, [])
+        self.assertEqual(task["rounds"], 2)
+        t.data = [task]
+        t.load(0)
+        self.assertEqual(t.rounds.value(), 2)
+        t.items *= 2
+        t.round, t.pos, t.skipped, t.dispatched = 1, 0, 0, True
+        with patch.object(t, "menu_worker") as menu:
+            t.next_item()
+            menu.assert_not_called()
+            t.next_item()
+            menu.assert_called_once_with("pausing")
+            menu.reset_mock()
+            t.next_item()
+            menu.assert_not_called()
+            t.next_item()
+            menu.assert_called_once_with("finishing")
+            self.assertEqual(t.round, 2)
+        t.rounds.setValue(0)
+        self.assertEqual(t.rounds.text(), "∞")
+        doc["task"]["rounds"] = -1
+        with self.assertRaises(ValueError):
+            tasks.unpack_task(self.host, doc, [])
+
     def test_skip_empty_once_then_recheck_after_loop_interval(self):
         t, host = self.t, self.host
         host.nav = QWidget()

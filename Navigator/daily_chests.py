@@ -6,7 +6,7 @@ Only live IDs are used for collection. Wiki IDs remain stable for editing.
 """
 import json
 from heapq import heappop, heappush
-from itertools import pairwise
+from itertools import combinations, pairwise
 from functools import lru_cache
 from types import SimpleNamespace
 
@@ -27,22 +27,22 @@ def rows(world):
     return data[str(world)]
 
 
-def read_radii():
+def read_pad_radius():
     try:
-        values = json.loads((DATA / "routes" / "chest-radii.json").read_text("utf8"))
-        if isinstance(values, list) and len(values) == 2 and all(
-            type(v) is int and 0 <= v <= 2000 for v in values
-        ):
-            return tuple(values)
+        value = json.loads((DATA / "routes" / "chest-radii.json").read_text("utf8"))
+        if isinstance(value, list) and value:  # Legacy [transfer radius, chest radius].
+            value = value[0]
+        if type(value) is int and 0 <= value <= 2000:
+            return value
     except (ValueError, OSError):
         pass
-    return 150, 200
+    return 150
 
 
-def save_radii(pad, chest):
+def save_pad_radius(pad):
     path = DATA / "routes" / "chest-radii.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    sharing.write_json(path, [pad, chest])
+    sharing.write_json(path, pad)
 
 
 def filename(world):
@@ -126,7 +126,7 @@ class Board:
             if not a or name != shortcut(a,b):
                 raise ValueError("直连编号无效")
             self.links[name] = self.build(a, b).edges[0]
-        self.pad_radius, self.chest_radius = read_radii()
+        self.pad_radius = read_pad_radius()
         self.avoid = False
         self.used = set()
         self.used_global = set()
@@ -282,27 +282,59 @@ class Board:
             b = self.anchors.get(b.id,b)
             return landing_path(self.world, XYZ(a.x,a.y,a.z), XYZ(b.x,b.y,b.z), zones)
 
-        for key, box in spots.items():
-            for n in self.nodes.values():
-                if (n.unlocked is False or n.id in sweep.BORDERS
-                        or box.distance(n) > self.pad_radius
+        from chest_graph import install, pair
+        install(self)
+        removed = {pair(a, b) for a, b in self.doc.get("network", {}).get("removed", [])}
+
+        # Start with the user's connected components, including hand-drawn vertices.
+        # Kruskal adds only the shortest missing links, never a deleted edge.
+        parent = {k: k for k in self.network}
+
+        def root(k):
+            while parent[k] != k:
+                parent[k] = parent[parent[k]]
+                k = parent[k]
+            return k
+
+        for a, links in self.network.items():
+            for b in links:
+                parent[root(a)] = root(b)
+        points = {k: self.anchors.get(k, box) for k, box in spots.items()}
+
+        def distance(a, b):
+            return (a.x - b.x) ** 2 + (a.z - b.z) ** 2
+
+        candidates = sorted((distance(points[a], points[b]), a, b)
+                            for a, b in combinations(sorted(spots), 2))
+        for _, a, b in candidates:
+            if root(a) == root(b) or (a, b) in removed:
+                continue
+            forward = segment(spots[a], spots[b])
+            reverse = segment(spots[b], spots[a])
+            if forward and reverse:
+                self.network[a][b] = forward
+                self.network[b][a] = reverse
+                self.neighbors[a, b] = forward
+                parent[root(a)] = root(b)
+
+        # Respect the requested landing radius. Only a component without any
+        # entrance needs one nearest usable landing outside it.
+        served = {root(k) for entries in self.entries.values() for k in entries}
+        landings = []
+        for n in self.nodes.values():
+            if n.unlocked is False or n.id in sweep.BORDERS:
+                continue
+            for k, box in spots.items():
+                if (k in self.entries[n.id] or (f"p{n.id}", k) in removed
                         or not sweep.usable_landing(n.id, box.point)):
                     continue
-                if path := segment(n,box):
-                    self.entries[n.id][key] = path
-            candidates = sorted((box.distance(other), k) for k,other in spots.items() if k != key)
-            for distance, k in candidates:
-                if distance > self.chest_radius:
-                    break
-                if path := segment(box,spots[k]):
-                    self.network[key][k] = path
-                    if reverse := segment(spots[k],box):
-                        self.network[k][key] = reverse
-                    self.neighbors.setdefault(tuple(sorted((key,k))),path)
-                    break
-
-        from chest_graph import install
-        install(self)
+                landings.append((distance(n, points[k]), n.id, k))
+        for d, node, k in sorted(landings):
+            if d > self.pad_radius ** 2 and root(k) in served:
+                continue
+            if path := segment(self.nodes[node], spots[k]):
+                self.entries[node][k] = path
+                served.add(root(k))
         self.candidates = {n:list(paths.values()) for n,paths in self.entries.items()}
 
     def connect_missing(self, reachable):

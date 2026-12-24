@@ -632,8 +632,9 @@ class RouteCapture:
         self.completed = completed
         self.reserved = reserved
 
-    def move(self, driver, f, point, *, battle_check=None):
+    def move(self, driver, f, point, *, battle_check=None, keep_for_capture=False):
         mover = Travel(driver, log, transit=True)
+        mover.keep_for_capture = keep_for_capture
         mover.battle_check = battle_check
         if getattr(self, "precise", None) is not None:
             mover.strict = self.precise
@@ -762,6 +763,21 @@ def station_parts(spot, frame, options):
         live = [p for p in live if p not in members]
         origin = anchor
     return parts
+
+
+def prepare_station_capture(mover, f, station, catcher, plan, boss):
+    """Check the entire live station before committing to a dismount or attack."""
+    if not catcher:
+        return f, False, False
+    if f.mounted and not boss and station.y is not None and f.y - station.y > 5 and site_count(station, f):
+        # Descend into throw range without triggering a plunge attack.
+        mover.keep_for_capture = True
+        f = mover.descend(f, station)
+    pending = catcher.pending()
+    if pending and f.mounted and not boss and catcher.can_ride is True:
+        catcher.run(plan, mounted=True)
+        return f, True, True
+    return f, pending, False
 
 
 def fight_site(driver, steps, catcher=None, *, progress=None):
@@ -2185,17 +2201,14 @@ class Driver:
                     if options
                     else nullcontext() as catcher
                 ):
-                    if (catcher and f.mounted and not boss_here and part.y is not None
-                            and f.y - part.y > 5 and site_count(part, f)):
-                        # Cruise may end directly above the group, outside throw range.
-                        f = mover.descend(f, part)
-                    capturing = catcher and catcher.pending()
+                    f, capturing, captured_mounted = prepare_station_capture(
+                        mover, f, part, catcher, steps, boss_here
+                    )
                     if not site_count(self.spot, f) and not capturing:
                         log("未刷新或状态未知，保持骑乘继续")
                         complete = False
                         continue
-                    if capturing and f.mounted and not boss_here and catcher.can_ride is True:
-                        catcher.run(steps, mounted=True)
+                    if captured_mounted:
                         fought = True
                         # Never fall through to an attack while mounted, even on
                         # an inconclusive refresh or an incomplete split group.
@@ -3097,6 +3110,8 @@ class MixedSweep:
             self.attempted.add(link.stop.key)
             approach = Travel(mover.d, log, transit=True)
             approach.spot = link.stop.point
+            # An inserted stop can have different capture rules from its parent task.
+            approach.keep_for_capture = link.stop.kind in ("奇波扫荡", "特殊奇波捕捉")
             settings = self.config.get("precision", {})
             approach.strict = settings.get(task_paths.tag(link.stop), settings.get(link.stop.kind, mover.strict))
             approach.strict_height = mover.strict_height
@@ -3277,29 +3292,40 @@ class MixedSweep:
         if not driver.capture_only and rotation.blocker(f, plan):
             return
         if station.dist(f) > 4 or abs(station.y - f.y) > 5:
-            travel.move(driver, f, station, battle_check=None if driver.capture_only else battle)
+            travel.move(driver, f, station, battle_check=None if driver.capture_only else battle,
+                        keep_for_capture=driver.capture_only or bool(options))
         f = driver.wait(lambda v: v.mode == "play" and v.groups_ready and v.scanned and v.mount >= 0)
         if not site_count(station, f):
             return
         if driver.capture_only:
-            if station_rare(station, f):
-                capture_station(driver, station, self.cards, self.completed, avoid_boss=avoid)
-            return
-        if not live_member(station, f):
+            if not station_rare(station, f):
+                return
+            options = self.cards
+        elif not live_member(station, f):
             return
         mover = Travel(driver, log, transit=True)
         try:
-            if f.mounted:
-                f = mover.dismount(capture=True)
-                if f.motion_ms is not None:
-                    f = wait_landing(driver, f)
-            f = check_station_landing(mover, station, f, avoid)
-            if f.mount != 0 or not site_count(station, f):
-                return
-            eligible(f, station)
             with (Catcher(driver, options, log, completed=self.completed, monitor=True)
                   if options else nullcontext()) as catcher:
-                fight_site(driver, plan, catcher)
+                if f.mounted and not boss_site(station):
+                    f, _, captured_mounted = prepare_station_capture(
+                        mover, f, station, catcher, None if driver.capture_only else plan, boss=False
+                    )
+                    if captured_mounted:
+                        return
+                if not driver.capture_only:
+                    if f.mounted:
+                        f = mover.dismount(capture=True)
+                        if f.motion_ms is not None:
+                            f = wait_landing(driver, f)
+                    f = check_station_landing(mover, station, f, avoid)
+                    if f.mount != 0 or not site_count(station, f):
+                        return
+                    eligible(f, station)
+                    fight_site(driver, plan, catcher)
+            if driver.capture_only:
+                capture_station(driver, station, self.cards, self.completed, avoid_boss=avoid)
+                return
             f = driver.wait(lambda v: v.mode == "play" and v.mount >= 0)
             if f.in_battle and not f.mounted:
                 battle(f)

@@ -1,4 +1,4 @@
-"""World-space route exchange. Only numbers and fixed captions cross into Unity."""
+"""World-space route exchange. Coordinates and plain-text labels for Unity."""
 
 import math
 import os
@@ -39,6 +39,12 @@ def xyz(point):
     if not all(math.isfinite(v) for v in (point.x, point.y, point.z)):
         raise ValueError("路径坐标无效")
     return f"{point.x:.3f} {point.y:.3f} {point.z:.3f}"
+
+
+def point_label(spot, number):
+    boss = boss_for(spot) if spot.pet else None
+    name = boss.name if boss else spot.title
+    return " ".join(name.split()) + str(number)
 
 
 def chest_vertices(track):
@@ -110,13 +116,12 @@ def geometry(world, route, transfers, shape=None, tracks=None, detours=None, *, 
         last = index == len(stops) or stops[index].line in transfers
         color = "R" if last else "O"
         if chest_chart:
-            label = f"宝箱{chest_chart.chest_numbers[line]}"
+            label = point_label(item, chest_chart.chest_numbers[line])
             if line in chest_chart.ignored:
                 color = "D"
                 label += "(已领取)"
         else:
-            name = "BOSS" if boss_for(item) else "群居" if item.members else "单点"
-            label = f"{name}{index}"
+            label = point_label(item, index)
         rows.append(f"M {line}:end {color} {xyz(points[-1])} {label}")
         previous, bends = points[-1], []
     return (str(world) + "\n" + "\n".join(rows) if rows else ""), markers
@@ -209,6 +214,48 @@ class Navigation:
         self.select(f"{self.line}:{self.index + 1}" if self.index < len(self.vertices) else f"{self.line}:end")
 
 
+def schedule_geometry(chart):
+    """Use the overview's segment boundaries, including split landing curves."""
+    if not chart.links:
+        return "", {}
+    rows = [str(chart.world)]
+    targets = {}
+    # Like the chart, anchor labels to editable endpoints, not spawn coordinates.
+    anchors = {edge.knots[-1].line: edge.knots[-1] for edge in chart.shape.edges}
+
+    def segment(points, dashed, mixed):
+        rows.append(f"L {int(bool(dashed)) + 2 * int(bool(mixed))}")
+        rows.extend("P " + xyz(p) for p in points)
+
+    draft = getattr(chart, "editing", False)
+    if draft:
+        rows.append("G draft")
+        colors = {edge.key: link.mixed for edge, link in zip(chart.shape.edges, chart.links)}
+        for a, b, edge, j in chart.shape.lines():
+            samples = edge.samples[j] if edge else chart.shape.wire_curve(j).samples[0]
+            segment((p for _, p in samples), a.warp or b.warp, colors[edge.key] if edge else chart.is_mixed)
+
+    starts = set()
+    for i, link in enumerate(chart.links):
+        stop = link.stop
+        key = f"s{i}"
+        rows.append(f"G {key}")
+        if not draft:
+            for points, dashed in chart.leg_parts[i]:
+                segment(points, dashed, link.mixed)
+                if dashed and points:
+                    origin = xyz(points[0])
+                    if origin not in starts:
+                        starts.add(origin)
+                        rows.append(f"M {key}:0 B {origin} 起点")
+        number = chart.chest_numbers.get(i + 1, chart.visit_numbers.get(i, i + 1))
+        label = point_label(stop.point, number)
+        anchor = anchors[i + 1]
+        rows.append(f"M {key}:end {'P' if link.mixed else 'O'} {xyz(anchor)} {label}")
+        targets.setdefault(str(getattr(stop.point, "line", stop.ident)), f"{key}:end")
+    return "\n".join(rows), targets
+
+
 class Publisher:
     """UI owns visibility and the heartbeat, including while the worker is idle."""
 
@@ -254,6 +301,16 @@ class Publisher:
             )
         if chest and running and TARGET.exists():
             target = TARGET.read_text("utf8") or "-"
+        self.publish(text, target)
+
+    def update_schedule(self, data, running):
+        text, targets = data
+        target = "-"
+        if running and TARGET.exists():
+            target = targets.get(TARGET.read_text("utf8").partition(":")[0], "-")
+        self.publish(text, target)
+
+    def publish(self, text, target="-"):
         if not text:
             if self.header:
                 self.close()

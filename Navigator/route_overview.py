@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 import daily_chests
 import chest_routes
 import chests
+import route_preview
 import safe_route
 import sweep
 import task_paths
@@ -66,7 +67,7 @@ def ordinary(host, item, plan, world, *, mixed=False):
     paths = sections(route, origins, tracks, shape, detours=detours)
     ignored = host.book[w, mode][pet].ignored
     form = None if plan["family"] else pet
-    automatic = mixed
+    automatic = mixed and key is None
     if not mixed and key is not None:
         data = tasks.library(w, mode, pet).records[key]["data"]
         if plan["recorded"]:
@@ -187,12 +188,13 @@ def render(chart, groups, radius, edits=None, pins=None, nodes=None, *, single=F
     from route_view import display_legs
 
     chart.overview = []
+    chart.leg_parts = []
+    chart.is_mixed = bool(radius)
     chart.landing_paths = {}
     chart.route, chart.transfers, chart.nodes = [], {}, dict(nodes or transfer_nodes(chart.world))
     chart.selected = chart.node = None
     chart.tracks, chart.detours, chart.shape = {}, {}, None
     chart.ignored, chart.inactive, chart.dim_paths, chart.chest_numbers = set(), set(), [], {}
-    chart.avoid_boss = False
     labels = {}
     links = list(task_paths.layout(groups, radius, pins, single=single, nodes=nodes))
     chart.links = links
@@ -212,7 +214,9 @@ def render(chart, groups, radius, edits=None, pins=None, nodes=None, *, single=F
                 chart.transfers[i] = node
                 chart.nodes[node.id] = node
             original = None if chart.shape.changed(edge) else link.points
-            for points, transfer in display_legs(edge, bool(node), original):
+            parts = list(display_legs(edge, bool(node), original))
+            chart.leg_parts.append(parts)
+            for points, transfer in parts:
                 chart.overview.append((points, transfer, link.mixed))
 
     def icon(p):
@@ -359,6 +363,9 @@ class Overview(QFrame):
             bar.addWidget(tab)
         self.tabs.idClicked.connect(self.choose)
         self.tabs.button(100).setChecked(True)
+        self.game_cache = {}
+        self.preview_check = QCheckBox("游戏内显示路径")
+        bar.addWidget(self.preview_check)
         bar.addStretch()
         self.profile = QPushButton("高度图")
         self.profile.clicked.connect(self.change_view)
@@ -376,10 +383,6 @@ class Overview(QFrame):
         self.mixing.hide()
         self.chart = Chart()
         self.chart.labels = {}
-        self.lines = QCheckBox("显示连线")
-        self.lines.setChecked(True)
-        self.lines.toggled.connect(self.toggle_lines)
-        self.mix_tools.insertWidget(0, self.lines)
         self.chart.picked.connect(self.select)
         self.chart.edited.connect(self.changed)
         self.expand.clicked.connect(self.chart.enlarge)
@@ -419,10 +422,6 @@ class Overview(QFrame):
         self.delay.setSingleShot(True)
         self.delay.setInterval(150)
         self.delay.timeout.connect(self.refresh)
-
-    def toggle_lines(self, checked):
-        self.chart.show_lines = checked
-        self.chart.redraw()
 
     def change_view(self):
         if (
@@ -474,6 +473,8 @@ class Overview(QFrame):
 
     def changed(self):
         if self.chart.editing:
+            self.game_cache.clear()
+            self.host.queue_preview()
             shape = self.chart.shape
             if self.chart.profile and (shape.cuts or shape.wires):
                 self.chart.set_profile(False)
@@ -603,6 +604,8 @@ class Overview(QFrame):
 
     def attach(self, page):
         self.page = page
+        self.game_cache.clear()
+        self.preview_check.setVisible(page == 2)
         host = self.host
         if page == 2:
             self.owner = 2
@@ -643,12 +646,27 @@ class Overview(QFrame):
             self.feed.__exit__(None, None, None)
             self.feed = None
 
+    def game_preview(self, world):
+        if world not in self.game_cache:
+            if self.chart.editing and self.chart.world == world:
+                chart = self.chart
+            else:
+                host, t = self.host, self.host.tasks
+                radius = t.radius.value() if t.mixed.isChecked() else None
+                groups, _ = schedule(host, t.items, world, mixed=bool(radius))
+                chart = SimpleNamespace(world=world, redraw=lambda: None)
+                render(chart, groups, radius, t.path_edits if radius else None,
+                       t.pins if radius else None, host.pools[world], single=bool(radius))
+            self.game_cache[world] = route_preview.schedule_geometry(chart)
+        return self.game_cache[world]
+
     def queue(self):
+        self.game_cache.clear()
         if self.page == 2 or (self.enabled and self.page == 5):
             self.delay.start()
 
     def observe(self, frame):
-        if self.isHidden() or self.page not in (2, 5):
+        if self.page not in (2, 5) or (self.isHidden() and not self.preview_check.isChecked()):
             return
         self.chart.hero = frame if frame and frame.world == self.chart.world else None
         self.chart.update()
@@ -675,7 +693,7 @@ class Overview(QFrame):
                 pass
         else:
             self.close_feed()
-        if frame and frame.world == self.chart.world and any(item[1] == tasks.SPECIAL for item in items):
+        if frame and (frame.world == self.chart.world or self.preview_check.isChecked()) and any(item[1] == tasks.SPECIAL for item in items):
             key = (frame.world, frame.markers.copy(), frame.rarities.copy())
             if key != getattr(self, "rare_key", None):
                 self.rare_key = key
@@ -685,6 +703,9 @@ class Overview(QFrame):
         if self.chart.editing or self.isHidden() or self.page not in (2, 5):
             return
         host, chart = self.host, self.chart
+        # Multiple task families share this map, so no single family is exempt.
+        chart.avoid_boss = host.boss_settings.avoid
+        chart.include_boss = False
         world = chart.world
         chart.hero = host.frame if host.frame and host.frame.world == world else None
         context = (
@@ -742,6 +763,11 @@ class Overview(QFrame):
         except (ValueError, KeyError, TypeError, IndexError, OverflowError, OSError) as exc:
             notes.append(str(exc))
             count = render(chart, [], None)
+        if self.owner == 2:
+            self.game_cache.pop(world, None)
+            if self.preview_check.isChecked():
+                self.game_cache[world] = route_preview.schedule_geometry(chart)
+                host.queue_preview()
         if self.page == 2:
             self.mixing.setEnabled(not host.tasks.active)
             self.pen.setEnabled(bool(chart.shape))

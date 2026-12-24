@@ -124,25 +124,6 @@ def library(world, mode, pet):
     return Library(file, legacy)
 
 
-def planned_legs(host, item, mixed, selected=None):
-    """Mixed sweeps start from eligible spawn IDs, never a stored walk."""
-    from mixed_sweep import timed_legs
-
-    world, mode, pet, _ = item
-    entry = host.book[world, mode][pet]
-    if not mixed:
-        return entry.legs
-    form = None if mode == book.FAMILY else pet
-    spots = sorted((s for s in entry.spots
-                    if s.object_id and s.group_id and s.y is not None
-                    and (selected is None or s.line in selected)
-                    and not sweep.member_ids(s, form) <= entry.ignored
-                    and not entry.policy.blocked(s, form)), key=lambda s: s.line)
-    if not spots:
-        return []
-    return timed_legs(tuple(spots), tuple(host.pools[world].values()), entry.policy.avoid, entry.policy.include)
-
-
 def task_document(host, task):
     """Bundle named routes and the directed edits, never absolute paths or local settings."""
     from system_path import Shape
@@ -178,6 +159,7 @@ def unpack_task(host, doc, names):
     task = deepcopy(doc["task"])
     if (type(task["repeat"]) is not bool or type(task["interval"]) is not int
             or not 0 <= task["interval"] <= 604800
+            or type(task.get("rounds", 0)) is not int or not 0 <= task.get("rounds", 0) <= 999999
             or type(task.get("mixed", False)) is not bool
             or type(task.get("single", False)) is not bool
             or type(task.get("radius", 30)) is not int or not 1 <= task.get("radius", 30) <= 100
@@ -224,21 +206,10 @@ def resolve_task(app, item, *, mixed=False):
     w, m, p, key = item
     entry = app.book[w, m][p]
     policy = entry.policy
-    if key is None or mixed:
-        selected = None
-        if key is not None:
-            lib = library(w, m, p)
-            if key not in lib.records:
-                raise ValueError("用户路径已删除，请在该项重新选择路径")
-            data = lib.records[key]["data"]
-            if isinstance(data, list):
-                ids = data
-            elif "sections" in data:
-                ids = [line for part in data["sections"] for line in part["lines"]]
-            else:
-                ids = data.get("lines", data.get("path", []))
-            selected = {line for line in ids if type(line) is int}
-        legs = planned_legs(app, item, mixed, selected)
+    # Use the same source in preview and in the worker. Only the mixed
+    # planner knows whether an actual cross-task insertion exists.
+    if key is None:
+        legs = entry.legs
         path = [leg.spot.line for leg in legs]
         transfers = [leg.node for leg in legs]
         tracks = {}
@@ -287,7 +258,7 @@ def resolve_task(app, item, *, mixed=False):
         "origin": origin,
         "transfers": transfers or None,
         "family": m == book.FAMILY,
-        "system": key is None and not mixed,
+        "system": key is None,
         "avoid_boss": policy.avoid,
         "include_boss": policy.include,
         "recorded": key if tracks else None,
@@ -320,7 +291,7 @@ def capture_routes(host, world, items, *, mixed=False):
         for pet, entry in host.book[world, mode].items():
             if not entry.legs:
                 continue
-            selected = None if mixed else library(world, mode, pet).selected
+            selected = library(world, mode, pet).selected
             if selected:
                 try:
                     add([world, mode, pet, selected])
@@ -600,6 +571,7 @@ class Tasks(QWidget):
                     not isinstance(t["name"], str)
                     or type(t["repeat"]) != bool
                     or type(t["interval"]) != int
+                    or type(t.get("rounds", 0)) is not int or not 0 <= t.get("rounds", 0) <= 999999
                     or type(t.get("mixed", False)) != bool
                     or type(t.get("single", False)) is not bool
                     or type(t.get("radius", 30)) != int or not 1 <= t.get("radius", 30) <= 100
@@ -640,19 +612,27 @@ class Tasks(QWidget):
         self.interval.setValue(60)
         self.interval.setSuffix(" 秒")
         self.interval.setToolTip("每轮全部扫荡完成后，等待这段时间再开始下一轮")
+        self.rounds = QSpinBox()
+        self.rounds.setRange(0, 999999)
+        self.rounds.setSpecialValueText("∞")
+        self.rounds.setToolTip("完成指定轮数后停止，输入 0 表示无限循环")
         for title, widget in [
             ("任务名称", self.name),
             ("任务类型", self.kind),
             ("轮次间隔", self.interval),
+            ("循环轮数", self.rounds),
         ]:
             field = QVBoxLayout()
             field.setSpacing(6)
             settings.addLayout(field, 2 if widget is self.name else 1)
             caption = label(title)
-            if widget is self.interval:
-                self.interval_label = caption
+            if widget in (self.interval, self.rounds):
+                if widget is self.interval:
+                    self.interval_label = caption
+                else:
+                    self.rounds_label = caption
                 caption.setObjectName("interval")
-                caption.setToolTip(self.interval.toolTip())
+                caption.setToolTip(widget.toolTip())
             caption.setBuddy(widget)
             field.addWidget(caption)
             widget.setFixedHeight(37)
@@ -662,6 +642,7 @@ class Tasks(QWidget):
         self.change_kind(0)
         self.name.textChanged.connect(self.dirty)
         self.interval.valueChanged.connect(self.dirty)
+        self.rounds.valueChanged.connect(self.dirty)
         self.kind.currentIndexChanged.connect(self.dirty)
         tools = row(main)
         self.fold = button(tools, "任务内容", self.toggle, "down", "taskFold")
@@ -884,6 +865,8 @@ class Tasks(QWidget):
         self.describe()
 
     def change_kind(self, i):
+        self.rounds.setEnabled(i == 1)
+        self.rounds_label.setEnabled(i == 1)
         self.interval.setEnabled(i == 1)
         self.interval_label.setEnabled(i == 1)
 
@@ -914,6 +897,7 @@ class Tasks(QWidget):
             "name": self.name.text().strip(),
             "repeat": bool(self.kind.currentIndex()),
             "interval": self.interval.value(),
+            **({"rounds": self.rounds.value()} if self.rounds.value() else {}),
             **({"mixed": True} if self.mixed.isChecked() else {}),
             **({"precision": [self.precise(item) for item in self.items]} if self.precision else {}),
             **({"radius": self.radius.value()} if self.radius.value() != 30 else {}),
@@ -997,10 +981,13 @@ class Tasks(QWidget):
         self.name.setText(t["name"])
         self.kind.setCurrentIndex(int(t["repeat"]))
         self.interval.setValue(t["interval"])
+        self.rounds.setValue(t.get("rounds", 0))
         self.mixed.setChecked(t.get("mixed", False))
         self.radius.setValue(t.get("radius", 30))
         self.precision = {step_key(item): enabled for item, enabled in zip(t["items"], t.get("precision", []))}
         self.original = {k: v for k, v in t.items() if k != "single"}
+        if not self.original.get("rounds"):
+            self.original.pop("rounds", None)
         self.previous_layout = deepcopy(self.items), self.radius.value()
         self.loading = False
         self.cancel_edit()
@@ -1553,6 +1540,8 @@ class Tasks(QWidget):
         self.save_button.setEnabled(False)
         self.form.setEnabled(False)
         title = f"定时任务 · {self.name.text().strip()} · {self.kind.currentText()}"
+        if self.kind.currentIndex() and self.rounds.value():
+            title += f" {self.rounds.value()} 轮"
         self.run_started.emit(title)
         self.record_event(title)
         self.show_running(True)
@@ -1723,8 +1712,11 @@ class Tasks(QWidget):
         self.pos += 1
         if self.pos < len(self.items):
             return
-        if not self.kind.currentIndex():
+        limit = self.rounds.value()
+        if not self.kind.currentIndex() or (limit and self.round >= limit):
             status = "剩余子路径均已扫荡完成" if empty else "任务完成"
+            if self.kind.currentIndex():
+                status = f"已完成 {self.round} 轮 · 最后一轮"
             self.completion_text = (
                 f"{status} · 已执行 {self.pos - self.skipped} 项任务 · 已跳过 {self.skipped} 项"
             )

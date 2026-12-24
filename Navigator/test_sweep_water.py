@@ -97,6 +97,54 @@ class SweepSafety(TestCase):
         self.d.key.assert_called_once_with(ord("G"))
         self.c.inputs.press.assert_not_called()
 
+    def mixed_visit(self, *, special=False, high=False):
+        mixed = Mock(completed=set(), cards=catch_rules.StationRules(catch_rules.task_cards()))
+        self.d.capture_only = special
+        self.d.wait.return_value = replace(self.f, y=15 if high else 0, groups_ready=True)
+        foot = replace(self.f, mount=0, motion_ms=None)
+        travel = Mock()
+        with (patch.object(rotation, "load", return_value=rotation.DEFAULT),
+              patch.object(rotation, "blocker", return_value=""),
+              patch.object(catch_rules, "load", return_value=[self.rule]),
+              patch.object(tracker, "Travel") as move,
+              patch.object(tracker, "live_member", return_value=True),
+              patch.object(tracker, "eligible"),
+              patch.object(tracker, "fight_site") as battle,
+              patch.object(tracker, "capture_station") as special_visit,
+              patch.object(catching.Catcher, "start_feed", lambda c: setattr(c, "monitor", False)),
+              patch.object(catching.Catcher, "sample", return_value=(self.f, replace(scan(FIRST, SHINY), active=False))),
+              patch.object(catching.Catcher, "run") as capture):
+            mover = move.return_value
+            mover.descend.return_value = self.f
+            mover.dismount.return_value = foot
+            tracker.MixedSweep.encounter(mixed, self.d, self.d.wait.return_value, Mock(point=PAIR), travel, False)
+            if high:
+                self.assertTrue(travel.move.call_args.kwargs["keep_for_capture"])
+                self.assertIs(mover.keep_for_capture, True)
+                mover.descend.assert_called_once()
+            special_visit.assert_not_called()
+            return mover, capture, battle
+
+    def test_mixed_station_all_targets_stays_mounted_even_from_above(self):
+        mover, capture, battle = self.mixed_visit(high=True)
+        capture.assert_called_once_with(rotation.DEFAULT, mounted=True)
+        mover.dismount.assert_not_called()
+        battle.assert_not_called()
+
+    def test_mixed_station_with_combat_member_still_lands(self):
+        self.rule = catch_rules.Rule((FIRST.key,), enabled=True)
+        mover, capture, battle = self.mixed_visit()
+        mover.dismount.assert_called_once()
+        capture.assert_not_called()
+        battle.assert_called_once()
+
+    def test_mixed_special_only_live_target_stays_mounted(self):
+        self.f.groups[FIRST.obj] = (FIRST.group, "01", "L")
+        mover, capture, battle = self.mixed_visit(special=True)
+        capture.assert_called_once_with(None, mounted=True)
+        mover.dismount.assert_not_called()
+        battle.assert_not_called()
+
     def sweep(self, callback):
         self.d.wait.return_value = self.f
         self.d.transfer.return_value = self.f

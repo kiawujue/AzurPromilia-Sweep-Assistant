@@ -154,7 +154,7 @@ def _point(p):
     return XYZ(p.x, p.y, p.z)
 
 
-def optimized_routes(links, origins, owners, fixed, radius, nodes):
+def optimized_routes(links, origins, owners, fixed, radius, nodes, originals):
     """Pool eligible approaches across landings, never across unrelated tasks."""
     # Each original departure starts separate. An actual distance-qualified
     # insertion joins two approaches, even when their landing pads differ.
@@ -162,8 +162,7 @@ def optimized_routes(links, origins, owners, fixed, radius, nodes):
     by_tag = {}
     for link in links:
         key = link.stop.key
-        node = origins.get(key)
-        group = owners[key], node.id if node else None
+        group = owners[key]
         labels.setdefault(group, group)
         by_tag[tag(link.stop)] = group
     for link in links:
@@ -192,13 +191,20 @@ def optimized_routes(links, origins, owners, fixed, radius, nodes):
             node = pool.get(leg.node)
             link = lookup[leg.spot.line]
             start = node or previous
-            if avoid:
+            # Retain the full sampled curve whenever the original directed
+            # connection survived optimization (including its landing ID).
+            source, original = originals[link.stop.key]
+            predecessor = ("pad", node.id) if node else ("spot", previous.line)
+            unchanged = source == predecessor and not link.mixed
+            if unchanged:
+                points = original.points
+            elif avoid:
                 import safe_route
 
                 points = safe_route.guide([_point(start), _point(leg.spot)], leg.spot.world)
             else:
                 points = [start, leg.spot]
-            plan.append(replace(link, node=node, points=points, mixed=True, planned=True))
+            plan.append(replace(link, node=node, points=points, mixed=not unchanged, planned=True))
             previous = leg.spot
         plans[component] = plan
     for link in links:
@@ -215,21 +221,27 @@ def layout(groups, radius, pins=None, snapshot=None, *, single=False, nodes=None
     if not radius:
         yield from links
         return
-    # Group the *original* legs by landing before discarding inserted stops.
+    # Identify the original departure runs before discarding inserted stops.
     # Otherwise a stop already visited on another path remains as a phantom
     # origin of the surviving suffix, creating a third line at that stop.
-    origins, owners, fixed = {}, {}, set()
+    origins, owners, fixed, originals = {}, {}, set(), {}
     for i, group in enumerate(groups):
-        node = None
-        for leg in group:
+        node = previous = None
+        for index, leg in enumerate(group):
+            if leg.node or index == 0:
+                # Multiple independent runs can depart from the same pad.
+                run = (i, index)
+            source = ("pad", leg.node.id) if leg.node else ("spot", previous)
+            originals[leg.stop.key] = source, leg
+            previous = leg.stop.point.line
             node = leg.node or node
             key = leg.stop.key
             if node:
                 origins[key] = node
-            owners[key] = i
+            owners[key] = run
             if not getattr(leg, "automatic", False):
                 fixed.add(key)
-    yield from optimized_routes(links, origins, owners, fixed, radius, nodes)
+    yield from optimized_routes(links, origins, owners, fixed, radius, nodes, originals)
 
 
 def bypass_finished(parts):

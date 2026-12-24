@@ -178,6 +178,11 @@ class Queue(QListWidget):
         self.marker.hide()
         self.origin = None
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # Refit embedded rows when the shared overview takes back its half of the page.
+        self.updateEditorGeometries()
+
     def mousePressEvent(self, event):
         super().mousePressEvent(event)
         pos = event.position().toPoint()

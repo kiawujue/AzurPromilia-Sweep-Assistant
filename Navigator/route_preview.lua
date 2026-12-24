@@ -3,7 +3,7 @@ do
     local folder=__PROFILE__
     local key='KiboRoutePreview'
     local function create()
-        local v={folder=folder,nextCheck=0}
+        local v={folder=folder,nextCheck=0,version=3}
         local scene,render
         local function alive(obj)
             return obj and L_CommonUtil.isValid(obj)
@@ -39,6 +39,7 @@ do
         local function caption(m,active)
             if m.active==active then return end
             m.text.text=m.name..(active and '(导航中)' or '')
+            m.width=m.text.preferredWidth+6
             m.text.color=active and scene.green or m.color
             m.active=active
         end
@@ -99,13 +100,20 @@ do
                 local show=p.z>0 and p.x>=0 and p.x<w and p.y>=0 and p.y<h
                 if show then
                     local x,y=p.x*size.x/w,p.y*size.y/h+14
-                    local col=math.floor(x/80)
+                    local half=m.width/2
+                    local left,right=math.floor((x-half)/16),math.floor((x+half)/16)
                     local row=math.floor(y/19)
-                    while taken[col..'/'..row] do
+                    while taken[row] do
+                        local occupied=false
+                        for col=left,right do
+                            if taken[row][col] then occupied=true; break end
+                        end
+                        if not occupied then break end
                         row=row+1
                         y=y+19
                     end
-                    taken[col..'/'..row]=true
+                    taken[row]=taken[row] or {}
+                    for col=left,right do taken[row][col]=true end
                     m.rect.anchoredPosition=U.Vector2(x,y)
                 end
                 if show~=m.show then
@@ -200,7 +208,7 @@ do
             local rect=label.rectTransform
             rect.anchorMin=U.Vector2(0,0)
             rect.anchorMax=U.Vector2(0,0)
-            rect.sizeDelta=U.Vector2(210,26)
+            rect.sizeDelta=U.Vector2(math.max(210,#name*7+84),26)
             local m={go=obj,text=label,pos=top,name=name,color=color,rect=rect,show=false}
             obj:SetActive(false)
             s.byId[id]=m
@@ -222,6 +230,7 @@ do
             s.solid.renderQueue=3990
             s.solid.color=U.Color(1,1,1,1)
             s.colors={B=U.Color(0.16,0.57,1,1),R=U.Color(1,0.23,0.2,1),O=U.Color(1,0.69,0.10,1)}
+            s.colors.P=U.Color(1,152/255,241/255,1)
             s.colors.D=U.Color(0.68,0.75,0.82,1)
             s.green=U.Color(0.2,1,0.35,1)
             s.yellow,s.aqua=U.Color(1,228/255,131/255,1),U.Color(134/255,1,241/255,1)
@@ -249,22 +258,23 @@ do
         end
         local function buildLeg(data)
             local s=scene
-            local points,dashed={},false
+            local points,dashed,mixed={},false,false
             local function flush()
-                line(points,dashed and s.aqua or s.yellow,0.24,dashed)
+                line(points,mixed and s.colors.P or dashed and s.aqua or s.yellow,0.24,dashed)
                 points={}
             end
             for row in data:gmatch('[^\r\n]+') do
                 local op=row:sub(1,1)
                 if op=='L' then
                     flush()
-                    dashed=row=='L 1'
+                    dashed=row=='L 1' or row=='L 3'
+                    mixed=row=='L 2' or row=='L 3'
                 elseif op=='P' then
                     local x,y,z=row:match('^P (%S+) (%S+) (%S+)$')
                     points[#points+1]=U.Vector3(tonumber(x),tonumber(y)+0.12,tonumber(z))
                 elseif op=='M' then
                     flush()
-                    local id,kind,x,y,z,name=row:match('^M (%S+) ([BROD]) (%S+) (%S+) (%S+) (%S+)$')
+                    local id,kind,x,y,z,name=row:match('^M (%S+) ([BRODP]) (%S+) (%S+) (%S+) (.+)$')
                     marker(id,kind,U.Vector3(tonumber(x),tonumber(y)+0.12,tonumber(z)),name)
                     s.batch=s.batch+1
                     if s.batch%12==0 then coroutine.yield() end
@@ -364,7 +374,7 @@ do
         return v
     end
     local v=rawget(_G,key)
-    if v and v.folder~=folder then v.dispose(); v=nil end
+    if v and (v.folder~=folder or v.version~=3) then v.dispose(); v=nil end
     if not v then v=create(); rawset(_G,key,v) end
     local err=v.update(world,mode,U.Time.realtimeSinceStartup)
     if err then emit('PREVIEWERR',err) end

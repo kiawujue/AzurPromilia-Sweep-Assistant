@@ -184,6 +184,103 @@ class WindowTests(TestCase):
                 )
         u.cancel_system()
 
+    def test_schedule_preview_follows_game_map_even_between_rounds(self):
+        u = self.u
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        rp = app.route_preview
+        for key in ("CONTROL", "SETTING", "GEOMETRY", "TARGET"):
+            self.enterContext(patch.object(rp, key, folder / key))
+        u.switch_page(2)
+        t, view = u.tasks, u.overview
+        t.new_button.click()
+        t.items = [[100, route_book.FAMILY, next(iter(u.book[100, route_book.FAMILY])), None],
+                   [0, tasks.SCAN, 0, "follow"]]
+        t.dirty()
+        view.choose(100)
+        view.refresh()
+        u.preview_check.setChecked(False)
+        view.preview_check.click()
+        self.assertTrue(u.preview_check.isChecked())
+        data = rp.GEOMETRY.read_text("utf8")
+        self.assertEqual(data.count("\nG "), len(view.chart.links))
+        chart = view.chart
+        first = chart.links[0].stop.point
+        self.assertIn(first.title + "1", data)
+        self.assertNotIn(" 奇波1\n", data)
+        self.assertIn(chart.links[-1].stop.point.name, data)
+        view.begin_edit()
+        view.command("mode")
+        shape = chart.shape
+        end = shape.edges[0].knots[-1]
+        original = rp.xyz(end)
+        shape.checkpoint()
+        end.x += 12
+        end.y += 3
+        shape.update({end})
+        chart.edit_changed()
+        u.sync_preview()
+        def marker():
+            return next(row for row in rp.GEOMETRY.read_text("utf8").splitlines()
+                        if row.startswith("M s0:end "))
+        self.assertIn(rp.xyz(end) + " " + first.title + "1", marker())
+        self.assertNotIn(original, marker())
+        view.command("undo")
+        u.sync_preview()
+        self.assertIn(original, marker())
+        view.command("cancel")
+        t.active = True
+        t.worker = None
+        u.begin_run(2, "测试")
+        view.hide()
+        u.frame = model.Frame(1, 101, 0, 0, 0, 1920, 1080, "play")
+        u.sync_preview()
+        data = rp.GEOMETRY.read_text("utf8")
+        self.assertEqual(data.splitlines()[1], "101")
+        self.assertEqual(data.count("\nG "), len(model.transfer_nodes(101)))
+        self.assertTrue(rp.CONTROL.exists())
+        t.active = False
+        view.preview_check.click()
+        self.assertFalse(rp.CONTROL.exists())
+
+    def test_schedule_boss_zones_follow_global_setting(self):
+        u = self.u
+        u.switch_page(2)
+        t, view = u.tasks, u.overview
+        t.new_button.click()
+        t.items = [[0, tasks.SCAN, 0, "follow"]]
+        for enabled in (True, False):
+            u.boss_settings.set_avoidance(enabled)
+            for mixed in (False, True):
+                t.mixed.setChecked(mixed)
+                view.refresh()
+                self.assertEqual(view.chart.avoid_boss, enabled)
+                self.assertFalse(view.chart.include_boss)
+                view.begin_edit()
+                self.assertTrue(view.chart.editing)
+                self.assertEqual(view.chart.avoid_boss, enabled)
+                view.command("cancel")
+
+    def test_task_controls_fit_after_switching_pages(self):
+        u = self.u
+        self.resize(1410, 860)
+        u.switch_page(2)
+        t = u.tasks
+        t.new_button.click()
+        pet = next(iter(u.book[100, route_book.FAMILY]))
+        t.items = [[100, route_book.FAMILY, pet, None], [0, tasks.SCAN, 0, "follow"]]
+        t.render()
+        self.qt.processEvents()
+        for page in (0, 5, 0):
+            u.switch_page(page)
+            self.qt.processEvents()
+            u.switch_page(2)
+            self.qt.processEvents()
+            for i in range(t.steps.count()):
+                row = t.steps.itemWidget(t.steps.item(i))
+                self.assertLessEqual(row.geometry().right(), t.steps.viewport().rect().right())
+                self.assertFalse(row.findChild(app.QCheckBox).visibleRegion().isEmpty())
+                self.assertFalse(row.findChild(app.QPushButton, "taskDelete").visibleRegion().isEmpty())
+
     def test_permanent_task_overview_retains_world_and_zoom_in_log(self):
         u = self.u
         self.resize(1030, 680)
@@ -192,7 +289,8 @@ class WindowTests(TestCase):
         self.assertTrue(t.left.isVisible())
         self.assertTrue(t.mixed.isVisible())
         self.assertTrue(t.radius.isVisible())
-        self.assertTrue(u.overview.lines.isVisible())
+        self.assertTrue(u.overview.preview_check.isVisible())
+        self.assertFalse(any(b.text() == "显示连线" for b in u.overview.findChildren(app.QCheckBox)))
         self.assertTrue(u.overview.pen.isVisible())
         self.assertFalse(t.mixed.isChecked())
         t.new_button.click()

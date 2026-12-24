@@ -197,27 +197,22 @@ class ChestPage(QWidget):
         self.chart = Chart()
         options = QHBoxLayout()
         right.addLayout(options)
-        self.radii = []
-        for title, value, hint in zip(
-            ("传送半径", "宝箱半径"), daily_chests.read_radii(),
-            ("连接半径内的全部宝箱", "连接半径内最近的另一处宝箱"),
-        ):
-            options.addWidget(label(title))
-            field = QSpinBox()
-            field.setRange(0, 2000)
-            field.setButtonSymbols(QSpinBox.NoButtons)
-            field.setFixedSize(62, 30)
-            field.setAlignment(Qt.AlignCenter)
-            field.setStyleSheet("QSpinBox {padding:0 4px;} QSpinBox::up-button,QSpinBox::down-button {width:0;height:0;}")
-            field.setAccessibleName(title)
-            field.setToolTip(hint + "，按水平距离计算，两张地图共用")
-            field.setKeyboardTracking(False)
-            field.setValue(value)
-            field.valueChanged.connect(self.change_radii)
-            self.radii.append(field)
-            options.addWidget(field)
-            options.addWidget(label("米"))
-            options.addSpacing(12)
+        title = "传送半径"
+        options.addWidget(label(title))
+        self.pad_radius = field = QSpinBox()
+        field.setRange(0, 2000)
+        field.setButtonSymbols(QSpinBox.NoButtons)
+        field.setFixedSize(62, 30)
+        field.setAlignment(Qt.AlignCenter)
+        field.setStyleSheet("QSpinBox {padding:0 4px;} QSpinBox::up-button,QSpinBox::down-button {width:0;height:0;}")
+        field.setAccessibleName(title)
+        field.setToolTip("按水平距离连接范围内的宝箱，两图共用。没有可用入口时自动补接最近的可用传送点。")
+        field.setKeyboardTracking(False)
+        field.setValue(daily_chests.read_pad_radius())
+        field.valueChanged.connect(self.change_pad_radius)
+        options.addWidget(field)
+        options.addWidget(label("米"))
+        options.addSpacing(12)
         options.addStretch()
         self.chart.marker_image = lambda s: chest_icon(s.kind)
         self.chart.help_text = "点击宝箱或编号定位，滚轮缩放，拖动地图，双击还原。"
@@ -431,8 +426,7 @@ class ChestPage(QWidget):
             self.status.setText(str(e))
 
     def toggle_draft(self, on):
-        for field in self.radii:
-            field.setEnabled(not on and not self.running)
+        self.pad_radius.setEnabled(not on and not self.running)
         self.tools.setVisible(not on)
         self.draft_bar.setVisible(on)
         for b in self.tabs.buttons() + [self.refresh_btn, self.go, self.import_btn, self.export_btn]:
@@ -772,24 +766,25 @@ class ChestPage(QWidget):
     def left_count(self):
         return sum(len(chests.remaining(b, self.saved)) for b in self.by_world.values())
 
-    def change_radii(self):
+    def change_pad_radius(self):
         try:
-            daily_chests.save_radii(*(f.value() for f in self.radii))
+            daily_chests.save_pad_radius(self.pad_radius.value())
             self.signature = None
             self.render()
         except (OSError, ValueError) as exc:
-            self.status.setText(f"宝箱半径设置失败 · {exc}")
+            self.status.setText(f"传送半径设置失败 · {exc}")
 
     def render_daily(self, active, avoid):
         w, chart = self.world, self.chart
         path = daily_chests.filename(w)
         sig = (w, frozenset(active.values()), frozenset(self.saved.values()), avoid,
                path.stat().st_mtime_ns if path.exists() else None)
-        for field in self.radii:
-            field.setEnabled(not self.running and not self.host.worker)
+        self.pad_radius.setEnabled(not self.running and not self.host.worker)
         self.record_btn.setEnabled(True)
         if sig == self.signature:
             return
+        chart.avoid_boss = avoid
+        chart.include_boss = False
         board = daily_chests.Board(w,active,self.saved)
         self.preview_legs = board.route(avoid)
         self.board = board

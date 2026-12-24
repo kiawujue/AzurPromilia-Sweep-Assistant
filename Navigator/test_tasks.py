@@ -322,6 +322,10 @@ class BossTaskTests(TestCase):
         draw, recorded = [tasks.resolve_task(self.host, [*item[:3], key]) for key in lib.records]
         self.assertEqual(draw["drawing"], path)
         self.assertEqual(recorded["recorded"], lib.selected)
+        for key, original_plan in zip(lib.records, (draw, recorded)):
+            self.assertEqual(tasks.resolve_task(self.host, [*item[:3], key], mixed=True), original_plan)
+        self.assertEqual(tasks.resolve_task(self.host, item, mixed=True),
+                         tasks.resolve_task(self.host, item))
         self.assertEqual(lib.file.read_bytes(), original)
 
     def test_other_boss_zone_blocks_user_stop_even_when_boss_sweeps_enabled(self):

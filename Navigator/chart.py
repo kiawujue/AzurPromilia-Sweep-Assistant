@@ -96,7 +96,6 @@ class Chart(QWidget, RouteView):
         self.pet = None
         self.marker_image = None
         self.chest_numbers = {}
-        self.show_lines = True
         self.inactive = set()
         self.dim_paths = []
         self.landing_paths = {}
@@ -188,7 +187,7 @@ class Chart(QWidget, RouteView):
                 "trace",
                 "ignored",
                 "hero",
-                "chest_numbers", "show_lines", "inactive", "dim_paths", "landing_paths",
+                "chest_numbers", "inactive", "dim_paths", "landing_paths",
                 "route_start",
                 "marker_image",
                 "route",
@@ -589,7 +588,7 @@ class Chart(QWidget, RouteView):
                 p.setOpacity(0.32)
                 self.paint_leg(p, xy, alt.points, alt.transfer)
                 p.restore()
-        if self.show_lines and not self.editing:
+        if not self.editing:
             p.save()
             p.setPen(QPen(QColor(14, 31, 46, 148), 2.3))
             for routes in self.landing_paths.values():
@@ -600,7 +599,7 @@ class Chart(QWidget, RouteView):
                 p.drawPolyline(QPolygonF([xy(v) for v in path]))
             p.restore()
         if self.overview is not None:
-            for path, transfer, inserted in self.overview if self.show_lines else () :
+            for path, transfer, inserted in self.overview:
                 if inserted:
                     for color, width in [("#412052", 5), ("#ff98f1", 2.8)]:
                         p.setPen(QPen(QColor(color), width, Qt.DashLine if transfer else Qt.SolidLine))
