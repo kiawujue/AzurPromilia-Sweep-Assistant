@@ -13,6 +13,28 @@ from model import MAPS
 from system_path import Knot
 
 
+def display_legs(edge, transfer, original=None):
+    """Only the first curve leaves the landing. Later knots are normal flight."""
+    points = edge.points if original is None else original
+    if not transfer or len(points) < 3:
+        yield points, transfer
+        return
+    # Raw paths can contain skipped stops even when the editor simplified
+    # them into one straight edge. Preserve the first curve's samples only
+    # when the displayed path actually starts with that curve.
+    split = 1
+    if edge is not None:
+        first = edge.samples[0]
+        if len(first) <= len(points) and all(
+            (p.x, p.y, p.z) == (q.x, q.y, q.z)
+            for p, (_, q) in zip(points, first)
+        ):
+            split = len(first) - 1
+    yield points[:split + 1], True
+    if split < len(points) - 1:
+        yield points[split:], False
+
+
 def length(v):
     return hypot(v.x(), v.y())
 
@@ -71,6 +93,10 @@ class RouteView:
             "横轴为累计水平距离，纵轴为高度。滚轮横向缩放，拖动空白平移。"
             "编辑时拖空白框选，右键或中键平移，上下拖动调整高度，双击输入高度。"
             if on
+            else "单线模式 · 点线删除，连接两端，不允许分支。"
+            if self.wiring() and self.shape.single
+            else "点线删除，Shift 点线接出分支，或选中端点后点线连接。"
+            if self.wiring()
             else "左键框选或拖动，点线加点，右键或中键拖动平移。手柄 Ctrl 单侧，Shift 对称，右键单击删顶点。"
             if self.editing
             else self.help_text
@@ -114,10 +140,34 @@ class RouteView:
         p.setPen(QPen(QColor("#86fff1" if transfer else "#ffe483"), 2.4, style))
         p.drawPolyline(path)
 
+    def wiring(self):
+        return self.editing and not self.profile and getattr(self.shape, "drawing", False)
+
     def paint_curves(self, p, xy):
         self.segments = []
+        if self.editing and hasattr(self.shape, "lines"):
+            for a, b, edge, i in self.shape.lines():
+                part = edge.samples[i] if edge else self.shape.wire_curve(i).samples[0]
+                if edge:
+                    points = [v for _, v in part]
+                    active = getattr(self.shape,"active_paths",None)
+                    if (active is not None and not self.shape.changed(edge)
+                            and frozenset(points[:2]) not in active):
+                        p.setPen(QPen(QColor(37,48,61,165),2.6))
+                        p.drawPolyline(QPolygonF([xy(v) for v in points]))
+                    else:
+                        self.paint_leg(p, xy, points, edge.transfer and i == 0)
+                else:
+                    p.setPen(QPen(QColor("#103f49"), 5))
+                    p.drawPolyline(QPolygonF([xy(v) for _, v in part]))
+                    p.setPen(QPen(QColor("#56ffb5"), 3))
+                    p.drawPolyline(QPolygonF([xy(v) for _, v in part]))
+                for (t, u), (s, v) in itertools.pairwise(part):
+                    self.segments.append((xy(u), xy(v), edge, i, t, s, u.y, v.y))
+            return
         for edge in self.shape.edges:
-            self.paint_leg(p, xy, edge.points, edge.transfer)
+            for path, transfer in display_legs(edge, edge.transfer):
+                self.paint_leg(p, xy, path, transfer)
             if self.editing:
                 for i, part in enumerate(edge.samples):
                     for (t, a), (u, b) in itertools.pairwise(part):
@@ -125,10 +175,33 @@ class RouteView:
 
     def paint_controls(self, p, xy):
         self.hit_items = []
+        if self.wiring():
+            knots = dict.fromkeys(k for e in self.shape.edges for k in e.knots)
+            connected = {k for a,b,_,_ in self.shape.lines() for k in (a,b)}
+            for k in [*self.shape.extra_pads, *knots, *self.shape.vertices]:
+                if k.vertex and k not in connected and k not in self.shape.vertices:
+                    continue
+                pt = xy(k)
+                self.hit_items.append((pt, k, "vertex"))
+                if k.vertex or k.warp:
+                    disk(p, pt, 7, "#12343e")
+                    disk(p, pt, 5, "#86fff1" if k.warp else "#ffac52")
+                if k in self.shape.selection or k in self.shape.gaps:
+                    p.setBrush(Qt.NoBrush)
+                    p.setPen(QPen(QColor("#fa4646" if k in self.shape.gaps else "#00eaff"), 3))
+                    p.drawEllipse(pt, 13, 13)
+            return
+        if self.editing:
+            for k in getattr(self.shape, "vertices", ()):
+                pos = xy(k)
+                disk(p, pos, 6, "#12343e")
+                disk(p, pos, 4, "#ffac52")
+                self.hit_items.append((pos, k, "vertex"))
         for edge in self.shape.edges:
             if self.editing and self.shape.movable_stops:
                 end = edge.knots[-1]
-                self.hit_items.append((xy(end), end, "vertex"))
+                if not end.warp:
+                    self.hit_items.append((xy(end), end, "vertex"))
             for k in edge.knots[1:-1]:
                 pos = xy(k)
                 disk(p, pos, 6, "#12343e")
@@ -189,6 +262,31 @@ class RouteView:
                     line = self.spots[index].line
                     item = next((hit for hit in self.hit_items if hit[1].line == line), None)
                     break
+        if self.wiring() and event.button() in (Qt.LeftButton, Qt.RightButton):
+            shape = self.shape
+            if event.button() == Qt.RightButton:
+                if item and item[1].vertex:
+                    shape.select([item[1]])
+                    shape.delete()
+                else:
+                    shape.clear_pick()
+            elif item:
+                shape.connect(item[1])
+            elif found := nearest_line(pos, self.segments):
+                if shape.pending or event.modifiers() & Qt.ShiftModifier:
+                    shape.branch_at(*found)
+                else:
+                    shape.cut(*found[:2])
+            else:
+                box = self.bounds()
+                if box.contains(pos):
+                    _, cx, cz, size = MAPS[self.world]
+                    rel = (pos - box.center()) / box.width()
+                    k = shape.place(cx + size * rel.x(), cz - size * rel.y())
+                    if shape.pending:
+                        shape.connect(k)
+            self.edit_changed()
+            return True
         if self.editing and event.button() == Qt.RightButton and item:
             if len(self.shape.selection) > 1:
                 return True
@@ -225,8 +323,11 @@ class RouteView:
             if found:
                 edge, i, t, y = found
                 if 0.001 < t < 0.999:
-                    self.shape.checkpoint()
-                    k = edge.insert(i, t, y)
+                    if hasattr(self.shape, "insert_on_line"):
+                        k = self.shape.insert_on_line(edge, i, t, y)
+                    else:
+                        self.shape.checkpoint()
+                        k = edge.insert(i, t, y)
                     self.shape.select([k])
                     self.drag = ("vertex", k, QPointF(), True)
                     self.edit_changed()
@@ -352,7 +453,7 @@ class RouteView:
                 yield part
             return
         if self.shape:
-            for edge in self.shape.edges:
+            for edge in self.shape.profile_edges() if hasattr(self.shape,"profile_edges") else self.shape.edges:
                 part = [(edge.knots[0], edge.knots[0] if edge.transfer else None)]
                 for i, section in enumerate(edge.samples):
                     part.extend((p, None) for t, p in section[1:-1])

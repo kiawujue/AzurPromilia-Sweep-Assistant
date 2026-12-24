@@ -248,6 +248,106 @@ class SweepExitTests(TestCase):
         self.assertIs(tracker.lower_approach(mover, s, empty, False), empty)
         mover.keys.assert_not_called()
 
+    def blue_spike_landing(self, dy):
+        spot = next(s for s in model.spawn_groups().values() if s.object_id == 6600384)
+        actor = model.Monster(100420, spot.pet, spot.x, spot.y, spot.z + 4)
+        frame = replace(
+            self.f, world=spot.world, scene=spot.world, x=spot.x, y=spot.y + dy, z=spot.z,
+            forward=(0, 0, 1), scanned=True, motion_ms=None,
+            foes={actor.entity: (spot.object_id, spot.group_id, 1)},
+            monsters={actor.entity: actor}, groups={spot.object_id: (spot.group_id, "11", "L")},
+        )
+        return spot, frame
+
+    def test_priority_capture_descends_before_fight_on_blue_spike_route(self):
+        spot, upper = self.blue_spike_landing(23)
+        lower = replace(upper, z=spot.z + 3, y=spot.y)
+        driver = Mock()
+        driver.wait.return_value = replace(upper, mount=6)
+        with (
+            patch.object(tracker.rotation, "load", return_value=rot.DEFAULT),
+            patch.object(tracker.rotation, "blocker", return_value=""),
+            patch.object(tracker.catch_rules, "load", return_value=catch_rules.Rules(any_special=True)),
+            patch.object(tracker, "Travel") as travel,
+            patch.object(tracker, "Catcher") as catcher,
+            patch.object(tracker, "fight_site") as fight,
+        ):
+            mover = travel.return_value
+            mover.dismount.side_effect = lambda **kw: setattr(driver.wait, "return_value", upper)
+
+            def descend(f):
+                driver.wait.return_value = lower
+                return lower
+
+            def check_floor(*args, **kwargs):
+                self.assertIs(driver.wait.return_value, lower)
+                return True
+
+            mover.next.side_effect = descend
+            fight.side_effect = check_floor
+            catcher.return_value.__enter__.return_value.pending.return_value = True
+            tracker.Driver.run_sweep(driver, [spot.line], spot.pet, [spot.line], 1010010, [1010010])
+            mover.dismount.assert_called_once_with(capture=True)
+            mover.keys.assert_any_call({ord("W")})
+            self.assertEqual(mover.keys.call_args_list[-1], call())
+            mover.next.assert_called_once_with(upper)
+            fight.assert_called_once()
+
+    def test_special_capture_never_aims_when_still_on_shelf(self):
+        spot, upper = self.blue_spike_landing(19)
+        self.d.wait.return_value = upper
+        with (
+            patch.object(tracker, "Travel") as travel,
+            patch.object(tracker, "Catcher") as catcher,
+        ):
+            mover = travel.return_value
+            mover.next.side_effect = [
+                replace(upper, x=upper.x + dx, z=upper.z + dz)
+                for dx, dz in [(0, 10), (-10, 0), (10, 0), (0, -10)]
+            ]
+            with self.assertRaisesRegex(tracker.RetrySegment, "6600384"):
+                tracker.capture_station(self.d, spot, {}, set())
+            self.assertEqual(mover.next.call_count, 4)
+            self.assertEqual(mover.keys.call_args_list[-1], call())
+            catcher.assert_not_called()
+
+    def test_hovering_bats_allow_all_three_logged_landings(self):
+        spot = next(s for s in model.spawn_groups().values() if s.object_id == 4500009)
+        frame = replace(
+            self.f, world=spot.world, x=spot.x + 2.4, z=spot.z, mount=0,
+            groups={spot.object_id: (spot.group_id, "111", "L")},
+            monsters={i: model.Monster(i, p.pet, p.x, p.y, p.z)
+                      for i, p in enumerate(spot.sites, 1)},
+            foes={i: (p.object_id, p.group_id, p.slot) for i, p in enumerate(spot.sites, 1)},
+        )
+        with patch.object(tracker, "lower_approach") as walk:
+            for y in (227.9, 228.0, 227.5):
+                for scanned in (True, False):
+                    landed = replace(frame, y=y, scanned=scanned)
+                    self.assertIs(tracker.check_station_landing(Mock(), spot, landed, False), landed)
+            walk.assert_not_called()
+
+    def test_only_live_station_members_can_override_high_spawn_center(self):
+        spot, frame = self.blue_spike_landing(-18)
+        actor = replace(frame.monsters[100420], y=frame.y + 2)
+        frame = replace(frame, monsters={actor.entity: actor})
+        self.assertTrue(tracker.landing_in_range(spot, frame))
+        self.assertFalse(tracker.landing_in_range(spot, replace(frame, foes={})))
+        self.assertFalse(tracker.landing_in_range(spot, replace(frame, target_hp=(actor.entity, 0))))
+
+    def test_wrong_floor_retries_even_at_zero_horizontal_distance(self):
+        for dy in (-12, 19):
+            with self.subTest(dy=dy):
+                spot, frame = self.blue_spike_landing(dy)
+                mover = Mock()
+                with patch.object(tracker, "lower_approach", return_value=frame) as walk:
+                    with self.assertRaisesRegex(tracker.RetrySegment, "6600384"):
+                        tracker.check_station_landing(mover, spot, frame, False)
+                    self.assertEqual(walk.called, dy > 0)
+        spot, frame = self.blue_spike_landing(5)
+        self.assertIs(tracker.check_station_landing(mover, spot, frame, False), frame)
+        mover.keys.assert_not_called()
+
     def test_delayed_zero_counts_once_only_after_entity_disappears(self):
         pending = [SPOT]
         f = replace(field(FIRST), groups_ready=True, groups={FIRST.obj: (FIRST.group, "0", "L")})

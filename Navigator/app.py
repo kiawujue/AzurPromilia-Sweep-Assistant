@@ -1,4 +1,3 @@
-import json
 import os
 import subprocess
 import sys
@@ -53,6 +52,7 @@ import route_preview
 import safe_route
 import sharing
 import sweep
+import task_paths
 from boss_settings import Policy, Settings, has_boss
 from bridge import Session
 from catalogue_ui import (
@@ -231,6 +231,7 @@ class App(QWidget):
         self.slot_versions = {}
         self.catalog = spawn_groups()
         self.kibo = KiboCache(self.catalog, self.history)
+        self.recovery_baseline = None
         self.pet = None
         self.session = Session()
         self.isolation = background.RunIsolation()
@@ -301,6 +302,10 @@ class App(QWidget):
         self.run_log = RunLog(self.stack.widget(5))
         self.stack.widget(5).layout().addWidget(self.run_log)
         self.run_log.stop.clicked.connect(self.stop_from_log)
+        from route_overview import Overview
+
+        self.overview = Overview(self)
+        self.run_log.map_toggle.clicked.connect(self.overview.toggle)
         outer = self.stack.widget(0).layout()
         session = QFrame()
         session.setObjectName("session")
@@ -353,7 +358,7 @@ class App(QWidget):
         self.preview_check.setToolTip("显示当前奇波或野生宝箱路线。扫荡、测试和定时任务仅显示正在执行的那一项。")
         self.preview_check.clicked.connect(self.toggle_preview)
         self.worldbar.addWidget(self.preview_check)
-        self.strict_check = QCheckBox("严格导航")
+        self.strict_check = QCheckBox("精密导航")
         self.strict_check.setChecked(STRICT_NAVIGATION.is_file())
         self.strict_check.setCursor(Qt.PointingHandCursor)
         self.strict_check.setToolTip("沿路线升降，右侧可调整允许的高度误差。下次任务生效。")
@@ -546,9 +551,15 @@ class App(QWidget):
         self.chart.edited.connect(self.update_system_edit)
         right.addWidget(self.chart, 1)
         self.pen_bar = QWidget()
-        self.pen_bar.setStyleSheet("QPushButton {padding:7px 9px;}")
+        self.pen_bar.setStyleSheet("QPushButton {padding:7px 6px;}")
         pen_tools = QHBoxLayout(self.pen_bar)
+        pen_tools.setSpacing(4)
         pen_tools.setContentsMargins(0, 0, 0, 0)
+        self.wire_mode = button(pen_tools, "顶点编辑", lambda: self.toggle_wiring(False))
+        self.line_mode = button(pen_tools, "线编辑", lambda: self.toggle_wiring(True))
+        for mode_button in (self.wire_mode, self.line_mode):
+            mode_button.setCheckable(True)
+            mode_button.setStyleSheet("QPushButton:checked {background:#1666c5;color:white}")
         self.undo_curve = button(pen_tools, "撤销", self.undo_system)
         self.remove_curve = button(pen_tools, "删点", self.delete_vertex)
         button(pen_tools, "重置", self.reset_system).setToolTip(
@@ -974,9 +985,9 @@ class App(QWidget):
         try:
             entry = self.recompute_item(updated, self.boss_policy)
             self.ignore_file.parent.mkdir(exist_ok=True)
-            tmp = self.ignore_file.with_suffix(".tmp")
-            tmp.write_text(json.dumps(sorted(updated)), "utf8")
-            tmp.replace(self.ignore_file)
+            if self.invalid_lines:
+                book.remember_manual(self.ignore_file, keys, updated)
+            sharing.write_json(self.ignore_file, sorted(updated))
         except (OSError, RuntimeError, ValueError) as e:
             self.message.setText(f"未更改忽略设置 · {e}")
         else:
@@ -1094,6 +1105,13 @@ class App(QWidget):
                     ordered, self.tracks, self.transfers,
                     self.library.records[self.library.selected]["data"],
                 )
+            elif ordered and user and not editing and self.chart.node:
+                from types import SimpleNamespace
+                from mixed_sweep import sections
+
+                paths = sections(sweep.resolve(self.path, spots), self.chart.transfers, {})
+                tracks = {line: SimpleNamespace(points=points) for line, points in paths.items()}
+                self.chart.shape = sweep.recording_shape(ordered, tracks, [self.chart.node.id], {"schema": 3})
             self.chart.hit_items = []
             self.pen.setEnabled(
                 bool(self.chart.shape) and not self.worker and not self.chart.shape.error
@@ -1226,12 +1244,32 @@ class App(QWidget):
         self.update_status()
 
     def change_map(self, index):
+        if (index and self.chart.editing and not self.chart.profile and (self.chart.shape.cuts or self.chart.shape.wires)
+                and not self.finish_wiring()):
+            self.map_views.button(0).setChecked(True)
+            return
         self.map_views.button(index).setChecked(True)
         self.chart.set_profile(bool(index))
         if self.chart.editing:
             self.chart.setFocus()
         if self.chart.editing:
             self.update_system_edit()
+
+    def finish_wiring(self):
+        try:
+            self.chart.shape.apply_lines()
+        except ValueError as exc:
+            self.chart.shape.notice = str(exc)
+            self.update_system_edit()
+            return False
+        return True
+
+    def toggle_wiring(self, drawing):
+        shape = self.chart.shape
+        shape.drawing = drawing
+        shape.clear_pick()
+        self.chart.set_profile(False)
+        self.update_system_edit()
 
     def begin_system_edit(self):
         if (
@@ -1241,11 +1279,11 @@ class App(QWidget):
             or self.chart.shape.error
         ):
             return
-        self.chart.shape = self.chart.shape.draft()
+        self.chart.shape = task_paths.catalogue_draft(self.chart.shape, self.chart.nodes, self.chart.transfers)
         self.chart.editing = True
         self.chart.set_profile(self.chart.profile)
         self.chart.setFocus()
-        self.message.setText("框选后拖动可整体移动，手柄只调整当前点。右键或中键拖动平移地图。")
+        self.message.setText("点位和顶点可接多条支线，沿原路返回分叉处继续扫荡。改接站点或传送点后保存为用户路径。")
         self.pen_bar.show()
         self.running(False)
         self.update_system_edit()
@@ -1254,8 +1292,15 @@ class App(QWidget):
         shape = self.chart.shape
         if not self.chart.editing or not shape:
             return
+        if self.chart.profile and (shape.cuts or shape.wires):
+            self.chart.set_profile(False)
+            self.map_views.button(0).setChecked(True)
+        self.wire_mode.setVisible(not self.chart.profile)
+        self.line_mode.setVisible(not self.chart.profile)
+        self.wire_mode.setChecked(not shape.drawing)
+        self.line_mode.setChecked(shape.drawing)
         self.undo_curve.setEnabled(bool(shape.history))
-        self.save_system_button.setEnabled(shape.can_save())
+        self.save_system_button.setEnabled(shape.modified() or bool(shape.vertices))
         self.save_system_button.setToolTip(
             "保存路径  ·  Ctrl+S" if self.save_system_button.isEnabled()
             else "请检查曲线范围和高度" if shape.modified() else "尚未修改路径"
@@ -1265,6 +1310,8 @@ class App(QWidget):
         self.route_note.setText(
             "上下拖动站点或顶点，双击输入高度。蓝点为传送起点。"
             if self.chart.profile
+            else (shape.notice or "点线删除 · Shift 点线接分支 · 先选端点再点线也可连接")
+            if shape.drawing
             else "点线加点，拖动站点或顶点 · Ctrl 单侧手柄 · Shift 对称手柄"
         )
         self.chart.redraw()
@@ -1296,18 +1343,40 @@ class App(QWidget):
         self.message.setText("已取消路径编辑。")
 
     def save_system(self):
-        if not self.chart.editing or not self.chart.shape.modified():
+        if not self.chart.editing:
             return
+        shape = self.chart.shape
+        if not self.finish_wiring():
+            return
+        if not shape.modified():
+            self.cancel_system()
+            self.message.setText("已排除未连接任何点位的顶点和线段，原路径未改变。")
+            return
+        rewired = any(shape.source_id(e) != shape.sources[e.key] for e in shape.edges)
+        custom = rewired or (self.use.isChecked() and not self.tracks)
         try:
-            self.chart.shape.save(self.library)
+            if custom:
+                if not self.library:
+                    raise ValueError("路径库暂时不可用，请检查路径文件")
+                document = task_paths.catalogue_document(shape)
+                key = self.library.selected if self.use.isChecked() else None
+                data = self.library.records[key]["data"] if key else None
+                if not isinstance(data, dict) or data.get("schema") != 3:
+                    key = None
+                name = self.library.records[key]["name"] if key else self.library.default_name()
+                self.library.save(name, document, key)
+            else:
+                shape.save(self.library)
         except (ValueError, OSError) as exc:
             self.message.setText(str(exc))
             return
-        self.chart.shape.select([])
-        if not self.chart.shape.originals:
-            self.shapes[self.world, self.pet, self.mode] = (self.entries[self.pet], self.chart.shape)
+        if not custom and not shape.originals:
+            self.shapes.pop((self.world, self.pet, self.mode), None)
+        if custom:
+            self.load_user_path(select=True)
         self.cancel_system()
-        self.message.setText("路径已保存，一键扫荡和定时任务均会使用。")
+        self.message.setText(f"已保存并选中用户路径「{name}」，定时任务可选择此路径。" if custom
+                             else "路径已保存，一键扫荡和定时任务均会使用。")
 
     def pick(self, i):
         if 0 <= i < len(self.chart.spots):
@@ -1539,7 +1608,7 @@ class App(QWidget):
             item = self.places.item(i, 2)
             if station.line in invalid:
                 item.setText("无效点位")
-                item.setToolTip("已永久忽略，可取消勾选恢复此位置")
+                item.setToolTip("重新确认存活后自动恢复，也可手动取消忽略")
                 item.setForeground(QColor("#aa6a08"))
                 set_rarity(self.places, i, "未知")
                 self.places.item(i, 3).setToolTip(item.toolTip())
@@ -1632,6 +1701,8 @@ class App(QWidget):
         self.active_plan.setToolTip(text)
 
     def begin_run(self, owner, title):
+        self.overview.owner = owner
+        self.overview.close_feed()
         self.run_log.begin(title, worker=owner != 2)
         if background.enabled:
             try:
@@ -1641,6 +1712,29 @@ class App(QWidget):
         for tab in self.pages.buttons():
             tab.setEnabled(self.pages.id(tab) in (owner, 5))
         self.switch_page(5)
+
+    def recover_sites(self):
+        f = self.kibo.current
+        if not f or self.worker or (self.tasks and self.tasks.worker):
+            self.recovery_baseline = None
+            return
+        if not self.recovery_baseline or self.recovery_baseline[0] != f.world:
+            self.recovery_baseline = f.world, f.seq
+            return
+        if self.draft is not None or self.chart.editing or not f.refreshed_after(self.recovery_baseline[1]):
+            return
+        self.recovery_baseline = f.world, f.seq
+        try:
+            restored = book.restore_invalid(f, self.catalog)
+        except (OSError, ValueError) as exc:
+            self.message.setText(f"恢复无效点位失败 · {exc}")
+            return
+        if restored:
+            self.precompute([f.world])
+            if f.world == self.world:
+                self.conditions = self.active_conditions()
+                self.filter()
+            self.message.setText(f"{WORLDS[f.world]} · 已确认存活，恢复 {len(restored)} 处自动忽略的点位")
 
     def sync_invalid_sites(self):
         self.run_log.drain(final=True)
@@ -1666,6 +1760,9 @@ class App(QWidget):
         self.run_log.stop.setEnabled(False)
 
     def switch_page(self, index):
+        if index != 2 and not self.overview.can_leave():
+            self.pages.button(2).setChecked(True)
+            return
         if index != 4 and self.chest_page and self.chest_page.busy():
             self.pages.button(4).setChecked(True)
             self.chest_page.status.setText("请先保存或取消宝箱路径")
@@ -1712,6 +1809,7 @@ class App(QWidget):
         elif self.chest_page and not self.chest_page.running:
             self.chest_page.disconnect_feed()
         self.stack.setCurrentIndex(index)
+        self.overview.attach(index)
         self.pages.button(index).setChecked(True)
         self.queue_preview()
 
@@ -2020,7 +2118,7 @@ class App(QWidget):
         )
         field.lineEdit().setTextMargins(0, 0, 0, 0)
         field.setAlignment(Qt.AlignCenter)
-        field.setAccessibleName("严格导航高度误差（米）")
+        field.setAccessibleName("精密导航高度误差（米）")
         field.setToolTip("允许上下偏离路线的高度，支持一位小数")
         field.setValue(self.strict_height)
         field.setEnabled(self.strict_check.isEnabled())
@@ -2042,7 +2140,7 @@ class App(QWidget):
             self.strict_height = value
         except OSError as exc:
             status = self.chest_page.status if self.chest_page and self.stack.currentIndex() == 4 else self.message
-            status.setText(f"无法保存严格导航误差 · {exc}")
+            status.setText(f"无法保存精密导航误差 · {exc}")
         for field in self.height_inputs:
             with QSignalBlocker(field):
                 field.setValue(self.strict_height)
@@ -2056,7 +2154,7 @@ class App(QWidget):
                 STRICT_NAVIGATION.unlink(missing_ok=True)
         except OSError as exc:
             self.strict_check.setChecked(not enabled)
-            self.message.setText(f"无法保存严格导航设置 · {exc}")
+            self.message.setText(f"无法保存精密导航设置 · {exc}")
 
     def queue_preview(self):
         # Throttle without postponing updates until a drag ends.
@@ -2153,6 +2251,7 @@ class App(QWidget):
             except ValueError as e:
                 self.message.setText(str(e))
         self.kibo.observe(self.frame)
+        self.overview.observe(self.frame)
         cached = self.kibo.by_world.get(self.frame.world) if self.frame else None
         self.live = cached.nodes if cached else {}
         self.history.observe(self.kibo.current)
@@ -2199,6 +2298,7 @@ class App(QWidget):
             if self.stack.currentIndex() != 4 and not self.chest_page.running:
                 self.chest_page.disconnect_feed()
         if hasattr(self, "world_areas"):
+            self.recover_sites()
             self.check_refresh()
             conditions = self.active_conditions()
             if (
@@ -2221,6 +2321,10 @@ class App(QWidget):
             self.finish_disconnect()
 
     def closeEvent(self, event):
+        if not self.overview.can_leave():
+            event.ignore()
+            return
+        self.overview.close_feed()
         if self.editor and self.editor.test_handle is not None:
             self.editor.stop_test()
             event.ignore()

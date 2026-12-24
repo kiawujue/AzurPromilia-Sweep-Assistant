@@ -25,12 +25,14 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
+import daily_chests
 import chest_routes
 import chests
 import background
@@ -100,6 +102,7 @@ class ChestPage(QWidget):
         self.signature = None
         self.live_at = 0
         self.running = False
+        self.board = None
         self.rows = []
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -192,13 +195,37 @@ class ChestPage(QWidget):
         fit.clicked.connect(self.fit)
         head.addWidget(fit)
         self.chart = Chart()
+        options = QHBoxLayout()
+        right.addLayout(options)
+        self.radii = []
+        for title, value, hint in zip(
+            ("传送半径", "宝箱半径"), daily_chests.read_radii(),
+            ("连接半径内的全部宝箱", "连接半径内最近的另一处宝箱"),
+        ):
+            options.addWidget(label(title))
+            field = QSpinBox()
+            field.setRange(0, 2000)
+            field.setButtonSymbols(QSpinBox.NoButtons)
+            field.setFixedSize(62, 30)
+            field.setAlignment(Qt.AlignCenter)
+            field.setStyleSheet("QSpinBox {padding:0 4px;} QSpinBox::up-button,QSpinBox::down-button {width:0;height:0;}")
+            field.setAccessibleName(title)
+            field.setToolTip(hint + "，按水平距离计算，两张地图共用")
+            field.setKeyboardTracking(False)
+            field.setValue(value)
+            field.valueChanged.connect(self.change_radii)
+            self.radii.append(field)
+            options.addWidget(field)
+            options.addWidget(label("米"))
+            options.addSpacing(12)
+        options.addStretch()
         self.chart.marker_image = lambda s: chest_icon(s.kind)
         self.chart.help_text = "点击宝箱或编号定位，滚轮缩放，拖动地图，双击还原。"
         self.chart.setToolTip(self.chart.help_text)
         self.chart.picked.connect(self.focus_row)
         right.addWidget(self.chart, 1)
         self.route_bar(right)
-        right.addWidget(label("蓝色编号先传送   ·   灰色勾为已领取   ·   蓝点为玩家位置   ·   编号每日更新"))
+        right.addWidget(label("暗色宝箱未刷新   ·   减号表示已领取   ·   暗线未生效   ·   蓝色编号先传送"))
         self.status = label("两张地图按今日领取记录自动跳过已领取的宝箱。", "summary")
         self.status.setMinimumWidth(0)
         self.status.setWordWrap(True)
@@ -244,6 +271,11 @@ class ChestPage(QWidget):
         self.name = QLineEdit()
         self.name.setMaxLength(40)
         row.addWidget(self.name, 1)
+        self.vertex_mode = button("顶点编辑", lambda: self.set_wiring(False))
+        self.line_mode = button("线编辑", lambda: self.set_wiring(True))
+        for mode in (self.vertex_mode,self.line_mode):
+            mode.setCheckable(True)
+            mode.hide()
         self.switch = button("高度图", self.change_view)
         self.versions = ComboBox()
         self.versions.setAccessibleName("旧路径历史版本")
@@ -285,12 +317,22 @@ class ChestPage(QWidget):
                 except ValueError as exc:
                     reason = str(exc)
         elif self.chart.editing:
-            if self.chart.shape.can_save():
+            if hasattr(self.chart.shape, "save_network") and self.modified():
+                reason = ""
+            elif self.chart.shape.can_save():
                 reason = ""
             elif self.modified():
                 reason = "请检查曲线范围和高度"
         self.save_button.setEnabled(not reason)
         self.save_button.setToolTip(reason or "保存路径  ·  Ctrl+S")
+
+    def set_wiring(self, drawing):
+        shape = self.chart.shape
+        shape.drawing = drawing
+        shape.clear_pick()
+        self.chart.set_profile(False)
+        self.chart.setFocus()
+        self.changed()
 
     def change_view(self):
         self.chart.set_profile(not self.chart.profile)
@@ -304,12 +346,21 @@ class ChestPage(QWidget):
             self.undo_btn.setEnabled(bool(self.chart.shape.history))
             v = self.chart.shape.active
             self.remove_btn.setEnabled(bool(v and v.vertex))
+            shape = self.chart.shape
+            for button,drawing in ((self.vertex_mode,False),(self.line_mode,True)):
+                button.setVisible(hasattr(shape,"save_network") and not self.chart.profile)
+                button.setChecked(getattr(shape,"drawing",None) == drawing)
             mode = "编辑旧路径" if self.chart.shape.editing_old else "编辑当天路径"
-            self.status.setText(mode + " · " + self.chart.toolTip() + "  保存后生效。")
+            if self.board:
+                mode = "编辑直连" if self.chart.shape.shortcut else "编辑宝箱路线"
+            self.status.setText(mode + " · " + (getattr(shape,"notice","") or self.chart.toolTip()) + "  保存后生效。")
         self.chart.redraw()
         self.host.queue_preview()
 
     def choose(self, index):
+        if self.board:
+            self.delete_btn.setEnabled(bool(self.picker.itemData(index)))
+            return
         try:
             self.book.commit(self.book.records, self.picker.itemData(index))
             self.signature = None
@@ -325,6 +376,16 @@ class ChestPage(QWidget):
             return
         try:
             w = self.world
+            if self.board:
+                import json
+                doc = json.loads(Path(file).read_text("utf8"))
+                daily_chests.Board(w, {}, {}, data=doc)
+                daily_chests.filename(w).parent.mkdir(parents=True, exist_ok=True)
+                sharing.write_json(daily_chests.filename(w), doc)
+                self.signature = None
+                self.render()
+                self.status.setText("已导入全局路径和直连路线")
+                return
             boxes = {b.id: b for b in self.saved.values() if b.world == w}
             boxes.update(self.by_world.get(w, {}))
             name = chest_routes.import_document(
@@ -340,7 +401,7 @@ class ChestPage(QWidget):
         if self.busy() or self.running:
             return
         try:
-            doc = chest_routes.document(self.world, chest_routes.library(self.world), self.chart)
+            doc = dict(self.board.doc, name="全局和直连") if self.board else chest_routes.document(self.world, chest_routes.library(self.world), self.chart)
             title = sharing.filename(f"{WORLDS[self.world]}-野生宝箱-{doc['name']}")
             file, _ = QFileDialog.getSaveFileName(dialog_parent(self), "导出野生宝箱路径", title, "路径文件 (*.json)")
             if file:
@@ -350,7 +411,8 @@ class ChestPage(QWidget):
             self.status.setText(f"无法导出宝箱路径 · {exc}")
 
     def delete(self):
-        if self.book.selected == "system":
+        selected = self.picker.currentData() if self.board else self.book.selected
+        if not selected or selected == "system":
             return
         if (
             QMessageBox.question(dialog_parent(self), "删除路径", f"删除「{self.picker.currentText()}」？")
@@ -358,12 +420,19 @@ class ChestPage(QWidget):
         ):
             return
         try:
-            self.book.delete(self.book.selected)
+            if self.board:
+                doc = daily_chests.read(self.world)
+                doc["links"].pop(self.picker.currentData(), None)
+                sharing.write_json(daily_chests.filename(self.world), doc)
+            else:
+                self.book.delete(self.book.selected)
             self.refresh()
         except OSError as e:
             self.status.setText(str(e))
 
     def toggle_draft(self, on):
+        for field in self.radii:
+            field.setEnabled(not on and not self.running)
         self.tools.setVisible(not on)
         self.draft_bar.setVisible(on)
         for b in self.tabs.buttons() + [self.refresh_btn, self.go, self.import_btn, self.export_btn]:
@@ -375,10 +444,24 @@ class ChestPage(QWidget):
         self.name.setVisible(bool(self.capture))
         self.undo_btn.setEnabled(True)
 
-    def edit(self, *, old=False):
+    def edit(self, *, old=False, pair=None):
         if not self.chart.shape or self.host.worker:
             return
-        self.chart.shape = self.chart.shape.old_draft() if old else self.chart.shape.draft()
+        if self.board:
+            name = self.picker.currentData()
+            if pair is None:
+                pair = tuple(map(int,name.split(">"))) if name else ()
+            if pair:
+                from chest_graph import ShortcutGraph
+                shape = ShortcutGraph(self.board.build(*pair))
+            else:
+                shape = self.chart.shape.draft()
+            if shape.shortcut and shape.shortcut not in self.board.links:
+                shape.saved_geometry = None
+            self.chart.shape = shape
+            self.chart.overview = None
+        else:
+            self.chart.shape = self.chart.shape.old_draft() if old else self.chart.shape.draft()
         if old:
             self.versions.clear()
             self.versions.addItem("旧路径历史版本", None)
@@ -387,6 +470,7 @@ class ChestPage(QWidget):
                 self.versions.addItem(f"版本 {i + 1} · {versions[i]['time'][5:16]}", i)
             self.versions.setEnabled(bool(versions))
         self.chart.editing = True
+        self.chart.setFocus()
         self.chart.set_profile(self.chart.profile)
         self.toggle_draft(True)
         self.changed()
@@ -420,6 +504,19 @@ class ChestPage(QWidget):
         )
 
     def record(self):
+        if self.board:
+            from PySide6.QtWidgets import QInputDialog
+            text, ok = QInputDialog.getText(dialog_parent(self), "新建直连",
+                f"输入起点和终点编号（1 至 {len(self.board.boxes)}），例如 1-3")
+            if ok:
+                try:
+                    a,b = map(int,text.split("-"))
+                    if not 1 <= a < b <= len(self.board.boxes):
+                        raise ValueError()
+                    self.edit(pair=(self.rows[a-1].line,self.rows[b-1].line))
+                except ValueError:
+                    self.status.setText("请按从小到大的顺序输入两个有效编号，例如 1-3")
+            return
         if self.host.worker:
             return
         try:
@@ -476,12 +573,16 @@ class ChestPage(QWidget):
             if self.capture:
                 self.book.save(self.name.text(), self.capture.document())
             else:
-                chest_routes.save_geometry(self.chart.shape)
+                if hasattr(self.chart.shape,"save_network"):
+                    self.chart.shape.save_network()
+                else:
+                    chest_routes.save_geometry(self.chart.shape)
         except (OSError, ValueError) as exc:
+            self.chart.redraw()
             self.status.setText(str(exc))
             return
         self.cancel()
-        self.status.setText("路径已保存，扫荡时按地图分别使用所选路径。")
+        self.status.setText("路径已保存，扫荡时自动匹配今日路线。")
 
     def cancel(self):
         if self.capture:
@@ -527,7 +628,8 @@ class ChestPage(QWidget):
             self.list.scrollToItem(self.list.item(i, 0))
             s = self.rows[i]
             self.chart.selected = s
-            self.chart.center_on(s)
+            if not self.chart.editing:
+                self.chart.center_on(s)
             self.detail.setText(f"宝箱{self.chart.chest_numbers[s.line]}   ·   X {s.x:.1f}   Y {s.y:.1f}   Z {s.z:.1f}")
 
     def start(self):
@@ -550,7 +652,7 @@ class ChestPage(QWidget):
                 return
             self.select_world(f.world)
             layouts = {}
-            for w, active in self.by_world.items():
+            for w, active in (() if self.board else self.by_world.items()):
                 boxes = {b.id: b for b in self.saved.values() if b.world == w}
                 boxes.update(chests.remaining(active, self.saved))
                 if not boxes:
@@ -631,6 +733,13 @@ class ChestPage(QWidget):
                     self.world = f.world
                     self.tabs.button(f.world).setChecked(True)
                     self.signature = None
+            if not sample and not self.busy():
+                for world in WORLDS:
+                    if world not in self.by_world:
+                        active, claimed = daily_chests.cached(world)
+                        if active is not None:
+                            self.by_world[world] = active
+                            self.collected.update(claimed)
             self.saved = {**self.collected, **self.daily.read()}
             if sample and not self.running:
                 if self.left_count():
@@ -663,6 +772,54 @@ class ChestPage(QWidget):
     def left_count(self):
         return sum(len(chests.remaining(b, self.saved)) for b in self.by_world.values())
 
+    def change_radii(self):
+        try:
+            daily_chests.save_radii(*(f.value() for f in self.radii))
+            self.signature = None
+            self.render()
+        except (OSError, ValueError) as exc:
+            self.status.setText(f"宝箱半径设置失败 · {exc}")
+
+    def render_daily(self, active, avoid):
+        w, chart = self.world, self.chart
+        path = daily_chests.filename(w)
+        sig = (w, frozenset(active.values()), frozenset(self.saved.values()), avoid,
+               path.stat().st_mtime_ns if path.exists() else None)
+        for field in self.radii:
+            field.setEnabled(not self.running and not self.host.worker)
+        self.record_btn.setEnabled(True)
+        if sig == self.signature:
+            return
+        board = daily_chests.Board(w,active,self.saved)
+        self.preview_legs = board.route(avoid)
+        self.board = board
+        self.record_btn.setText("新建直连")
+        self.record_btn.setToolTip("按编号添加两个宝箱之间的路线，仅在它们连续待领取时生效")
+        self.picker.setToolTip("选择要编辑的路线，扫荡时自动使用生效的直连")
+        self.edit_btn.setText("编辑路径")
+        self.edit_btn.setToolTip("编辑当前地图上的路线，修改后按今日待领宝箱重新规划")
+        self.edit_btn.setEnabled(True)
+        self.picker.clear()
+        self.picker.addItem("宝箱路线", "")
+        for name in board.links:
+            a,b = map(int,name.split(">"))
+            state = "生效" if name in board.used else "未生效"
+            self.picker.addItem(f"直连 {board.numbers[a]} → {board.numbers[b]} · {state}",name)
+        self.delete_btn.setEnabled(False)
+        from chest_graph import ChestGraph
+        chart.shape = ChestGraph(board,self.preview_legs)
+        chart.detours, chart.tracks = {}, {}
+        chart.selected = chart.route_start = None
+        board.display(chart,self.preview_legs)
+        self.rows = chart.spots
+        self.update_rows()
+        if board.fallback:
+            self.detail.setText(f"{len(board.fallback)} 处超出连通范围，已用备用路线补接")
+        else:
+            self.detail.setText("点击列表或地图图标定位 · 未实测点的高度为估算值")
+        chart.redraw()
+        self.signature = sig
+
     def render(self):
         w = self.world
         chart = self.chart
@@ -688,6 +845,8 @@ class ChestPage(QWidget):
         self.record_btn.setEnabled(bool(active) and bool(chart.hero))
         boxes = {b.id: b for b in saved}
         boxes.update(active)
+        if daily_chests.supports(w, transfer_nodes(w)):
+            return self.render_daily(active, avoid)
         sig = (w, frozenset(boxes.values()), avoid)
         claimed = {b.id for b in saved}
         if self.signature == sig:
@@ -757,16 +916,17 @@ class ChestPage(QWidget):
         self.list.setRowCount(len(self.rows))
         for i, s in enumerate(self.rows):
             done = s.line in chart.ignored
+            inactive = s.line in chart.inactive
             transferred = s.line in chart.transfers
             values = (
                 str(numbers[s.line]),
                 s.name,
-                "录制"
+                "—" if inactive or done else "录制"
                 if s.line in chart.tracks
                 else "传送"
                 if transferred
                 else "直达",
-                "已领取" if done else "待领取",
+                "已领取" if done else "未刷新" if inactive else "待领取",
             )
             for j, value in enumerate(values):
                 item = QTableWidgetItem(value)
@@ -776,7 +936,7 @@ class ChestPage(QWidget):
                 item.setForeground(
                     QColor(
                         "#8695ad"
-                        if done
+                        if done or inactive
                         else "#1660b2"
                         if transferred and j in (0, 2)
                         else "#08775e"
@@ -785,7 +945,9 @@ class ChestPage(QWidget):
                     )
                 )
                 item.setToolTip(f"宝箱{numbers[s.line]}   ·   X {s.x:.1f}   Y {s.y:.1f}   Z {s.z:.1f}")
+                if self.board and s.line in self.board.estimated:
+                    item.setToolTip(item.toolTip() + " · 高度估算")
                 self.list.setItem(i, j, item)
         self.route_info.setText(
-            f"待领 {len(self.rows) - len(chart.ignored)}/{len(self.rows)} · 传送 {len(chart.transfers)} 次"
+            f"待领 {len(self.rows) - len(chart.ignored) - len(chart.inactive)}/{len(self.rows)} · 传送 {len(chart.transfers)} 次"
         )

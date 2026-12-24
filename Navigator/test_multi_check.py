@@ -55,12 +55,12 @@ class CheckGestures(TestCase):
         cell = picker.grid.cellWidget
         QTest.mouseClick(cell(0, 1), Qt.LeftButton, pos=QPoint(3, 4))
         self.assertEqual(len(picker.selected()), 1)
-        drag(cell(0, 2), cell(0, 6), retrace=True)
+        drag(cell(0, 2), cell(0, 1), retrace=True)
         self.assertEqual(len(picker.selected()), 6)
-        drag(cell(0, 6), cell(0, 1))
+        drag(cell(0, 2), cell(0, 1))
         self.assertFalse(picker.selected())
-        drag(cell(0, 3).findChild(QCheckBox), cell(3, 3).findChild(QCheckBox))
-        self.assertEqual(len(picker.selected()), 4)
+        drag(cell(0, 2).findChild(QCheckBox), cell(3, 2).findChild(QCheckBox))
+        self.assertEqual(len(picker.selected()), 4 * 5)
 
     def test_card_whitespace_disabled_and_keyboard(self):
         page = self.show(CatchPage(path=self.path))

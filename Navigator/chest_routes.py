@@ -192,6 +192,9 @@ def recorded(book, active, nodes):
 
 
 def save_geometry(shape):
+    if hasattr(shape, "shortcut"):
+        import daily_chests
+        return daily_chests.save(shape)
     if getattr(shape, "editing_old", False):
         shape.validate()
         data = json.loads(shape.file.read_text("utf8"))
@@ -264,8 +267,24 @@ def layouts(data, world):
         if old:
             history.insert(0, {"chest_layout": {"start": None, "stops": list(old.values())},
                                "curves": orphan})
-    history.append(current)
-    return history
+    # Recovered pre-migration curves are independent edges. Their dictionary
+    # order never established a route between unrelated endpoints.
+    result = []
+    for saved in history:
+        if set(saved) != {"chest_layout", "curves"}:
+            result.append(saved)
+            continue
+        stops = {row[0]: row for row in saved["chest_layout"]["stops"]}
+        for key, curve in saved["curves"].items():
+            source, target = key.split("-")
+            ids = ([] if source.startswith("n") else [int(source[1:])]) + [int(target)]
+            if all(i in stops for i in ids):
+                rows = [list(stops[i]) for i in ids]
+                rows[0][-1] = int(source[1:]) if source.startswith("n") else None
+                result.append({"chest_layout": {"start": None, "stops": rows},
+                               "curves": {key: curve}})
+    result.append(current)
+    return result
 
 
 def match_stops(stops, points):
@@ -358,30 +377,43 @@ def saved_layout(world, boxes, nodes):
     for saved in layouts(json.loads(path.read_text("utf8")), world):
         data = saved["chest_layout"]
         matches = match_stops(data["stops"], boxes)
-        candidates.append((len(matches), data, matches))
+        # Detached curves can extend an existing route only after its
+        # transfer sections have been placed.
+        detached = data["start"] is None and not any(row[-1] for row in data["stops"])
+        candidates.append(((detached, -len(matches)), data, matches))
     start, legs, used = None, [], set()
     # Prefer the most complete match, newest first for ties. Additional
     # layouts must start a new section at an actual transfer point.
-    for _, data, matches in sorted(reversed(candidates), key=lambda c: -c[0]):
+    for _, data, matches in sorted(reversed(candidates), key=lambda c: c[0]):
         pending_node = None
-        section_started = False
+        insert_at = None
         for ident, x, y, z, node in data["stops"]:
             if node is not None:
                 pending_node = node
-            if ident not in matches or matches[ident] in used:
+                insert_at = None
+            if ident not in matches:
+                continue
+            if matches[ident] in used:
+                # Continue at the shared chest only if this preserves the
+                # next saved approach. Otherwise leave the branch to plan().
+                pending_node = None
+                index = next(i for i, leg in enumerate(legs) if leg.spot.line == matches[ident]) + 1
+                insert_at = index if index == len(legs) or legs[index].node is not None else None
                 continue
             if pending_node is not None and pending_node not in nodes:
                 continue
-            if legs and not section_started and pending_node is None:
+            if legs and insert_at is None and pending_node is None:
                 continue
             if not legs and pending_node is None:
                 if data["start"] is None:
                     continue
                 start = XYZ(*data["start"])
             box = boxes[matches[ident]]
-            legs.append(sweep.Leg(box.point, 0, pending_node))
+            if insert_at is None:
+                insert_at = len(legs)
+            legs.insert(insert_at, sweep.Leg(box.point, 0, pending_node))
+            insert_at += 1
             used.add(box.id)
-            section_started = True
             pending_node = None
         if len(used) == len(boxes):
             break

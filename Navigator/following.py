@@ -183,6 +183,21 @@ class Path:
             (s - self.marks[i]) / (self.marks[i + 1] - self.marks[i]),
         )
 
+    def nearest_flat(self, f):
+        """Project onto this leg in XZ, retaining the first station at a crossing."""
+        best, distance = 0.0, self.points[0].flat(f)
+        for i, (a, b) in enumerate(pairwise(self.points)):
+            dx, dz = b.x - a.x, b.z - a.z
+            length2 = dx * dx + dz * dz
+            if not length2:
+                continue
+            t = min(1.0, max(0.0, ((f.x - a.x) * dx + (f.z - a.z) * dz) / length2))
+            error = math.hypot(f.x - (a.x + t * dx), f.z - (a.z + t * dz))
+            if error < distance:
+                distance = error
+                best = self.marks[i] + t * (self.marks[i + 1] - self.marks[i])
+        return best
+
     def locate(self, f, s, joining=False):
         """Advance monotonically in a local window. Never jump across bends or stacked floors."""
         best = s

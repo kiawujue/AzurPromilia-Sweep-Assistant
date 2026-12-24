@@ -9,7 +9,7 @@ from math import isfinite
 import boss_avoid
 import sweep
 from boss_settings import Policy
-from model import BASE, DATA, FORMS, WORLDS, located, snapshot, transfer_nodes
+from model import BASE, DATA, FORMS, WORLDS, alive, located, snapshot, transfer_nodes
 
 NAME = 0
 FAMILY = 3  # Leave old drawing files for views 1 and 2 untouched.
@@ -64,23 +64,80 @@ def invalid_file(world):
     return DATA / "routes" / f"invalid-{world}.json"
 
 
-def ignore_invalid(areas):
-    """Use the same IDs as both catalogue toggles. Keep saved route anchors intact."""
-    from sharing import write_json
-
+def _ignore_keys(areas):
     changes = defaultdict(set)
-    history = defaultdict(set)
     for area in areas:
         world = area.world
         changes[ignore_file(world, FAMILY, area.chain[-1])].update(sweep.member_ids(area, None))
         for pet in area.forms:
             changes[ignore_file(world, NAME, pet)].update(sweep.member_ids(area, pet))
-        history[invalid_file(world)].add(area.line)
-    for path, keys in (*changes.items(), *history.items()):
+    return changes
+
+
+def remember_manual(path, keys, selected):
+    """Preserve manual choices even when the same member is auto-ignored."""
+    from sharing import write_json
+
+    manual = path.with_name("manual-" + path.name)
+    old = read_ignored(manual)
+    updated = (old - keys) | (keys & selected)
+    if updated != old:
+        write_json(manual, sorted(updated))
+
+
+def ignore_invalid(areas):
+    from sharing import write_json
+
+    areas = list(areas)
+    history = defaultdict(set)
+    for area in areas:
+        history[invalid_file(area.world)].add(area.line)
+    # Capture pre-existing manual selections once, before merging automatic IDs.
+    previous = {path: read_ignored(path) for path in history}
+    new = [a for a in areas if a.line not in previous[invalid_file(a.world)]]
+    for path, keys in _ignore_keys(new).items():
+        remember_manual(path, keys, read_ignored(path))
+    for path, keys in (*_ignore_keys(areas).items(), *history.items()):
         old = read_ignored(path)
         if not keys <= old:
             path.parent.mkdir(parents=True, exist_ok=True)
             write_json(path, sorted(old | keys))
+
+
+def restore_invalid(frame, catalog):
+    """Only pass KiboCache.current, never the merged display or disk history."""
+    from sharing import write_json
+
+    if not frame or frame.seq <= 0 or frame.mode != "play" or frame.scene not in (0, frame.world):
+        return set()
+    path = invalid_file(frame.world)
+    lines = read_ignored(path)
+    areas = [catalog[i] for i in lines if i in catalog and catalog[i].world == frame.world]
+    # Conditional variants share a family toggle. Restore them together when
+    # the active composition confirms a living member of this family.
+    def recovery_key(area):
+        return (area.object_id, area.chain[-1]) if area.conditional else area.line
+
+    confirmed = set()
+    for a in areas:
+        row = frame.groups.get(a.object_id)
+        if (
+            row and row[2] in ("L", "C") and set(row[1]) <= {"0", "1"}
+            and a.object_id not in frame.inactive_groups and alive(a, frame)
+        ):
+            confirmed.add(recovery_key(a))
+    restored = [a for a in areas if recovery_key(a) in confirmed]
+    if not restored:
+        return set()
+    for file, keys in _ignore_keys(restored).items():
+        old = read_ignored(file)
+        manual = read_ignored(file.with_name("manual-" + file.name))
+        updated = old - (keys - manual)
+        if updated != old:
+            write_json(file, sorted(updated))
+    recovered = {a.line for a in restored}
+    write_json(path, sorted(lines - recovered))
+    return recovered
 
 
 @dataclass

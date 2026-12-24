@@ -2,6 +2,7 @@
 
 import math
 import time
+import water
 from collections import deque
 from dataclasses import replace
 
@@ -13,7 +14,7 @@ from aiming import active_attacker
 from following import (
     FLIGHT_HEIGHT, MOUNT_DISTANCE, PLUNGE_HEIGHT, PLUNGE_RADIUS, XYZ, Path, floor_limited, mix, vertical_runs,
 )
-from userdata import DEFAULT_STRICT_HEIGHT
+from userdata import DEFAULT_STRICT_HEIGHT, read_strict_height
 from model import Spot, alive, site_count, status_for
 
 
@@ -68,6 +69,7 @@ class WalkWatch:
 
 MOUNT_HOLD_SECONDS = 3.0
 WALK_STALL = 0.75
+REJOIN_RADIUS = 3.0
 JUMP_PRESS = 0.035
 JUMP_INTERVAL = 0.09
 OBSTACLE_LIMIT = 12.0
@@ -475,16 +477,18 @@ class Travel:
     zones = ()
 
     def __init__(self, driver, log, *, transit=False, after_battle=False):
-        self.after_battle = after_battle
+        self.rejoin_route = after_battle
         self.transit = transit
-        self.strict = False
-        self.strict_height = DEFAULT_STRICT_HEIGHT
+        from userdata import precise_navigation
+        self.strict = precise_navigation()
+        self.strict_height = read_strict_height() if self.strict else DEFAULT_STRICT_HEIGHT
         self.departure = False
         self.live_start = False
         self.retry_track = None
         self.direct_system_leg = False
         self.capture_check = None
         self.confirm_spawn = None
+        self.keep_for_capture = False
         self.battle_check = None
         self.leaving_combat = False
         self.walk_watch = WalkWatch()
@@ -513,7 +517,7 @@ class Travel:
             return self.jump_obstacle(frame, self.held & MOVE_DIRECTIONS)
         return None
 
-    def jump_obstacle(self, frame, direction, *, assisted=False):
+    def jump_obstacle(self, frame, direction, *, assisted=False, return_goal=None):
         direction = set(direction) & MOVE_DIRECTIONS
 
         def tap():
@@ -528,6 +532,7 @@ class Travel:
                 current.mount == 0 and direction.issubset(self.held)
                 and not active_attacker(current, self.spot)
                 and current.in_battle == previous.in_battle
+                and (return_goal is None or return_goal.flat(current) > REJOIN_RADIUS)
             )
             return current, walking
 
@@ -565,7 +570,10 @@ class Travel:
             self.keys(direction)
             if assisted:
                 return rescue(frame)
-            return jump_past_obstacle(frame, direction, tap, advance, self.log, rescue)
+            return jump_past_obstacle(
+                frame, direction, tap, advance, self.log,
+                rescue if return_goal is None else None, return_goal=return_goal,
+            )
         finally:
             self.keys()
             self.walk_watch = WalkWatch()
@@ -619,6 +627,9 @@ class Travel:
                 raise SpawnGone("所选形态已无存活成员，已停止移动")
             if self.spot.conditional and not status_for(self.spot, g):
                 raise SpawnGone("条件组已切换或状态失效，已停止移动")
+        # Chest combat must be able to dismount even if flight has just ended.
+        if g.mounted and self.needs_battle(g):
+            return g
         return require_flight(g)
 
     def mount(self, f, *, jumped=False):
@@ -1184,7 +1195,7 @@ class Travel:
         self.d.transfer(target, f, node)
         self.d.pause(0.65)
         self.departure = True
-        self.after_battle = False
+        self.rejoin_route = False
         self.recoveries.clear()
         self.ride_seq = None
         f = self.d.wait(
@@ -1216,7 +1227,8 @@ class Travel:
         if not self.transit and not plunge:
             self.d.pause(0.3)
         current = self.d.wait(
-            lambda a: a.mode == "play" and a.mount >= 0,
+            lambda a: a.mode == "play" and a.mount >= 0
+            and (not for_combat or a.in_battle is not None),
             1,
             "无法确认骑乘状态",
         )
@@ -1265,7 +1277,7 @@ class Travel:
 
     def route_plunge(self, f, bottom):
         """Brake, dismount once, tap attack in the air and suspend navigation until touchdown."""
-        if getattr(self.d, "capture_only", False) is True:
+        if self.keep_for_capture or getattr(self.d, "capture_only", False) is True:
             return None
         from boss_avoid import crosses
 
@@ -1335,23 +1347,94 @@ class Travel:
             self.keys()
 
     def rejoin(self, path, f):
-        self.keys()
+        """Rejoin in XZ, then decide whether the remaining leg needs a mount."""
+        from boss_avoid import crosses
+
+        self.clear()
         stable = 0
         for _ in range(24):
-            if f.in_battle and f.mount == 0:
+            if f.in_battle and (f.mount == 0 or self.needs_battle(f)):
                 break
             g = self.next(f)
-            drift = math.hypot(g.x - f.x, g.y - f.y, g.z - f.z)
+            drift = math.hypot(g.x - f.x, g.z - f.z)
             stable = stable + 1 if g.mounted == f.mounted and drift < 0.45 else 0
             f = g
             if stable >= 2:
                 break
         else:
-            raise RetrySegment("战后位置或骑乘状态未稳定")
-        station = path.locate(f, 0, joining=True)
-        goal = path.at(station)
-        self.log(f"战后接回当前录制段 · 沿线 {station:.1f} m · 距路线 {goal.distance(f):.1f} m")
-        return station, f
+            raise RetrySegment("接回路线前位置或骑乘状态未稳定")
+        goal = None
+        jumps = 0
+        try:
+            while True:
+                if self.capture_check and (resume := self.capture_check(self, f)) is not None:
+                    self.clear()
+                    f, goal = resume, None
+                    continue
+                if self.needs_battle(f):
+                    f, goal = self.finish_battle(f), None
+                    continue
+                now = time.monotonic()
+                if goal is None:
+                    station = path.nearest_flat(f)
+                    goal = path.at(station)
+                    best, progress = goal.flat(f), now
+                    ride_watch = MotionWatch()
+                    deadline = now + max(10, best / 2 + 5)
+                    self.log(f"接回路线 · 沿线 {station:.1f} m · 水平距离 {best:.1f} m")
+                distance = goal.flat(f)
+                if distance <= REJOIN_RADIUS:
+                    self.clear()
+                    station = path.nearest_flat(f)
+                    offset = path.at(station).flat(f)
+                    # Ignore travelled sections, including any earlier climbs or bends.
+                    ahead = path.points[path.segment(station) + 1:]
+                    if not f.mounted and short_ground_leg(f, ahead):
+                        self.log(f"已接回路线 · 水平偏差 {offset:.1f} m · 下一站较近，沿路线步行")
+                        return station, f
+                    if f.in_battle:
+                        if now - progress > 3:
+                            raise RetrySegment("已接回路线，仍未脱战，无法骑乘")
+                        f = self.next(f)
+                        continue
+                    self.log(f"已接回路线 · 水平偏差 {offset:.1f} m · 沿路线骑乘")
+                    if not f.mounted:
+                        f = self.restore_ride(f, initial=True)
+                        if not f.mounted:
+                            goal = None
+                            continue
+                    return station, f
+                if now >= deadline:
+                    raise RetrySegment("接回路线超时")
+                horizontal = XYZ(goal.x, f.y, goal.z)
+                if any(crosses(f, horizontal, zone) for zone in self.zones):
+                    raise RetrySegment("接回路线会进入 BOSS 范围")
+                if distance < best - 0.45:
+                    best, progress = distance, now
+                direction = toward(f, goal)
+                if f.mounted:
+                    # A chest can be opened while riding. Keep the mount and
+                    # regain the line horizontally before following its bends.
+                    if now - progress > 2.5:
+                        self.keys()
+                        f = self.recover_slow(f, horizontal, ride_watch)
+                        progress = time.monotonic()
+                        continue
+                    self.keys(direction)
+                    f = self.next(f)
+                    continue
+                walking = bool(self.held & MOVE_DIRECTIONS)
+                if self.walk_watch.check(f, now, walking) or now - progress > 2.5:
+                    if jumps >= 2:
+                        raise RetrySegment("步行接回路线仍受阻")
+                    jumps += 1
+                    f = self.jump_obstacle(f, direction, return_goal=goal)
+                    progress = time.monotonic()
+                    continue
+                self.keys(direction)
+                f = self.next(f)
+        finally:
+            self.clear()
 
     def align_route(self, f, point, yaw=None):
         # Freeze the reference during a turn, even if the mount is coasting.
@@ -1426,7 +1509,8 @@ class Travel:
             self.boost_armed = False
 
     def replay(self, route, f, *, direct=False):
-        from_here = (self.departure or self.live_start) and not direct
+        joining = self.rejoin_route and self.transit and not self.departure and not direct
+        from_here = (self.departure or self.live_start) and not direct and not joining
         if from_here:
             import safe_route
 
@@ -1438,6 +1522,10 @@ class Travel:
             self.log("从当前位置前往" + ("下一顶点" if len(targets) > 1 else "目标点"))
         else:
             samples = route.points
+            if joining and self.zones:
+                import safe_route
+
+                samples = safe_route.guide(samples, f.world, zones=self.zones)
         system = hasattr(route, "knots") and not getattr(route, "recorded", False)
         diversion = bool(getattr(route, "preserve", False))
         edited = system and bool(getattr(route, "edited", False) or getattr(route, "knots", ()))
@@ -1446,7 +1534,7 @@ class Travel:
         if self.strict and not vertices and not direct:
             vertices = getattr(self.navigation, "vertices", ())
         path = Path(
-            samples, preserve=diversion or self.strict or from_here, edited=edited, strict=self.strict,
+            samples, preserve=diversion or self.strict or from_here or joining, edited=edited, strict=self.strict,
             strict_height=self.strict_height,
             vertices=vertices,
         )
@@ -1454,13 +1542,27 @@ class Travel:
         self.log(
             f"沿{kind}跟随 · {len(samples)} 个采样 → {len(path.points)} 个路点 · {path.length:.1f} m"
         )
-        if cruise and f.mounted:
-            path = cruise_path(path, f.y)
         s = 0.0
-        if self.after_battle and not direct and not from_here:
+        if joining and len(path.points) > 1:
             s, f = self.rejoin(path, f)
+            if self.navigation is not None:
+                self.navigation.advance(path, s)
+        else:
+            joining = False
+        self.rejoin_route = False
+        walking_join = joining and not f.mounted
+        if walking_join and not self.strict:
+            # A high recorded start behind us must not force a takeoff on level ground.
+            foot = path.at(s)
+            path = Path(
+                [XYZ(foot.x, f.y, foot.z), *path.points[path.segment(s) + 1:]],
+                preserve=True, edited=path.edited,
+            )
+            s = 0.0
+        if cruise and f.mounted:
+            path, s = cruise_path(path, f.y, s), 0.0
         first = path.at(s)
-        if not from_here and first.distance(f) > 18:
+        if not from_here and not joining and first.distance(f) > 18:
             self.log("先接回指定路线")
             f = self.align_route(f, first)
             f = self.approach(f, first, keep_mount=f.mounted or path.length - s > MOUNT_DISTANCE)
@@ -1559,6 +1661,8 @@ class Travel:
                 altitude_ok = True
             elif self.strict:
                 altitude_ok = abs(path.end.y - f.y) <= self.strict_height
+            elif walking_join and not air:
+                altitude_ok = abs(path.end.y - f.y) <= FLIGHT_HEIGHT
             else:
                 altitude_ok = (self.transit and air and f.y >= path.end.y - 4.8) or abs(
                     path.end.y - f.y
@@ -1567,7 +1671,8 @@ class Travel:
             # the final straight we can use the actual arrival immediately.
             last_edge = self.transit and air and path.segment(s) == len(path.points) - 2
             arrival = 2.8 if (path.edited and path.cruise) or (self.strict and air) else 1.5
-            over_end = (remaining <= max(2, arrival) or last_edge) and path.end.flat(f) <= arrival
+            final_walk = walking_join and not air and path.segment(s) == len(path.points) - 2
+            over_end = (remaining <= max(2, arrival) or last_edge or final_walk) and path.end.flat(f) <= arrival
             if over_end and altitude_ok:
                 self.keys()
                 if self.transit:
@@ -1607,15 +1712,17 @@ class Travel:
                         height_gate = path.points[edge]
             # Remaining length is measured along the path, never across a hairpin.
             vertical = max(abs(foot.y - f.y), path.elevation(s, f.y))
+            nearby_height = FLIGHT_HEIGHT if walking_join and not self.strict else 2.8
             climb = (
                 vertical > FLIGHT_HEIGHT
                 or (height_gate is not None and abs(height_gate.y - f.y) > self.strict_height)
-                or (goal.flat(f) < 1.5 and abs(goal.y - f.y) > 2.8)
-                or (foot.flat(f) < 1.5 and abs(foot.y - f.y) > 2.8)
+                or (goal.flat(f) < 1.5 and abs(goal.y - f.y) > nearby_height)
+                or (foot.flat(f) < 1.5 and abs(foot.y - f.y) > nearby_height)
             )
-            long_run = remaining > MOUNT_DISTANCE
+            # short_ground_leg already checked the horizontal length, including turns.
+            long_run = not walking_join and remaining > MOUNT_DISTANCE
             deviation = path.deviation(foot, f) if air else foot.distance(f)
-            if deviation > 25 and not (self.strict and air and foot.flat(f) <= 3):
+            if deviation > 25 and not ((self.strict or joining) and air and foot.flat(f) <= REJOIN_RADIUS):
                 if self.transit and not air and foot.y - f.y > 5:
                     raise RetrySegment(f"角色落到路径下方，当前高差 {foot.y - f.y:.1f} 米")
                 raise RetrySegment("偏离当前路径超过 25 米")
@@ -1821,12 +1928,24 @@ class Travel:
                 f = self.capture_check(self, f) or f
             f = self.lift_off(f)
         self.log(f"前往{self.spot.title}  ·  水平距离 {self.spot.dist(f):.1f} m")
+        pools = water.active(self.d)
+        if route and pools and pools.zones:
+            import safe_route
+            points = (safe_route.departure_targets(route) if self.departure or self.live_start
+                      else route.points[1:] or route.points)
+            path = pools.path([f, *points], self.zones)
+            if path:
+                route = safe_route.Flight(path, self.departure)
         if route:
             self.report(self.replay(route, f), recorded=not hasattr(route, "knots"))
         else:
             self.report(self.approach(f, self.spot, keep_mount=self.transit))
 
     def approach(self, f, goal, keep_mount=False):
+        pools = water.active(self.d)
+        if pools and keep_mount and (path := pools.path([f, goal], self.zones)):
+            import safe_route
+            return self.replay(safe_route.Flight(path, self.departure), f, direct=True)
         if self.strict and keep_mount:
             # Unedited straight legs have no saved curve but still need the same
             # XYZ controller and arrival check, including vertical-only legs.

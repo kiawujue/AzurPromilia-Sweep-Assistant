@@ -165,6 +165,7 @@ class Frame:
     # Native HUD evidence is display-only, independent of route and capture state.
     markers: dict[int, tuple[int, int, int] | None] = field(default_factory=dict)
     inactive_groups: set[int] = field(default_factory=set)
+    swimming: bool | None = None
 
     def refreshed_after(self, previous):
         """All slices must be newer than the action being checked."""
@@ -563,6 +564,8 @@ def parse(text):
             f.mount_controls = v[0] == "1"
         elif tag == "WALK" and v in (["0"], ["1"]):
             f.walk_enabled = v[0] == "1"
+        elif tag == "SWIM" and v in (["0"], ["1"]):
+            f.swimming = v[0] == "1"
         elif tag == "GROUND" and v in (["0"], ["1"]):
             f.grounded = v[0] == "1"
         elif tag == "MOUNT_FLOOR" and v in (["0"], ["1"]):

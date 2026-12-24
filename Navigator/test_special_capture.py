@@ -54,6 +54,7 @@ class SpecialCaptureTests(TestCase):
 
     def ready(self, *targets, **kwargs):
         # Two separate reticle readings are required before each throw.
+        targets = tuple(replace(m, screen_offset=0.003) for m in targets)
         self.push(*targets, **kwargs)
         self.push(*targets, **kwargs)
 

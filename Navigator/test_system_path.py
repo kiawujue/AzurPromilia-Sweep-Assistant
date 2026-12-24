@@ -443,6 +443,9 @@ class SystemPathTests(TestCase):
                 q.processEvents()
                 self.assertFalse(u.save_system_button.isEnabled())
                 self.assertFalse(u.sweep_button.isEnabled())
+                self.assertTrue(c.wiring())
+                u.wire_mode.click()
+                q.processEvents()
                 a, b, *_ = max(
                     c.segments,
                     key=lambda v: (
@@ -499,8 +502,11 @@ class SystemPathTests(TestCase):
                 u.map_views.button(1).click()
                 q.processEvents()
                 self.assertTrue(u.use.isChecked())
-                self.assertFalse(u.pen.isEnabled())
-                self.assertIsNone(c.shape)
+                self.assertTrue(u.pen.isEnabled())
+                self.assertIsNotNone(c.shape)
+                u.pen.click()
+                self.assertTrue(c.editing)
+                u.cancel_system()
                 self.assertFalse(c.editing)
                 self.assertEqual(data, base.file.read_bytes())
                 stop = u.chart.spots[0]

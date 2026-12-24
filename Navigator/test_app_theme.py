@@ -184,6 +184,147 @@ class WindowTests(TestCase):
                 )
         u.cancel_system()
 
+    def test_permanent_task_overview_retains_world_and_zoom_in_log(self):
+        u = self.u
+        self.resize(1030, 680)
+        u.switch_page(2)
+        t = u.tasks
+        self.assertTrue(t.left.isVisible())
+        self.assertTrue(t.mixed.isVisible())
+        self.assertTrue(t.radius.isVisible())
+        self.assertTrue(u.overview.lines.isVisible())
+        self.assertTrue(u.overview.pen.isVisible())
+        self.assertFalse(t.mixed.isChecked())
+        t.new_button.click()
+        self.assertTrue(t.panel.isVisible())
+        self.assertFalse(t.left.isVisible())
+        t.items = [[100, route_book.FAMILY, next(iter(u.book[100, route_book.FAMILY])), None],
+                   [0, tasks.SCAN, 0, "follow"]]
+        t.render()
+        t.mixed.click()
+        view = u.overview
+        view.refresh()
+        self.qt.processEvents()
+        self.assertTrue(view.isVisible())
+        self.assertGreater(len(view.chart.spots), len(model.transfer_nodes(100)))
+        self.assertLessEqual(t.steps.itemWidget(t.steps.item(0)).width(), t.steps.viewport().width())
+        view.tabs.button(101).click()
+        self.qt.processEvents()
+        self.assertEqual(len(view.chart.spots), len(model.transfer_nodes(101)))
+        view.chart.zoom = 3
+        u.begin_run(2, "定时任务")
+        u.run_log.map_toggle.click()
+        view.refresh()
+        self.qt.processEvents()
+        self.assertTrue(view.isVisible())
+        self.assertEqual(view.chart.world, 101)
+        self.assertEqual(view.chart.zoom, 3)
+        u.run_log.map_toggle.click()
+        self.assertTrue(view.isHidden())
+        u.switch_page(2)
+        self.assertTrue(view.isVisible())
+        u.end_run()
+
+    def test_switch_tools_keeps_draft_vertex_and_pen_draggable(self):
+        from PySide6.QtCore import QPoint
+
+        u = self.u
+        self.resize(1170, 790)
+        u.switch_page(2)
+        t, view = u.tasks, u.overview
+        t.new_button.click()
+        t.items = [[100, route_book.FAMILY, next(iter(u.book[100, route_book.FAMILY])), None]]
+        t.render()
+        view.choose(100)
+        view.begin_edit()
+        self.qt.processEvents()
+        c = view.chart
+        self.assertTrue(view.commands["wire"].isChecked())
+        self.assertTrue(view.commands["mode"].isVisible())
+        shape = c.shape
+        knot = shape.place(shape.edges[0].knots[-1].x, shape.edges[0].knots[-1].z)
+        shape.cut(shape.edges[0], 0)
+        view.commands["mode"].click()
+        self.qt.processEvents()
+        self.assertIn(knot, shape.vertices)
+        self.assertFalse(c.wiring())
+
+        def drag(role, delta):
+            pt = next(pt.toPoint() for pt, k, side in c.hit_items if k is knot and side == role)
+            QTest.mousePress(c, Qt.LeftButton, Qt.NoModifier, pt)
+            QTest.mouseMove(c, pt + delta, 20)
+            QTest.mouseRelease(c, Qt.LeftButton, Qt.NoModifier, pt + delta)
+            self.qt.processEvents()
+
+        station = shape.edges[0].knots[-1]
+        knot.x += 35
+        c.repaint()
+        x = knot.x
+        drag("vertex", QPoint(12, 10))
+        self.assertNotEqual(knot.x, x)
+        drag("right", QPoint(8, 8))
+        self.assertNotEqual(knot.right, (0, 0))
+        knot = station
+        x = knot.x
+        drag("vertex", QPoint(-15, 12))
+        self.assertNotEqual(knot.x, x)
+        view.commands["wire"].click()
+        self.assertTrue(c.wiring())
+        self.assertTrue(shape.cuts)
+        view.command("cancel")
+        t.load(-1)
+
+    def test_task_overlay_edit_roundtrip_and_remove(self):
+        u = self.u
+        u.switch_page(2)
+        t, view = u.tasks, u.overview
+        t.new_button.click()
+        t.name.setText("沿途")
+        t.items = [[w, route_book.FAMILY, next(iter(u.book[w, route_book.FAMILY])), None]
+                   for w in (100, 101)]
+        t.render()
+        t.mixed.click()
+        self.enterContext(patch.object(tasks.QMessageBox, "question", return_value=tasks.QMessageBox.Yes))
+        for w in (100, 101):
+            view.choose(w)
+            view.begin_edit()
+            shape = view.chart.shape
+            edge = shape.edges[0]
+            shape.checkpoint()
+            edge.insert(0, 0.5, edge.knots[-1].y + 3)
+            shape.update(set(edge.knots))
+            view.changed()
+            view.profile.click()
+            view.command("save")
+            self.assertFalse(view.chart.editing)
+        self.assertEqual(len(t.path_edits), 2)
+        doc = json.loads(json.dumps(tasks.task_document(u, t.draft())))
+        imported, _ = tasks.unpack_task(u, doc, ["沿途"])
+        self.assertEqual(imported["path_edits"], t.path_edits)
+        self.assertNotIn("single", imported)
+        t.back_to_list()
+        self.assertTrue(t.left.isVisible())
+        t.mixed.click()
+        self.assertTrue(t.panel.isVisible())
+        self.assertFalse(t.mixed.isChecked())
+        view.refresh()
+        self.assertTrue(view.pen.isVisible())
+        view.pen.click()
+        self.assertFalse(t.mixed.isChecked())
+        self.assertTrue(view.original_edit)
+        self.assertTrue(view.chart.wiring())
+        view.command("cancel")
+        t.edit_task()
+        self.assertTrue(t.panel.isVisible())
+        self.assertTrue(view.isVisible())
+        with patch.object(tasks.QMessageBox, "question", return_value=tasks.QMessageBox.Cancel):
+            t.remove(0)
+        self.assertEqual(len(t.path_edits), 2)
+        t.remove(0)
+        self.assertEqual(len(t.items), 1)
+        self.assertEqual({key[:3] for key in t.path_edits}, {"101"})
+        t.save()
+
     def test_script_start_opens_log_and_keeps_owner_available(self):
         for owner in (0, 1, 2, 4):
             self.u.switch_page(0)

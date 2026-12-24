@@ -32,7 +32,7 @@ class CrossTargetsTests(TestCase):
         self.fight = self.enterContext(patch.object(tracker, "fight_site", return_value=True))
         self.enterContext(patch("system_path.filename", return_value=Mock(is_file=lambda: False)))
         self.driver = object.__new__(tracker.Driver)
-        self.driver.prepare_opener = Mock(side_effect=lambda plan, f: f)
+        self.driver.prepare_opener = Mock(side_effect=lambda plan, f, *, departure=False: f)
         self.driver.key = Mock(side_effect=AssertionError("unexpected keyboard input"))
         for method in ("guard", "pause", "focus_game", "transfer"):
             setattr(self.driver, method, Mock())

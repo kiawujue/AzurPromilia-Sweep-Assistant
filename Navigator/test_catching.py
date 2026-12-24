@@ -167,10 +167,12 @@ class CaptureTests(TestCase):
             page.add()
             picker = Targets(page, ())
             picker.search.setText("驮驮龙")
-            for k in ((DRAGON, 2), (DRAGON, 0), (r.family(500051), 5)):
+            for k in ((DRAGON, "特殊"), (DRAGON, "普通"), (r.family(500051), "特殊")):
                 picker.checks[k].setChecked(True)
             selected = picker.selected()
-            self.assertEqual(len(selected), 3)
+            self.assertEqual(set(selected), {(DRAGON, 0)} | {
+                (p, i) for p in (DRAGON, r.family(500051)) for i in range(1, len(r.RARITIES))
+            })
             page.update_item(0, targets=selected)
 
             def box(col):
@@ -197,14 +199,18 @@ class CaptureTests(TestCase):
             app.processEvents()
 
     def test_capture_defense_never_counters(self):
+        self.runner.inputs.held = set()
+        self.f.forward = (0, 0, 1)
         watch = self.runner.watch = Mock()
         watch.sample.side_effect = ["parry", "dodge"]
         self.assertTrue(self.runner.guard_attack(self.f, 1))
         self.assertTrue(self.runner.guard_attack(self.f, 1.4))
         self.assertEqual(
-            [v.args[0] for v in self.runner.inputs.press.call_args_list], ["right", vk.VK_LSHIFT]
+            [v.args[0] for v in self.runner.inputs.press.call_args_list], ["right", ord("W"), vk.VK_LSHIFT]
         )
-        self.assertEqual(self.runner.inputs.release.call_count, 2)
+        released = [v.args[0] for v in self.runner.inputs.release.call_args_list]
+        for key in ("right", ord("W"), vk.VK_LSHIFT):
+            self.assertIn(key, released)
 
     def test_new_target_interrupts_battle(self):
         self.f.groups.clear()
@@ -381,7 +387,7 @@ class CaptureTests(TestCase):
                     patch.object(c, "time", sim),
                     patch.object(tracker, "Battle") as battle,
                     patch.object(c, "Watch") as watch,
-                    self.assertRaisesRegex(RuntimeError, "第 2 只.*保护"),
+                    self.assertRaisesRegex(RuntimeError, "第 2 只 缺少捕捉采样|第 [12] 只.*不一致.*保护"),
                 ):
                     tracker.fight_site(self.driver, (), runner)
                 self.assertGreaterEqual(sim.t, c.SYNC_TIMEOUT)
@@ -464,11 +470,58 @@ class CaptureTests(TestCase):
             self.assertTrue(tracker.fight_site(self.driver, (), catcher))
             battle.assert_not_called()
 
+    def test_moving_target_opens_g_before_fine_aim(self):
+        sim = Sim(self.f)
+        self.runner.sample = Mock(side_effect=[
+            (self.f, replace(scan(FIRST, ms=12*i), active=False, aimed=0)) for i in range(40)
+        ])
+        self.runner.throw = Mock()
+        with patch.object(c, "time", sim), self.assertRaises(StopIteration):
+            self.runner.capture_all()
+        self.driver.key.assert_called_once_with(ord("G"))
+        self.runner.throw.assert_not_called()
+
+    def test_moving_target_stays_assisted_without_camera_corrections(self):
+        runner = self.runner
+        samples = [
+            scan(replace(FIRST, side=side, screen_offset=abs(side) / 10), ms=ms)
+            for ms, side in [(1000, 0.35), (1040, -0.2), (1080, 0.42), (1120, -0.3)]
+        ]
+        runner.sample = Mock(side_effect=[(self.f, s) for s in samples])
+        runner.throw = Mock(side_effect=StopIteration)
+        with patch.object(c, "time", Sim(self.f)), self.assertRaises(StopIteration):
+            runner.capture_all()
+        runner.throw.assert_called_once()
+        self.assertEqual(runner.sample.call_count, 4)
+        runner.inputs.turn.assert_not_called()
+
+    def test_assist_restarts_after_defense_lost_lock_or_scan_gap(self):
+        target = replace(FIRST, screen_offset=0.031)
+        for interrupt in ("defense", "lost", "gap", "reject"):
+            with self.subTest(interrupt=interrupt):
+                runner = c.Catcher(self.driver, self.options, Mock())
+                runner.inputs = Mock()
+                runner.throw = Mock(side_effect=StopIteration)
+                runner.guard_attack = Mock(side_effect=[False, False, interrupt == "defense"] + [False]*4)
+                samples = [scan(target, ms=t) for t in (1000, 1060, 1120, 1180, 1240, 1300, 1360)]
+                if interrupt == "lost":
+                    samples[2] = replace(samples[2], aimed=SHINY.entity)
+                elif interrupt == "reject":
+                    samples[2] = replace(samples[2], reject=1)
+                elif interrupt == "gap":
+                    samples[2:] = [replace(s, ms=s.ms + 200) for s in samples[2:]]
+                runner.sample = Mock(side_effect=[(self.f, s) for s in samples])
+                with patch.object(c, "time", Sim(self.f)), self.assertRaises(StopIteration):
+                    runner.capture_all()
+                runner.throw.assert_called_once()
+                self.assertEqual(runner.sample.call_count, 5 if interrupt == "gap" else 6)
+
     def test_aim_then_depleted_card_retry_then_clear(self):
         sim = Sim(self.f)
         runner = self.runner
         runner.scroll = Mock()
-        runner.throw = Mock()
+        shots = []
+        runner.throw = Mock(side_effect=lambda: shots.append(sim.t))
         stock = STOCK.copy()
 
         def sample():
@@ -491,7 +544,8 @@ class CaptureTests(TestCase):
         self.assertEqual(runner.throw.call_count, 2)
         runner.inputs.turn.assert_called()
         self.assertFalse(runner.tracked)
-        self.assertGreater(sim.t, 3)
+        self.assertGreaterEqual(shots[1] - shots[0], c.MISS_RETRY_SECONDS)
+        self.assertGreaterEqual(sim.t - shots[1], 1.35)
         self.assertEqual(runner.select(self.f, scan(FIRST)), (None, None))
         new = replace(FIRST, entity=FIRST.entity + 10)
         self.assertEqual(runner.select(self.f, scan(new))[0], new)

@@ -96,6 +96,10 @@ class Chart(QWidget, RouteView):
         self.pet = None
         self.marker_image = None
         self.chest_numbers = {}
+        self.show_lines = True
+        self.inactive = set()
+        self.dim_paths = []
+        self.landing_paths = {}
         self.route_start = None
         self.family = False
         self.points = []
@@ -115,6 +119,7 @@ class Chart(QWidget, RouteView):
         self.trace = []
         self.ignored = set()
         self.route = []
+        self.overview = None
         self.fit_pending = False
         self.expanded = None
         self.press = None
@@ -183,10 +188,11 @@ class Chart(QWidget, RouteView):
                 "trace",
                 "ignored",
                 "hero",
-                "chest_numbers",
+                "chest_numbers", "show_lines", "inactive", "dim_paths", "landing_paths",
                 "route_start",
                 "marker_image",
                 "route",
+                "overview",
                 "pet",
                 "family",
             ):
@@ -209,7 +215,17 @@ class Chart(QWidget, RouteView):
         tools = QHBoxLayout()
         layout.addLayout(tools)
         views = QButtonGroup(dlg)
-        views.idClicked.connect(self.expanded.set_profile)
+        def switch_view(mode):
+            if mode and self.editing and (getattr(self.shape, "wires", None) or getattr(self.shape, "cuts", None)):
+                try:
+                    self.shape.apply_lines()
+                except ValueError as exc:
+                    self.shape.notice = str(exc)
+                    views.button(0).setChecked(True)
+                    self.expanded.edit_changed()
+                    return
+            self.expanded.set_profile(mode)
+        views.idClicked.connect(switch_view)
         for text, mode in (("俯视图", False), ("高度图", True)):
             btn = QPushButton(text)
             btn.setCheckable(True)
@@ -218,9 +234,22 @@ class Chart(QWidget, RouteView):
             tools.addWidget(btn)
         tools.addStretch()
         if self.editing:
-            tools.addWidget(
-                QLabel("点线加点 · 左键框选 · 右键/中键平移 · 手柄 Ctrl 单侧 / Shift 对称 · Ctrl+Z 撤销")
-            )
+            if hasattr(self.shape, "drawing"):
+                modes = QButtonGroup(dlg)
+                def switch_tool(index):
+                    self.shape.drawing = bool(index)
+                    self.shape.clear_pick()
+                    self.expanded.set_profile(False)
+                    views.button(0).setChecked(True)
+                    self.expanded.edit_changed()
+                modes.idClicked.connect(switch_tool)
+                for index, title in enumerate(("顶点编辑", "线编辑")):
+                    tool = QPushButton(title)
+                    tool.setCheckable(True)
+                    tool.setChecked(index == int(self.shape.drawing))
+                    modes.addButton(tool, index)
+                    tools.addWidget(tool)
+            tools.addWidget(QLabel("拖动顶点或手柄 · Ctrl+Z 撤销"))
             finish = QPushButton("返回编辑")
             finish.clicked.connect(dlg.accept)
             tools.addWidget(finish)
@@ -322,6 +351,8 @@ class Chart(QWidget, RouteView):
         super().keyPressEvent(event)
 
     def mouseDoubleClickEvent(self, event):
+        if self.wiring():
+            return
         if event.button() != Qt.LeftButton:
             self.mousePressEvent(event)
             return
@@ -406,6 +437,14 @@ class Chart(QWidget, RouteView):
 
     def mouseReleaseEvent(self, event):
         if self.drag:
+            if (self.drag[0] == "box" and not self.profile and hasattr(self.shape, "place")
+                    and (event.position() - self.drag[2]).manhattanLength() < 3):
+                box = self.bounds()
+                if box.contains(event.position()):
+                    _, cx, cz, size = MAPS[self.world]
+                    rel = (event.position() - box.center()) / box.width()
+                    self.shape.place(cx + size * rel.x(), cz - size * rel.y())
+                    self.edit_changed()
             self.drag = None
             self.marquee = None
             self.update()
@@ -440,6 +479,8 @@ class Chart(QWidget, RouteView):
     def fit_path(self):
         self.fit_pending = False
         points = list(self.transfers.values())
+        if self.overview:
+            points.extend(v for path, _, _ in self.overview for v in path)
         if self.marker_image:
             points.extend(self.spots)
         if (
@@ -548,7 +589,25 @@ class Chart(QWidget, RouteView):
                 p.setOpacity(0.32)
                 self.paint_leg(p, xy, alt.points, alt.transfer)
                 p.restore()
-        if detours:
+        if self.show_lines and not self.editing:
+            p.save()
+            p.setPen(QPen(QColor(14, 31, 46, 148), 2.3))
+            for routes in self.landing_paths.values():
+                for path in routes:
+                    p.drawPolyline(QPolygonF([xy(v) for v in path]))
+            p.setPen(QPen(QColor(37, 48, 61, 160), 2.6))
+            for path in self.dim_paths:
+                p.drawPolyline(QPolygonF([xy(v) for v in path]))
+            p.restore()
+        if self.overview is not None:
+            for path, transfer, inserted in self.overview if self.show_lines else () :
+                if inserted:
+                    for color, width in [("#412052", 5), ("#ff98f1", 2.8)]:
+                        p.setPen(QPen(QColor(color), width, Qt.DashLine if transfer else Qt.SolidLine))
+                        p.drawPolyline(QPolygonF([xy(v) for v in path]))
+                else:
+                    self.paint_leg(p, xy, path, transfer)
+        elif detours:
             self.segments = []
             self.hit_items = []
             for line, points in self.detour_legs():
@@ -564,7 +623,7 @@ class Chart(QWidget, RouteView):
                 p.drawPolyline(path)
         elif self.shape:
             self.paint_curves(p, xy)
-        for point in [] if detours or self.trace or self.shape else self.route:
+        for point in [] if self.overview is not None or detours or self.trace or self.shape else self.route:
             node = self.transfers.get(getattr(point, "line", None))
             track = self.tracks.get(getattr(point, "line", None))
             if self.marker_image and hasattr(track, "knots"):
@@ -628,6 +687,12 @@ class Chart(QWidget, RouteView):
         order.update(self.chest_numbers)
         points = list(enumerate(self.spots))
         anchors = {e.knots[-1].line: e.knots[-1] for e in self.shape.edges} if self.shape else {}
+        direct_landings = self.transfers
+        if self.shape and hasattr(self.shape, "drawing") and not hasattr(self.shape, "active_paths"):
+            direct_landings = {
+                e.knots[-1].line for e in self.shape.edges
+                if e.transfer and len(e.knots) == 2 and (e.key, 0) not in self.shape.cuts
+            }
         if self.family:
             points.sort(key=lambda pair: pair[1].chain.index(highest(pair[1])))
         p.setFont(QFont("Segoe UI", 8, 700))
@@ -674,6 +739,8 @@ class Chart(QWidget, RouteView):
                 p.drawImage(QRectF(q.x() - 9, q.y() - 9, 18, 18), face)
             else:
                 dot(q, 4, "#cc8b20")
+            if spot.line in self.inactive or collected:
+                dot(q, 11, "#a0111a26")
             if spot.line in order:
                 near = min(
                     (other for other in self.spots if other.line != spot.line),
@@ -687,19 +754,19 @@ class Chart(QWidget, RouteView):
                     badge = q + (q - center)
                     dot(badge, 7, "#566779")
                     pen("#ffffff", 1.6)
-                    p.drawPolyline(QPolygonF([
-                        badge + QPointF(-4, 0), badge + QPointF(-1, 3), badge + QPointF(4, -3)
-                    ]))
+                    p.drawLine(badge - QPointF(4, 0), badge + QPointF(4, 0))
                 self.numbers.append((center, i))
                 dot(center, 9, "#fffdf4")
-                dot(center, 8, "#596879" if collected else "#1764bb" if spot.line in self.transfers else "#075f59")
+                dot(center, 8, "#596879" if collected or spot.line in self.inactive else "#1764bb" if spot.line in direct_landings else "#075f59")
                 pen("#ffffff")
                 p.drawText(
                     QRectF(center.x() - 9, center.y() - 9, 18, 18),
                     Qt.AlignCenter,
                     str(order[spot.line]),
                 )
-        for node in {n.id: n for n in self.transfers.values() if n.id in BOSSES}.values():
+        landings = {n.id: n for n in self.nodes.values() if n.id in BOSSES}
+        landings.update({n.id: n for n in self.transfers.values() if n.id in BOSSES})
+        for node in landings.values():
             if BOSSES[node.id].world != self.world:
                 continue
             q = xy(node)
@@ -710,7 +777,7 @@ class Chart(QWidget, RouteView):
                 QPolygonF([q + QPointF(dx, dy) for dx, dy in ((0, -7), (7, 0), (0, 7), (-7, 0))])
             )
             dot(q, 2.5, "#10464f")
-        if self.shape and not detours:
+        if self.shape and not detours and self.overview is None:
             self.paint_controls(p, xy)
         if self.hero:
             q = xy(self.hero)

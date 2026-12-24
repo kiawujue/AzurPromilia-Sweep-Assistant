@@ -468,6 +468,38 @@ if mode=='play' then
         -- Timestamp position and gate manual checkpoints to the foreground game.
         emit('MOTION',math.floor(U.Time.realtimeSinceStartup*1000))
     end)
+    -- Optional API. Never infer swimming from loss of ground or movement control.
+    pcall(function()
+        local hero=h.entity
+        local function swimming(obj)
+            if not obj then return end
+            for _,name in ipairs({'isSwimming','IsSwimming','isSwim','IsSwim'}) do
+                local ok,value=pcall(function()
+                    local v=obj[name]
+                    if type(v)=='function' then return v(obj) end
+                    return v
+                end)
+                if ok and type(value)=='boolean' then return value end
+            end
+        end
+        local data,move=hero.data,nil
+        local value=swimming(data)
+        if value==nil then pcall(function() move=hero.characterMovement end) end
+        if value==nil then value=swimming(move) end
+        if value==nil then value=swimming(hero) end
+        if value==nil then
+            -- Some builds expose only a named movement mode. Do not guess numeric IDs.
+            local function modeIsSwim(obj)
+                if not obj then return end
+                for _,key in ipairs({'movementMode','moveState','movementState'}) do
+                    local ok,v=pcall(function() return tostring(obj[key]):lower() end)
+                    if ok and (v=='swimming' or v=='swim') then return true end
+                end
+            end
+            value=modeIsSwim(move) or modeIsSwim(data)
+        end
+        if value~=nil then emit('SWIM',value and 1 or 0) end
+    end)
     if scan then
         pcall(function()
             local heroes={}

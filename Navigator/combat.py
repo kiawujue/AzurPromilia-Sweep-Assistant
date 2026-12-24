@@ -2,6 +2,7 @@
 
 import math
 import time
+import water
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
@@ -52,6 +53,8 @@ ABOVE_TARGET_HEIGHT = 1.2
 RELOCK_DELAY = 0.10
 LOCK_TAP = 0.045
 SWITCH_RETRY = 1.1
+SWITCH_TIMEOUT = 10
+NO_DAMAGE_TIMEOUT = 60
 MOVE_KEYS = (ord("W"), ord("A"), ord("S"), ord("D"), vk.VK_SHIFT)
 DEFENSE_HOLD = {"right": 0.045, vk.VK_LSHIFT: 0.045}
 DODGE_DIRECTION_LEAD = 0.035
@@ -424,6 +427,8 @@ class Battle:
         self.lock_failed = False
         self.lock_out_of_reach = False
         self.entered = False
+        self.lua_paused = 0.0
+        self.last_damage_at = None
         self.cleared = False
         self.missing = False
         self.next_relock_at = None
@@ -485,6 +490,7 @@ class Battle:
                     version = None
                     if self.attacking:
                         self.restart_after_pause = True
+                water.observe(self.driver, frame)
                 if paused is not None and frame is None:
                     raise model.StaleSnapshot("等待新的战斗帧")
             except model.StaleSnapshot as exc:
@@ -505,7 +511,9 @@ class Battle:
                 continue
             if paused is not None:
                 self.driver.guard()
-                self.log(f"Lua 已恢复 · 暂停 {time.monotonic() - paused:.2f} 秒 · 重新核对战斗状态")
+                elapsed = time.monotonic() - paused
+                self.lua_paused += elapsed
+                self.log(f"Lua 已恢复 · 暂停 {elapsed:.2f} 秒 · 重新核对战斗状态")
                 if self.attacking:
                     self.restart_after_pause = True
             break
@@ -536,12 +544,24 @@ class Battle:
         if self.spot is not None:
             if f.locked and not matches(self.spot, f):
                 raise WrongLock()
+            damage_before = self.progress.damage_events
             if f.locked:
                 if self.unlocked:
                     self.unlocked = False
                     self.enemy = f.locked
                     self.log("游戏已锁定本站目标，恢复锁定战斗")
                 self.progress.observe_damage(f)
+            if self.entered and not self.boss_station and not self.capture_target:
+                # Incoming hits, relocks and fresh Lua frames are not attack progress.
+                now = time.monotonic() - self.lua_paused
+                if self.last_damage_at is None or self.progress.damage_events > damage_before:
+                    self.last_damage_at = now
+                elif now - self.last_damage_at >= NO_DAMAGE_TIMEOUT:
+                    hp = f.target_hp[1] if f.target_hp and f.target_hp[0] == f.locked else "未知"
+                    raise RetrySegment(
+                        f"普通战斗 {NO_DAMAGE_TIMEOUT} 秒未确认目标掉血 · "
+                        f"目标 #{self.enemy} · 锁定 #{f.locked} · 目标血量 {hp}"
+                    )
             if (
                 not f.locked
                 and not self.unlocked
@@ -787,6 +807,7 @@ class Battle:
         self.driver.guard()
         if self.interruption != getattr(self.driver, "interrupted", 0):
             self.interruption = self.driver.interrupted
+            self.last_damage_at = None
             self.middle_release_at = self.next_relock_at = self.pursuit_target = None
             self.synergy_sample = self.version = None
             self.restart_after_pause = self.attacking
@@ -1248,6 +1269,9 @@ class Battle:
         return (
             self.plan.auto_break
             and not self.breaking
+            # F clears held inputs. Recheck the live prompt after the new
+            # character has been confirmed, never replay a stale prompt.
+            and not self.confirming_role
             and (not self.capture_target or not f.locked or f.locked == self.capture_target)
             and not self.break_used
             and f.in_battle is True
@@ -2015,11 +2039,18 @@ class Battle:
         retry_at = 0.0
         sent_seq = -1
         last_seq, updated = f.seq, time.monotonic()
+        deadline = updated - self.lua_paused + SWITCH_TIMEOUT
+        interruption = self.interruption
         entity = None
         request_time = None
         while True:
             now = time.monotonic()
-            if f.seq > last_seq:
+            if self.interruption != interruption:
+                interruption = self.interruption
+                deadline = now - self.lua_paused + SWITCH_TIMEOUT
+                entity = None
+            fresh = f.seq > last_seq
+            if fresh:
                 last_seq, updated = f.seq, now
             elif now - updated >= model.RECOVERY_SECONDS:
                 raise RuntimeError(f"切人时 Lua 帧连续 {model.RECOVERY_SECONDS} 秒未更新，停止战斗")
@@ -2027,6 +2058,18 @@ class Battle:
             target = rot.roster(f).get(role)
             if not target:
                 raise RuntimeError(f"当前编队没有{name}，停止切人")
+            # A live frame stream can report switching forever. Bound both
+            # missed presses and blocked inputs, allowing the configured delay once.
+            if fresh and now - self.lua_paused >= deadline + pause:
+                reason = (
+                    f"切人超时 · 目标 {target.slot} 号{name} · 已按键 {attempt} 次 · "
+                    f"当前 {hero.slot} 号{rot.name(hero.role)} · "
+                    f"切换状态 当前 {hero.switching} / 目标 {target.switching} · 帧 {f.seq}"
+                )
+                if self.boss_station or self.capture_target:
+                    # Boss stations deliberately retry RetrySegment in place without a limit.
+                    raise RuntimeError(reason)
+                raise RetrySegment(reason)
             interval = 0.012
             if hero.role == role and f.current == target.entity and not hero.switching:
                 # Two distinct post-input frames must agree on the active

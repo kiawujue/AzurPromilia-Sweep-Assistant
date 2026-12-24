@@ -2,6 +2,7 @@
 
 import math
 import time
+import water
 from dataclasses import dataclass, replace
 from uuid import uuid4
 
@@ -14,6 +15,7 @@ import background
 import model
 import rotation
 from following import XYZ
+from sweep_progress import SweepProgress
 from travel import WALK_STALL, RetrySegment, WalkWatch, heading, jump_past_obstacle, toward
 from bridge import Endpoint
 from combat import DEFENSE_HOLD, ArenaReturn, Battle, Inputs, RageLocks, RotationProgress, defense_input
@@ -34,6 +36,7 @@ BACKOFF_RANGE = 5.0
 UNDERFOOT_RANGE = 2.5
 AIM_INTERVAL = 0.055
 CENTER_RADIUS = 0.008  # Fraction of screen height, about 9 px at 1080p.
+ASSIST_CONFIRM_MS = 120
 
 
 class MissingCaptureSample(RuntimeError):
@@ -202,6 +205,12 @@ class Scan:
         return bool(self.active and self.aimed == target.entity and not target.busy
                     and self.reject == 0 and self.chance > 0)
 
+    def assisted(self, target):
+        # Lua reports HasAimedTarget and AimedMonster independently of the
+        # projected collider center, which can move while the reticle sticks.
+        return (self.on_target(target) and target.depth > 0
+                and (target.screen_offset is None or target.screen_offset >= 0))
+
     def wait_reason(self, target, card):
         if not self.active or self.aimed != target.entity:
             return ""
@@ -219,26 +228,21 @@ class Scan:
             return "星结卡暂不可选"
         if self.chance <= 0:
             return "尚未读到有效捕捉率"
-        if not target.centered():
-            return "已吸附，正在将目标移到屏幕中心"
+        if not self.assisted(target):
+            return "等待确认目标在镜头前方"
         return ""
 
     def aligned(self, target, card, *, require_ready=True):
         return bool(
             self.result is None
-            and self.active
+            and self.assisted(target)
             and (self.ready or not require_ready)
             and not self.held
-            and not target.busy
-            and self.aimed == target.entity
-            and target.centered()
             and self.card == card
             and card in self.available
             and self.stock.get(card, 0) > 0
-            and self.reject == 0
             and (not target.boss(self.world) or target.rage == 0)
             and not target.needs_damage(self.world)
-            and self.chance > 0
         )
 
 
@@ -505,9 +509,13 @@ class Catcher:
         self.dodge_anchor = None
         self.returning = False
         self.completed = set() if completed is None else completed
+        progress = getattr(driver, "sweep_progress", None)
+        self.sweep_progress = progress if isinstance(progress, SweepProgress) else None
         self.transit = transit
         self.monitor = monitor
         self.sweep_capture = monitor and not transit
+        self.can_ride = False
+        self.riding = False
         self.battlefield = False
         self.global_capture = rules.SPECIAL in options.values()
         self.specials = {}
@@ -547,7 +555,7 @@ class Catcher:
             if s.active:
                 raise RuntimeError("请先退出手动捕捉模式")
             self.conflict(f, s)
-        except (OSError, ValueError, RuntimeError, TypeError):
+        except (OSError, ValueError, RuntimeError, TypeError, water.EnteredWater):
             self.feed.close()
             raise
         self.monitor = False
@@ -595,6 +603,7 @@ class Catcher:
                     end = start + timeout
                 if f.mode != "play" or f.world != self.driver.spot.world:
                     raise RuntimeError("已离开捕捉区域")
+                water.observe(self.driver, f)
                 sample = self.feed.read(f)
                 if paused:
                     self.log("捕捉数据已恢复，重新核对目标和卡片")
@@ -612,7 +621,7 @@ class Catcher:
                 time.sleep(0.015)
 
     def select(self, f, s, preferred=0, deferred=()):
-        if self.sweep_capture and f.in_battle:
+        if self.sweep_capture and f.in_battle and not self.riding:
             self.battlefield = True
         scope = self.station
         if self.siblings:
@@ -688,6 +697,13 @@ class Catcher:
                 self.protected.pop(slot, None)
                 continue
             m = seen.get(slot)
+            if not m and (
+                (self.sweep_progress and self.sweep_progress.handled(p, f))
+                or (state and state[2] == "C" and slot not in f.foes.values()
+                    and any(entry[1:] == slot for entry in self.completed))
+            ):
+                self.protected.pop(slot, None)
+                continue
             codes = f.rarities.get(p.object_id, "")
             known = alive == "1" and p.slot < len(codes) and codes[p.slot] in "012345"
             if (known and state[2] == "C" and isinstance(self.options, rules.StationRules)
@@ -728,7 +744,7 @@ class Catcher:
             return False
         # The catch reader only sees entities within 45 m. Let the caller
         # dismount before starting the deadline, without allowing an attack.
-        if f.mounted:
+        if f.mounted and not self.riding:
             return True
         now = time.monotonic()
         if self.unsynced_since is None:
@@ -811,7 +827,46 @@ class Catcher:
                 return True
         return False
 
+    def all_targets(self, f, s):
+        """Check full live masks, including siblings omitted by a filtered task."""
+        if not self.sweep_capture or not f.mounted or boss_site(self.encounter):
+            return False
+        sites = {(p.object_id, p.group_id, p.slot): p for p in self.encounter.sites}
+        actors = {(m.obj, m.group, m.slot): m for m in s.targets.values()}
+        found = False
+        checked = set()
+        for p in self.encounter.sites:
+            obj, group = p.object_id, p.group_id
+            if (obj, group) in checked:
+                continue
+            checked.add((obj, group))
+            row = model.status_for(p, f)
+            if not row or any(bit not in "01" for bit in row[1]):
+                return False
+            for i, bit in enumerate(row[1]):
+                if bit != "1":
+                    continue
+                slot = obj, group, i
+                actor = actors.get(slot)
+                member = sites.get(slot)
+                if not member:
+                    return False
+                if actor:
+                    if actor.boss(f.world) or rules.family(actor.pet) != rules.family(member.pet):
+                        return False
+                    key = actor.key
+                else:
+                    code = f.rarities.get(obj, "")[i:i+1]
+                    if not code.isdigit():
+                        return False
+                    key = rules.family(member.pet), int(code)
+                if key not in self.options:
+                    return False
+                found = True
+        return found
+
     def pending(self):
+        self.can_ride = False
         if self.monitor:
             f = self.driver.wait(
                 lambda v: v.mode == "play" and v.scanned, msg="等待现场奇波扫描超时"
@@ -829,7 +884,10 @@ class Catcher:
             if s.active and not self.opened:
                 raise RuntimeError("检测到手动捕捉界面，暂停扫荡")
             if not self.resampling(f, s):
-                return self.select(f, s)[0] is not None
+                target, _ = self.select(f, s)
+                if target and not target.boss(f.world):
+                    self.can_ride = self.all_targets(f, s)
+                return target is not None
             if f.mounted:
                 return True
             time.sleep(0.035)
@@ -887,7 +945,7 @@ class Catcher:
         self.opened = False
 
     def guard_attack(self, f, now):
-        if not self.watch:
+        if self.riding or f.mounted or not self.watch:
             return False
         self.watch.observe(now, f)
         hero = rotation.active(f)
@@ -921,7 +979,7 @@ class Catcher:
     def return_to_anchor(self, f, s, now, exempt):
         # Track the best horizontal distance for the entire return. A dodge,
         # a jump or pacing along a wall must not reset this timer.
-        if f.mount != 0:
+        if f.mount != 0 and not self.riding:
             self.returning = False
             return False
         offset = math.hypot(f.x - self.anchor.x, f.z - self.anchor.z)
@@ -994,6 +1052,13 @@ class Catcher:
         end = XYZ(f.x + (goal.x - f.x) * scale, f.y, f.z + (goal.z - f.z) * scale)
         zones = boss_avoid.zones_for(f.world, exempt)
         try:
+            pools = water.active(self.driver)
+            if pools and pools.zones:
+                hazards = pools.nearby(f, end)
+                if any(boss_avoid.contains(end, z) for z in hazards):
+                    self.stop_walk()
+                    raise RetrySegment("捕捉移动将进入已记录的水池")
+                zones = (*zones, *hazards)
             path = boss_avoid.detour([f, end], zones)
             waypoint = path[1]
         except boss_avoid.Blocked as exc:
@@ -1010,6 +1075,10 @@ class Catcher:
             delta = math.remainder(heading(f, waypoint) - math.atan2(right, forward), math.tau)
             if abs(delta) < math.radians(27.5):
                 keys = self.walk_keys
+        if self.riding:
+            # Space is the mount lift control, not a walking obstacle jump.
+            self.steer_walk(keys)
+            return
         stalled = jump if returning else self.walk_watch.check(f, time.monotonic(), True, chasing=True)
         if stalled and self.boss_station:
             self.stop_walk()
@@ -1190,6 +1259,8 @@ class Catcher:
                 self.backoff.pop(entity, None)
                 self.specials.pop(entity, None)
                 self.completed.add((entity, original.obj, original.group, original.slot))
+                if self.sweep_progress:
+                    self.sweep_progress.captured(original, f)
                 self.damage_progress.pop(entity, None)
                 self.boss_rotations.pop(entity, None)
                 if self.rage_locks.entity == entity:
@@ -1343,17 +1414,25 @@ class Catcher:
         finally:
             self.next_guard = battle.defense_until
 
-    def run(self, plan):
-        if not self.pending():
+    def run(self, plan, *, mounted=False):
+        if mounted:
+            if not self.can_ride:
+                raise RuntimeError("未确认全站可骑乘捕捉")
+            self.riding = True
+            self.battlefield = False
+            self.log("全站均为捕捉目标 · 保持骑乘，不格挡、不闪避")
+        elif not self.pending():
             return False
-        self.watch = Watch(self.log)
+        self.watch = None if mounted else Watch(self.log)
         try:
             self.capture_all(plan)
         finally:
             self.inputs.clear()
             self.walk_keys.clear()
-            self.watch.close()
+            if self.watch:
+                self.watch.close()
             self.watch = None
+            self.riding = self.can_ride = False
         self.close_mode()
         self.battlefield = False
         return True
@@ -1363,6 +1442,7 @@ class Catcher:
         # alone cannot authorize another throw or a transition back to combat.
         self.log("优先捕捉 · 暂停战斗方案")
         next_turn = next_scroll = next_open = 0
+        selected_at = 0
         aim_wait = None
         aim = CaptureAim()
         nudge = 6
@@ -1395,7 +1475,9 @@ class Catcher:
                 stable = rejection = waiting_since = empty = None
                 progress = now
                 best_range = math.inf
-            if f.mount != 0 or not rotation.active(f) or rotation.active(f).hp <= 0:
+            if self.riding and not f.mounted:
+                raise RetrySegment("骑乘捕捉状态中断，返回点位重新核对")
+            if (not self.riding and f.mount != 0) or not rotation.active(f) or rotation.active(f).hp <= 0:
                 raise RuntimeError("角色当前无法捕捉")
             if s.ms == last_ms:
                 if now - last_update >= 0.15:
@@ -1485,6 +1567,8 @@ class Catcher:
                     continue
                 else:
                     raise RuntimeError("长时间无法确认捕捉目标或星结卡，已停止以保护目标")
+            if self.riding and m and m.boss(s.world):
+                raise RetrySegment("骑乘捕捉中发现首领，重新核对点位")
             if m and target_id != m.entity:
                 if not self.returning:
                     self.stop_walk()
@@ -1492,6 +1576,7 @@ class Catcher:
                 self.log(f"捕捉 {rules.target_name(m.key)} · #{m.entity} · 刷新点 {m.obj}"
                          f" · 组 {m.group} · 槽位 {m.slot} · 距离 {m.distance(f):.1f} 米")
                 target_id = m.entity
+                selected_at = now
                 best_range = math.inf
                 wrong_since = None
                 stable = None
@@ -1668,7 +1753,10 @@ class Catcher:
             if not s.active:
                 stable = None
                 dx, dy = m.move()
-                if m.depth <= 0 or abs(dx) > 65 or abs(dy) > 55:
+                # A moving actor may never settle in the initial five-degree
+                # window. Open G once it is close enough for in-mode steering.
+                near = now - selected_at >= 0.35 and max(map(abs, m.angles())) <= 12
+                if m.depth <= 0 or (not near and (abs(dx) > 65 or abs(dy) > 55)):
                     if now >= next_turn:
                         self.inputs.turn(dx, dy)
                         next_turn = now + AIM_INTERVAL
@@ -1676,6 +1764,7 @@ class Catcher:
                 if now < next_open:
                     continue
                 self.opened = True
+                self.log(f"按 G 进入捕捉 · 目标 #{m.entity}")
                 self.driver.key(ord("G"))
                 # Debounce only another G press. An active scan can aim now.
                 next_open = now + 0.68
@@ -1686,11 +1775,10 @@ class Catcher:
                 if now >= next_scroll:
                     self.scroll(s, card)
                     next_scroll = now + 0.18
-            # The game can report a positive chance on the edge of a collider.
-            # Keep steering until its center is under the crosshair.
+            # Do not fight aim assist by turning away from a moving target.
             centered = m.centered()
             retry = m.entity in self.reaim
-            if not centered or retry or s.aimed != m.entity or (
+            if (not centered and not s.assisted(m)) or retry or s.aimed != m.entity or (
                 s.ready and s.card == card and not s.reject and s.chance <= 0
             ):
                 stable = None
@@ -1742,15 +1830,23 @@ class Catcher:
                 stable = None
                 continue
             token = (s.hero, s.aimed, m.pet, m.rarity, m.obj, m.group, m.slot, card)
-            if (not s.ready or stable is None or stable[0] != token
+            if (stable is None or stable[0] != token
                     or not 0 < s.ms - stable[1] <= 150):
-                stable = (token, s.ms)
+                stable = (token, s.ms, s.ms, centered)
+                continue
+            # Keep the two-scan fast path. Off-center targets need sustained
+            # confirmation from the game, not a single pass across the reticle.
+            confirmed = (centered and stable[3]) or s.ms - stable[2] >= ASSIST_CONFIRM_MS
+            stable = (token, s.ms, stable[2], centered)
+            if not s.ready or not confirmed:
                 continue
             self.driver.guard()
             self.throw()
             released_at = time.monotonic()
             waiting_since = None
             error = f" · 中心偏差 {m.screen_offset:.2%} 屏高" if m.screen_offset is not None else ""
+            if not centered:
+                error += " · 持续吸附确认"
             self.log(f"投出{rules.NAMES[card]}的星结卡 · 目标 #{m.entity} · 预计 {s.chance:.1f}%{error}")
             self.retry_shots.pop(m.entity, None)
             self.pending_throws[m.entity] = Throw(m, card, released_at)

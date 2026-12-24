@@ -1,0 +1,595 @@
+from contextlib import ExitStack
+from dataclasses import replace
+from itertools import pairwise, permutations
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+import catch_rules
+import catching
+import chests
+import model
+import task_paths
+import tracker
+from following import XYZ
+from mixed_sweep import Passage, Stop, connections, distance, shortest_chain, timed_legs
+from sweep_progress import SweepProgress
+from test_catching import COMMON, FIRST, PAIR, SHINY, scan
+from test_combat import state
+
+
+class EarlyClearTests(TestCase):
+    def setUp(self):
+        self.progress = SweepProgress(100, {FIRST.obj}, Mock())
+        self.key = FIRST.obj, FIRST.group, FIRST.slot
+        self.frame = replace(
+            state(),
+            groups={FIRST.obj: (FIRST.group, "11", "C")},
+            rarities={FIRST.obj: "02"},
+            foes={},
+            locked=0,
+            in_battle=True,
+        )
+
+    def test_confirmed_throw_clears_only_one_member(self):
+        rule = catch_rules.Rule(tuple((FIRST.pet, k) for k in range(6)), enabled=True)
+        driver = Mock(spot=PAIR, sweep_progress=self.progress)
+        runner = catching.Catcher(driver, catch_rules.active([rule]), Mock())
+        runner.pending_throws[FIRST.entity] = catching.Throw(FIRST, COMMON, 0, spent=True)
+        zero = replace(self.frame, groups={FIRST.obj: (FIRST.group, "01", "L")})
+        self.assertTrue(runner.reconcile(zero, scan(SHINY), 2, {}))
+        self.assertFalse(self.progress.cleared(PAIR, self.frame))
+        self.assertFalse(runner.conflict(self.frame, scan(SHINY)))
+        self.assertIn("第 2 只", runner.conflict(self.frame, scan()))
+        self.assertFalse(self.progress.cleared(PAIR, zero))
+        self.progress.captured(SHINY, zero)
+        self.assertTrue(self.progress.cleared(PAIR, self.frame))
+        self.assertFalse(self.progress.cleared(PAIR, replace(self.frame, foes={9: self.key})))
+
+    def test_aggro_only_is_not_a_kill(self):
+        self.progress.observe(replace(self.frame, attackers={23}, foes={23: self.key}))
+        self.assertTrue(self.progress.encountered(PAIR.sites[0]))
+        self.assertFalse(self.progress.encountered(PAIR.sites[1]))
+        self.assertFalse(self.progress.cleared(PAIR.sites[0], self.frame))
+        self.progress.observe(replace(self.frame, groups={FIRST.obj: (FIRST.group, "01", "L")}))
+        self.assertTrue(self.progress.cleared(PAIR.sites[0], self.frame))
+        fresh = replace(self.frame, seq=50, groups={FIRST.obj: (FIRST.group, "11", "L")})
+        self.assertFalse(self.progress.cleared(PAIR.sites[0], fresh))
+
+    def test_splash_damage_needs_zero_not_a_scan_gap(self):
+        self.progress.observe(replace(self.frame, foes={23: self.key}, monsters={23: Mock()}))
+        self.progress.observe(replace(self.frame, groups={}))
+        self.assertFalse(self.progress.encountered(PAIR.sites[0]))
+        self.progress.observe(replace(self.frame, groups={FIRST.obj: (FIRST.group, "01", "C")}))
+        self.assertTrue(self.progress.encountered(PAIR.sites[0]))
+        self.assertFalse(self.progress.encountered(replace(PAIR.sites[0], world=101)))
+
+
+def stop(i, x, z, y=0):
+    return Stop("奇波扫荡", replace(PAIR, line=i, x=x, y=y, z=z), i, None, False)
+
+
+class WiringTests(TestCase):
+    def setUp(self):
+        self.pad = model.Node(1000004, 0, 0, 0, 0, "起点")
+        self.a, self.b = stop(1, 100, 0), stop(2, 180, 0)
+        self.links = [
+            *task_paths.split_links(self.a, [self.pad, self.a.point], [], self.pad),
+            *task_paths.split_links(self.b, [self.a.point, self.b.point], []),
+        ]
+        self.shape = task_paths.shape_for(100, self.links, {})
+        self.e, self.f = self.shape.edges
+        self.p, self.x = self.e.knots
+        self.y = self.f.knots[-1]
+
+    def wire(self, a, b):
+        self.shape.connect(a)
+        self.shape.connect(b)
+
+    def save(self):
+        return task_paths.save_links(self.links, self.shape, {})
+
+    def test_disconnected_station_and_broken_component(self):
+        self.shape.cut(self.e, 0)
+        with self.assertRaisesRegex(ValueError, "断点"):
+            self.save()
+        self.assertIn(self.x, self.shape.gaps)
+        self.shape.undo()
+        self.shape.cut(self.f, 0)
+        with self.assertRaisesRegex(ValueError, "断点"):
+            self.save()
+        self.assertIn(self.shape.edges[1].knots[-1], self.shape.gaps)
+
+    def test_only_nonstation_branches_may_be_discarded(self):
+        v, w = self.shape.place(10, 30), self.shape.place(20, 45)
+        self.wire(v, w)
+        self.wire(self.p, v)
+        self.wire(self.shape.place(30, 25), self.shape.place(45, 25))
+        self.shape.place(34, 26)
+        self.assertEqual(self.save(), {})
+        self.assertFalse(self.shape.vertices)
+        self.assertFalse(self.shape.wires)
+        self.wire(self.y, self.shape.place(100, 40))
+        with self.assertRaisesRegex(ValueError, "断点"):
+            self.save()
+
+    def test_transfer_style_ends_at_first_knot_even_on_a_curve(self):
+        from route_view import display_legs
+        from system_path import Edge, Knot
+
+        edge = Edge("test", [self.p, Knot(40, 0, 5), self.x, self.y], True)
+        edge.rebuild()
+        raw = edge.points
+        self.assertEqual(list(display_legs(edge, True, raw)), [(raw[:2], True), (raw[1:], False)])
+        edge.knots[0].right = (15, 9)
+        edge.rebuild()
+        first, rest = display_legs(edge, True)
+        self.assertTrue(first[1])
+        self.assertFalse(rest[1])
+        self.assertGreater(len(first[0]), 2)
+        self.assertEqual(first[0][-1], edge.knots[1].point())
+        self.assertEqual(rest[0], raw[1:])
+        self.assertEqual(list(display_legs(edge, False)), [(edge.points, False)])
+        self.assertEqual(list(display_legs(self.e, True)), [(self.e.points, True)])
+
+    def test_transfer_replacement_degree_and_undo(self):
+        self.shape.cut(self.e, 0)
+        v, w = self.shape.place(25, 8), self.shape.place(50, 10)
+        self.wire(self.p, v)
+        self.wire(v, w)
+        self.wire(w, self.x)
+        for k in (v, w, self.x):
+            self.shape.connect(k)
+            self.assertIs(self.shape.pending, k)
+            self.shape.connect(k)
+            self.assertEqual(self.shape.degree(k), 2)
+        edits = self.save()
+        self.assertEqual(len(edits), 1)
+        again = task_paths.shape_for(100, self.links, edits)
+        self.assertEqual([k.x for k in again.edges[0].knots], [0, 25, 50, 100])
+        self.shape.undo()
+        self.assertEqual(len(self.shape.wires), 3)
+        self.assertEqual(self.save(), edits)
+
+    def test_multiway_branch_retraces_curve_without_repeating_station(self):
+        third = stop(3, 100, 90)
+        links = self.links + list(task_paths.split_links(third, [self.pad, third.point], [], self.pad))
+        self.shape = task_paths.shape_for(100, links, {})
+        first, second, last = self.shape.edges
+        self.shape.cut(last, 0)
+        self.shape.cut(second, 0)
+        x = first.knots[-1]
+        v = self.shape.place(130, 25)
+        self.wire(x, v)
+        self.wire(v, second.knots[-1])
+        self.wire(x, last.knots[-1])
+        self.assertEqual(self.shape.degree(x), 3)
+        edits = task_paths.save_links(links, self.shape, {})
+        again = task_paths.shape_for(100, links, edits)
+        self.assertEqual([k.x for k in again.edges[-1].knots], [180, 130, 100, 100])
+        self.assertTrue(all(k.vertex for k in again.edges[-1].knots[1:-1]))
+        self.assertEqual(len(again.routes()), 3)
+        self.assertEqual(task_paths.save_links(links, again, edits), edits)
+
+    def test_vertex_branch_and_skipped_predecessor(self):
+        from route_overview import Leg
+
+        self.shape.cut(self.f, 0)
+        self.shape.cut(self.e, 0)
+        v = self.shape.place(60, 20)
+        self.wire(self.p, v)
+        self.wire(v, self.x)
+        self.wire(v, self.y)
+        self.assertEqual(self.shape.degree(v), 3)
+        again = task_paths.shape_for(100, self.links, self.save())
+        self.assertEqual([k.x for k in again.edges[1].knots], [100, 60, 180])
+        other = model.Node(1000005, 0, 0, 0, 10, "另一传送点")
+        extra = stop(3, 50, 5)
+        groups = [
+            [Leg(self.a, self.pad, [self.pad, self.a.point])],
+            [Leg(extra, other, [other, extra.point]), Leg(self.b, None, [extra.point, self.b.point])],
+        ]
+        links = list(task_paths.layout(groups, 10))
+        self.assertEqual(links[-1].points, [other, self.b.point])
+        self.assertEqual(links[0].points[-1], links[1].points[0])
+        self.assertEqual([l.stop.ident for l in links], [3, 1, 2])
+
+    def test_rewire_station_order_and_multiple_pad_branches(self):
+        self.shape.cut(self.e, 0)
+        self.wire(self.p, self.y)
+        edits = self.save()
+        task_paths.validate_edits(edits)
+        again = task_paths.shape_for(100, self.links, edits)
+        self.assertIs(again.edges[0].knots[0], again.edges[1].knots[-1])
+        self.assertTrue(again.edges[1].transfer)
+        approaches = task_paths.approaches(self.links, again, edits)
+        worker = Mock(
+            chains={}, bases={1: "100:k1", 2: "100:k2"}, config={"edits": edits, "approaches": approaches}
+        )
+        ordered, transfers = tracker.MixedSweep.order(
+            worker, [self.a.point, self.b.point], [self.pad.id, None], {self.pad.id: self.pad}
+        )
+        self.assertEqual(ordered, [self.b.point, self.a.point])
+        self.assertEqual(transfers, [self.pad.id, None])
+        self.assertEqual(task_paths.save_links(self.links, again, edits), edits)
+        again.cut(again.edges[0], 0)
+        again.connect(again.edges[1].knots[0])
+        again.connect(again.edges[0].knots[-1])
+        self.assertEqual(len(again.routes()), 2)
+
+    def test_new_boss_transfer_and_discard_unattached_branch(self):
+        boss = next(node for node in model.transfer_nodes(100).values() if node.id in model.BOSSES)
+        nodes = {boss.id: boss, self.pad.id: self.pad}
+        self.shape = task_paths.shape_for(100, self.links, {}, nodes)
+        e = self.shape.edges[0]
+        self.shape.cut(e, 0)
+        start = self.shape.extra_pads[0]
+        self.wire(start, e.knots[-1])
+        self.wire(start, self.shape.place(50, 50))
+        self.wire(start, self.shape.place(40, 40))
+        self.assertEqual(self.shape.degree(start), 3)
+        edits = self.save()
+        self.assertEqual(len(edits), 1)
+        again = task_paths.shape_for(100, self.links, edits, nodes)
+        self.assertEqual(again.source_id(again.edges[0]), boss.id)
+        self.assertEqual(task_paths.approaches(self.links, again, edits)[self.links[0].key], [boss.id, []])
+
+    def test_unmixed_rejects_cross_species_including_wire_and_edge_interior(self):
+        s = self.shape
+        s.route_owners = {1: 0, 2: 1}
+        s.cut(self.f, 0)
+        self.wire(self.x, self.y)
+        self.assertFalse(s.wires)
+        self.assertIn("不同种族", s.notice)
+        s.clear_pick()
+        v = s.place(30, 12)
+        self.wire(self.y, v)
+        s.connect(v)
+        s.branch_at(self.e, 0, 0.5, 1)
+        self.assertEqual(len(self.e.knots), 2)
+        s.connect(self.x)
+        self.assertEqual(len(s.wires), 1)
+        s.wires.append((self.x, v))
+        with self.assertRaisesRegex(ValueError, "不同种族"):
+            s.routes()
+        s.wires.pop()
+        s.clear_pick()
+        self.wire(self.p, v)
+        self.assertEqual(len(s.routes()), 2)
+
+    def test_insertion_has_no_return_spur(self):
+        extra = stop(3, 140, 5)
+        links = list(task_paths.split_links(self.b, [self.a.point, self.b.point], [(0,[extra])]))
+        self.assertEqual([l.points for l in links], [[self.a.point, extra.point], [extra.point, self.b.point]])
+
+    def test_branch_inside_line_and_single_mode_limits(self):
+        self.shape.cut(self.f, 0)
+        self.shape.connect(self.y)
+        self.shape.branch_at(self.e, 0, 0.4, 2)
+        junction = self.e.knots[1]
+        self.assertEqual((junction.x, junction.y), (40, 2))
+        self.assertEqual(self.shape.degree(junction), 3)
+        edits = self.save()
+        branch = task_paths.shape_for(100, self.links, edits)
+        self.assertEqual(branch.edges[1].knots[1].x, 40)
+        self.assertEqual(len(branch.routes()), 2)
+        single = task_paths.shape_for(100, self.links, edits, single=True)
+        with self.assertRaisesRegex(ValueError, "分支"):
+            single.routes()
+        single = task_paths.shape_for(100, self.links, {}, single=True)
+        single.connect(single.edges[0].knots[-1])
+        self.assertIsNone(single.pending)
+        single.branch_at(single.edges[0], 0, 0.5, 1)
+        self.assertEqual(len(single.edges[0].knots), 2)
+
+    def test_single_route_merges_different_landings_and_skips_return(self):
+        from route_overview import Leg
+
+        other = replace(self.pad, id=1000015, x=150)
+        extra = stop(3, 60, 8)
+        groups = [
+            [Leg(self.a, self.pad, [self.pad, self.a.point], automatic=True)],
+            [
+                Leg(extra, other, [other, extra.point], automatic=True),
+                Leg(self.b, None, [extra.point, self.b.point], automatic=True),
+            ],
+        ]
+        lines = list(task_paths.layout(groups, 10, single=True))
+        self.assertEqual(sum(bool(l.node) for l in lines), 1)
+        self.assertCountEqual([l.stop.ident for l in lines], [1, 2, 3])
+        self.assertTrue(all(l.planned and len(l.points) == 2 for l in lines))
+        self.assertEqual(len(task_paths.shape_for(100, lines, {}, single=True).routes()), 3)
+        self.assertEqual(sum(bool(l.node) for l in task_paths.layout(groups, 2, single=True)), 2)
+        groups[1][0].automatic = False
+        lines = list(task_paths.layout(groups, 10, single=True))
+        self.assertEqual(lines[1].points, [extra.point, self.a.point])
+        self.assertEqual(lines[-1].points, [other, self.b.point])
+
+    def test_mixed_modes_ignore_original_controls_at_50m(self):
+        from route_overview import Leg
+
+        extra = stop(3, 60, 8)
+        anchor = XYZ(61, 7, 8)
+        bend = XYZ(30, 2, 3)
+        groups = [
+            [Leg(self.a, self.pad, [self.pad, XYZ(50, 1, 1), self.a.point], automatic=True)],
+            [
+                Leg(extra, self.pad, [self.pad, bend, anchor], automatic=True),
+                Leg(self.b, None, [anchor, self.b.point], automatic=True),
+            ],
+        ]
+        single = list(task_paths.layout(groups, 50, single=True))
+        self.assertEqual([l.stop.ident for l in single], [3, 1, 2])
+        self.assertTrue(all(l.planned for l in single))
+        self.assertEqual(sum(bool(l.node) for l in single), 1)
+        self.assertEqual(single[0].points, [self.pad, extra.point])
+        self.assertEqual(single[1].points[0], extra.point)
+        branch = list(task_paths.layout(groups, 50))
+        self.assertEqual(sum(bool(l.node) for l in branch), 1)
+        self.assertTrue(all(l.planned for l in branch))
+
+    def test_time_chooses_continuous_flight_or_transfer(self):
+        near = replace(self.pad, id=1000015, x=180)
+        legs = timed_legs((self.a.point, self.b.point), (self.pad, near), False, False)
+        self.assertIsNone(legs[1].node)
+        far = replace(near, x=800)
+        legs = timed_legs((self.a.point, replace(self.b.point, x=800)), (self.pad, far), False, False)
+        self.assertIsNotNone(legs[1].node)
+
+
+class MixedTests(TestCase):
+    def test_shared_landing_uses_linear_runs_and_matching_worker_plan(self):
+        from route_overview import Leg
+
+        node = model.transfer_nodes(101)[1010005]
+        # Landmark numbers from the original map, before the new visit order.
+        labels = {
+            655: 1,
+            697: 2,
+            604: 3,
+            601: 4,
+            607: 5,
+            740: 6,
+            775: 7,
+            753: 8,
+            675: 10,
+            684: 11,
+            757: 12,
+            577: 13,
+            659: 26,
+            839: 27,
+            733: 28,
+        }
+        points = {
+            labels[round(s.x)]: s
+            for s in model.spawn_groups().values()
+            if s.world == 101
+            and s.chain[-1] in (500181, 500098, 500118)
+            and s.z < 300
+            and round(s.x) in labels
+        }
+        groups = []
+        for ids in ([5, 2, 8], [10, 11, 12, 3, 4, 13], [1, 26, 27, 6, 7, 28]):
+            group = []
+            prev = node
+            for ident in ids:
+                p = points[ident]
+                group.append(
+                    Leg(
+                        Stop("奇波扫荡", p, ident, None, False),
+                        node if prev is node else None,
+                        [prev, p],
+                        automatic=True,
+                    )
+                )
+                prev = p
+            groups.append(group)
+        links = list(task_paths.layout(groups, 30))
+        runs = []
+        for link in links:
+            if link.node:
+                runs.append([])
+                self.assertEqual(link.points[0], node)
+            else:
+                self.assertEqual(link.points[0], points[runs[-1][-1]])
+            runs[-1].append(link.stop.ident)
+        import sweep
+        from mixed_sweep import leg_seconds, seconds
+
+        reference = [[1, 26, 2, 3, 5, 4, 13], [12, 27], [10, 11, 6, 8, 7, 28]]
+
+        def elapsed(paths):
+            pad = XYZ(node.x, node.y, node.z)
+            return sum(
+                sweep.RECORDING_TRANSFER_SECONDS
+                + seconds(pad, points[run[0]])
+                + sum(leg_seconds(pad, points[a], points[b]) for a, b in pairwise(run))
+                for run in paths
+            )
+
+        self.assertCountEqual([i for run in runs for i in run], list(points))
+        self.assertLessEqual(elapsed(runs), elapsed(reference) + 1e-6)
+        shape = task_paths.shape_for(101, links, {})
+        self.assertEqual(len(shape.routes()), 15)
+        self.assertTrue(all(shape.degree(e.knots[-1]) <= 2 for e in shape.edges))
+        plan = task_paths.worker_chains(links, {2, 5, 8}, {})
+        replay = []
+        for spec in plan.values():
+            if spec["node"]:
+                replay.append([])
+            replay[-1].extend(i for i, _ in spec["before"] + spec["after"])
+            for pad, extras in spec["departures"]:
+                self.assertEqual(pad, node.id)
+                replay.append([i for i, _ in extras])
+        self.assertEqual(replay, runs)
+        # A distant fourth task shares this pad but has no eligible insertion.
+        far = replace(points[1], x=node.x + 1000)
+        extra = Leg(Stop("奇波扫荡", far, 99, None, False), node, [node, far], automatic=True)
+        extended = list(task_paths.layout([*groups, [extra]], 30))
+        self.assertEqual(extended[:-1], links)
+        self.assertFalse(extended[-1].planned)
+        self.assertEqual(extended[-1].points, [node, far])
+        # Check that the worker visits each stop in preview order.
+        self.cfg["chains"] = plan
+        self.mix.bind(101, {i: [node, points[i]] for i in (5, 2, 8)})
+        self.mix.available = Mock(return_value=[l.stop for l in links if l.stop.ident not in (2, 5, 8)])
+        f = replace(self.frame, world=101)
+        driver = Mock(capture_only=False)
+        driver.wait.return_value = driver.transfer.return_value = f
+        trace = []
+
+        def insert(driver, frame, extra, *args, **kwargs):
+            trace.append(extra.ident)
+            return frame
+
+        self.mix.insert = insert
+        primary = {l.stop.ident: l.stop for l in links}
+        with patch.object(tracker, "Travel", return_value=Mock(d=driver, zones=())) as travel:
+            for ident in map(int, plan):
+                _, flight = self.mix.prepare_leg(travel.return_value, f, ident, primary[ident])
+                self.assertEqual(flight.points[-1].x, points[ident].x)
+                trace.append(ident)
+                self.mix.finish_chain(driver, replace(points[ident], line=ident), False)
+        self.assertEqual(trace, [i for run in runs for i in run])
+        self.assertEqual(driver.transfer.call_count, sum(len(spec["departures"]) for spec in plan.values()))
+
+    def test_distance_bends_optimal_edge_and_teleport(self):
+        paths = {
+            1: [XYZ(0, 0, 0), XYZ(80, 0, 0), XYZ(80, 0, 100)],
+            2: [XYZ(0, 0, 20), XYZ(60, 0, 20)],
+        }
+        near, high = stop(1, 40, 17), stop(2, 40, 20, 80)
+        self.assertFalse(connections(paths, [near], 2))
+        self.assertEqual(connections(paths, [near, near, high], 25), {2: [(0, [near])]})
+        self.assertEqual(connections(paths, [stop(3, 78, 40)], 3)[1][0][0], 1)
+        p = Passage(10)
+        f = replace(state(), x=0, y=0, z=17)
+        self.assertIsNone(p.nearest(f, [near], set()))
+        self.assertIsNone(p.nearest(replace(f, x=80), [near], set()))
+
+    def test_fixed_endpoint_minimum(self):
+        a, b = XYZ(0, 0, 0), XYZ(100, 0, 0)
+        batch = [stop(1, 75, 6), stop(2, 11, 1), stop(3, 15, -7), stop(4, 62, 8)]
+
+        def length(order):
+            points = [a, *(s.point for s in order), b]
+            return sum(distance(x, y) for x, y in pairwise(points))
+
+        self.assertAlmostEqual(length(shortest_chain(a, b, batch)), min(map(length, permutations(batch))))
+
+    def setUp(self):
+        self.enterContext(patch.object(tracker, "log"))
+        self.folder = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(tracker, "DATA", self.folder))
+        self.enterContext(patch.object(tracker, "spawn_groups", return_value={1: PAIR}))
+        self.cfg = {"radius": 10, "avoid": False, "stops": [[1, None, False, True]], "round": [123, 1]}
+        self.frame = replace(
+            state(),
+            x=0,
+            y=0,
+            z=0,
+            in_battle=False,
+            locked=0,
+            foes={},
+            groups={FIRST.obj: (FIRST.group, "11", "L")},
+            rarities={FIRST.obj: "00"},
+        )
+        self.mix = tracker.MixedSweep(self.cfg, self.enterContext(ExitStack()))
+
+    def test_worker_replays_edited_approach_and_return(self):
+        path = [XYZ(-10, 0, 3), XYZ(10, 0, 3)]
+        self.mix.bind(100, {2: path})
+        self.mix.plan(self.frame)
+        primary = stop(2, 10, 3)
+        links = list(task_paths.split_links(primary, path, self.mix.assignments[2]))
+        self.assertEqual(len(links), 2)
+        self.cfg["edits"] = {
+            link.key: [
+                [p.x, p.y, p.z, [0, 0], [0, 0]] for p in (link.points[0], XYZ(x, 8, 3), link.points[-1])
+            ]
+            for link, x in zip(links, [-5, 5])
+        }
+        mover = Mock(zones=(), departure=True, d=Mock(capture_only=False))
+        mover.d.wait.return_value = self.frame
+        self.mix.insert = Mock(return_value=self.frame)
+        with patch.object(tracker, "Travel") as travel:
+            _, last = self.mix.prepare_leg(mover, self.frame, 2, primary)
+            first = travel.return_value.run.call_args.args[0]
+        self.mix.insert.assert_called_once()
+        self.assertTrue(first.transfer)
+        self.assertFalse(last.transfer)
+        for flight in (first, last):
+            self.assertTrue(flight.edited)
+            self.assertEqual(max(p.y for p in flight.points), 8)
+
+    def test_worker_continues_without_branch(self):
+        path = [XYZ(-30, 0, 10), XYZ(30, 0, 10)]
+        self.mix.bind(100, {2: path})
+        self.mix.plan(self.frame)
+        self.mix.assignments = {2: [(0, [stop(1, 5, 23)])]}
+        mover = Mock(zones=(), departure=False, d=Mock(capture_only=False))
+        mover.d.wait.return_value = self.frame
+        self.mix.insert = Mock(return_value=replace(self.frame, x=5, z=23))
+        with patch.object(tracker, "Travel") as travel:
+            _, last = self.mix.prepare_leg(mover, self.frame, 2, stop(2, 30, 10))
+            first = travel.return_value.run.call_args.args[0]
+        self.assertEqual(first.points[-1], XYZ(5, 0, 23))
+        self.assertEqual(last.points, [XYZ(5, 0, 23), XYZ(30, 0, 10)])
+        self.mix.insert.assert_called_once()
+
+    def test_mixed_chain_skips_finished_spur_but_keeps_return_bends(self):
+        a, b, c = stop(2, 80, 0), stop(3, 60, 30), stop(4, 25, 55)
+        via, fork = XYZ(70, 3, 9), XYZ(60, 0, 0)
+        links = [
+            *task_paths.split_links(b, [a.point, via, fork, b.point], []),
+            *task_paths.split_links(c, [b.point, fork, c.point], []),
+        ]
+        self.cfg["edits"] = {l.key: [[p.x, p.y, p.z, [0, 0], [0, 0]] for p in l.points] for l in links}
+        self.mix.bind(100, {4: [a.point, c.point]})
+        self.mix.available = Mock(return_value=[])
+        steps = [[l.stop.ident, l.key] for l in links]
+        remaining = list(self.mix.chain_links(steps, self.frame, c))
+        self.assertEqual(len(remaining), 1)
+        self.assertEqual(remaining[0].points[1:-1], [via, fork])
+
+    def test_worker_only_inserts_on_chosen_leg(self):
+        self.mix.bind(
+            100,
+            {1: [XYZ(-10, 0, 0), XYZ(10, 0, 0)], 2: [XYZ(-10, 0, 3), XYZ(10, 0, 3)]},
+        )
+        mover = Mock(d=Mock(capture_only=False))
+        self.mix.insert = Mock(return_value=self.frame)
+        self.assertIsNone(self.mix.monitor(None, False, 1)(mover, self.frame))
+        check = self.mix.monitor(None, False, 2)
+        self.assertIs(check(mover, self.frame), self.frame)
+        self.assertIsNone(check(mover, self.frame))
+        self.mix.insert.assert_called_once()
+
+    def test_special_chest_and_scan(self):
+        routes = [{"sweep": [1], "family": True, "include_boss": True, "avoid_boss": False}]
+        config = dict(
+            self.cfg,
+            special={"cards": catch_rules.task_cards(), "routes": {"100": routes}},
+            scan="follow",
+        )
+        mix = tracker.MixedSweep(config, self.enterContext(ExitStack()))
+        mix.collector = Mock(avoid=False)
+        mix.collector.daily.read.return_value = {}
+        box = chests.Chest(100, 5, "ChestSilver", 0, 0, 1)
+        mix.collector.feed.sample.return_value = chests.Sample(1, 0, {5: box}, set())
+        f = replace(self.frame, rarities={FIRST.obj: "02"})
+        self.assertEqual({s.kind for s in mix.available(f)}, {"野生宝箱", "一键扫图", "特殊奇波捕捉"})
+        mix.collector.snapshot.return_value = f, mix.collector.feed.sample.return_value
+        mix.collector.collect.return_value = False
+        mix.pickup(Mock(), f, box, False)
+        mix.collector.daily.mark.assert_not_called()
+        mix.collector.collect.return_value = True
+        mix.pickup(Mock(), f, box, False)
+        mix.collector.daily.mark.assert_called_once_with(box)
+        node = mix.nodes[100][0]
+        mix.mark_scan(100, node.id)
+        same = tracker.MixedSweep(config, self.enterContext(ExitStack()))
+        self.assertIn((100, node.id), same.scanned)
+        other = tracker.MixedSweep(dict(config, round=[123, 2]), self.enterContext(ExitStack()))
+        self.assertFalse(other.scanned)

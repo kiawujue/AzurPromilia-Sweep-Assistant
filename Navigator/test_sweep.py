@@ -175,7 +175,7 @@ class SweepTests(TestCase):
             patch.object(tracker, "remaining", return_value=0),
             patch.object(tracker, "Battle") as battle,
         ):
-            travel.return_value.run.side_effect = lambda: events.append("arrival")
+            travel.return_value.run.side_effect = lambda route=None: events.append("arrival")
             battle.return_value.run.side_effect = fight
             tracker.Driver.run_sweep(d, [s.line for s in self.spots], 500001)
         # Finish the current continuous leg, then omit the three newly empty legs.
@@ -233,9 +233,16 @@ class SweepTests(TestCase):
             patch.object(tracker, "Travel") as travel_class,
             patch.object(tracker, "fight_site", side_effect=fight),
         ):
-            travel_class.return_value.run.side_effect = lambda: events.append("move")
+            travel_class.return_value.run.side_effect = lambda route=None: events.append("move")
             travel_class.return_value.finish_battle.side_effect = finish_battle
             tracker.Driver.run_sweep(d, lines, 500001, lines, 1000004, [1000004, None, 1000015])
+            calls = travel_class.return_value.run.call_args_list
+            self.assertEqual([bool(c.args) for c in calls], [False, True, False])
+            self.assertEqual([p.line for p in calls[1].args[0].points], lines[:2])
+            self.assertEqual(
+                [c.kwargs["after_battle"] for c in travel_class.call_args_list],
+                [False, True, False],
+            )
         self.assertEqual(
             events,
             ["transfer", "move", "clear", "followup"]
@@ -255,14 +262,16 @@ class SweepTests(TestCase):
             raise travel.CombatStalled("无法确认攻击编队的敌人")
         d.key.assert_called_once_with(vk.VK_ESCAPE)
 
-    def test_second_leg_uses_actual_exit_position(self):
+    def test_second_leg_preserves_route_after_combat_displacement(self):
         self.f.x += 1000
         d = Mock()
         d.wait.return_value = self.f
         events = []
         targets = self.spots[:2]
 
-        def arrival():
+        def arrival(route=None):
+            if events:
+                self.assertEqual([p.line for p in route.points], [s.line for s in targets])
             events.append("arrive")
 
         def fight():
@@ -281,6 +290,30 @@ class SweepTests(TestCase):
             tracker.Driver.run_sweep(d, [s.line for s in targets], 500001)
         self.assertEqual(events, ["arrive", "battle", "arrive", "battle"])
         self.assertEqual(d.transfer.call_count, 1)
+
+    def test_rejoin_keeps_drawn_bends_across_empty_stop(self):
+        first, empty, last = self.spots[:3]
+        lines = [first.line, empty.line, last.line]
+        drawing = [first.line, [12, 34], empty.line, [56, 78], last.line]
+        self.f.groups[empty.object_id] = (empty.group_id, "0" * empty.capacity, "L")
+        d = Mock()
+        d.prepare_opener.return_value = self.f
+        d.wait.return_value = self.f
+        with (
+            patch.object(tracker, "log"),
+            patch.object(tracker, "Travel") as factory,
+            patch.object(tracker, "fight_site", return_value=True) as fight,
+        ):
+            tracker.Driver.run_sweep(d, lines, 500001, drawing, 1000004, [1000004, None, None])
+        self.assertEqual(fight.call_count, 2)
+        factory.return_value.approach.assert_not_called()
+        self.assertTrue(factory.call_args.kwargs["after_battle"])
+        leg = factory.return_value.run.call_args.args[0]
+        path = travel.Path(leg.points, preserve=True)
+        self.assertEqual(
+            [(p.x, p.z) for p in path.points],
+            [(first.x, first.z), (12, 34), (empty.x, empty.z), (56, 78), (last.x, last.z)],
+        )
 
     def test_large_route(self):
         costs = [[abs(i - j) + ((7 * i + 3 * j) % 17) for j in range(8)] for i in range(9)]

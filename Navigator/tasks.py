@@ -1,6 +1,9 @@
 """Saved sweep queues. Waiting never creates an input worker."""
 
 import json
+from copy import deepcopy
+from pathlib import Path
+from uuid import uuid4
 from datetime import date
 from math import ceil
 from time import monotonic, strftime, time
@@ -12,7 +15,9 @@ import win32process
 from PySide6.QtCore import QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -30,7 +35,9 @@ from PySide6.QtWidgets import (
 import background
 import catch_rules
 import route_book as book
+import sharing
 import sweep
+import task_paths
 from boss_settings import Policy
 from dialog_style import dialog_parent
 from launch import CANCEL, LOG, finished, last_message, reset_log, start
@@ -67,6 +74,13 @@ def valid_step(item):
 
 def family_of(pet):
     return book.FORMS[pet]["chain"][-1] if pet in book.FORMS else pet
+
+
+def validate_precision(task):
+    if "precision" in task:
+        options = task["precision"]
+        if not isinstance(options, list) or len(options) != len(task["items"]) or any(type(v) is not bool for v in options):
+            raise ValueError("精密导航设置无效")
 
 
 def step_key(item):
@@ -110,6 +124,95 @@ def library(world, mode, pet):
     return Library(file, legacy)
 
 
+def planned_legs(host, item, mixed, selected=None):
+    """Mixed sweeps start from eligible spawn IDs, never a stored walk."""
+    from mixed_sweep import timed_legs
+
+    world, mode, pet, _ = item
+    entry = host.book[world, mode][pet]
+    if not mixed:
+        return entry.legs
+    form = None if mode == book.FAMILY else pet
+    spots = sorted((s for s in entry.spots
+                    if s.object_id and s.group_id and s.y is not None
+                    and (selected is None or s.line in selected)
+                    and not sweep.member_ids(s, form) <= entry.ignored
+                    and not entry.policy.blocked(s, form)), key=lambda s: s.line)
+    if not spots:
+        return []
+    return timed_legs(tuple(spots), tuple(host.pools[world].values()), entry.policy.avoid, entry.policy.include)
+
+
+def task_document(host, task):
+    """Bundle named routes and the directed edits, never absolute paths or local settings."""
+    from system_path import Shape
+
+    records = {}
+    for i, item in enumerate(task["items"]):
+        world, mode, pet, key = item
+        if mode in TITLES:
+            continue
+        if key is not None:
+            records[str(i)] = library(world, mode, pet).records[key]
+            continue
+        entry = host.book[world, mode][pet]
+        if not entry.legs:
+            continue
+        legs = entry.legs
+        spots = [leg.spot for leg in legs]
+        ids = [leg.node for leg in legs]
+        origins = {s.line: host.pools[world][n] for s, n in zip(spots, ids) if n}
+        shape = Shape(world, pet, mode, spots, origins)
+        lines = [s.line for s in spots]
+        records[str(i)] = {"name": task["name"] + " · 默认路径", "data": {
+            "schema": 3, "lines": lines, "transfers": ids, "automatic": True,
+            "stations": sweep.coordinates(lines, spots), "edits": shape.edits(current_only=True),
+        }}
+    return {"format": "kibo.schedule", "version": 1, "task": deepcopy(task), "routes": records}
+
+
+def unpack_task(host, doc, names):
+    """Validate the entire document before staging new records under independent IDs."""
+    if doc["format"] != "kibo.schedule" or doc["version"] != 1:
+        raise ValueError("请选择助手导出的定时任务文件")
+    task = deepcopy(doc["task"])
+    if (type(task["repeat"]) is not bool or type(task["interval"]) is not int
+            or not 0 <= task["interval"] <= 604800
+            or type(task.get("mixed", False)) is not bool
+            or type(task.get("single", False)) is not bool
+            or type(task.get("radius", 30)) is not int or not 1 <= task.get("radius", 30) <= 100
+            or not isinstance(task["items"], list) or not task["items"]
+            or not all(valid_step(item) for item in task["items"])
+            or normalize_steps(task["items"]) != task["items"]):
+        raise ValueError("任务设置或列表无效")
+    validate_precision(task)
+    task_paths.validate_edits(task.get("path_edits", {}))
+    task_paths.validate_pins(task.get("pins", {}))
+    task["name"] = sharing.unique_name(task["name"], names, 50)
+    additions = []
+    for i, item in enumerate(task["items"]):
+        world, mode, pet, key = item
+        if mode in TITLES:
+            continue
+        entry = host.book[world, mode][pet]
+        record = doc["routes"].get(str(i))
+        if record is None and key is None:
+            continue
+        data = record["data"]
+        path, _, transfers = sweep.decode_user(data, entry.spots, set())
+        if not path or any(n is not None and (type(n) is not int or n not in host.pools[world]) for n in transfers):
+            raise ValueError("任务路径包含失效传送点")
+        lib = library(world, mode, pet)
+        existing = next((k for k, r in lib.records.items() if r["data"] == data), None)
+        if existing:
+            item[3] = existing
+        else:
+            item[3] = uuid4().hex
+            name = sharing.unique_name(record["name"], (r["name"] for r in lib.records.values()), 40)
+            additions.append((lib, item[3], {"name": name, "data": data}))
+    return task, additions
+
+
 def all_ignored(app, item):
     w, mode, pet, _ = item
     entry = app.book[w, mode][pet]
@@ -117,13 +220,27 @@ def all_ignored(app, item):
     return bool(entry.spots) and all(sweep.member_ids(s, form) <= entry.ignored for s in entry.spots)
 
 
-def resolve_task(app, item):
+def resolve_task(app, item, *, mixed=False):
     w, m, p, key = item
     entry = app.book[w, m][p]
     policy = entry.policy
-    if key is None:
-        path = [leg.spot.line for leg in entry.legs]
-        transfers = [leg.node for leg in entry.legs]
+    if key is None or mixed:
+        selected = None
+        if key is not None:
+            lib = library(w, m, p)
+            if key not in lib.records:
+                raise ValueError("用户路径已删除，请在该项重新选择路径")
+            data = lib.records[key]["data"]
+            if isinstance(data, list):
+                ids = data
+            elif "sections" in data:
+                ids = [line for part in data["sections"] for line in part["lines"]]
+            else:
+                ids = data.get("lines", data.get("path", []))
+            selected = {line for line in ids if type(line) is int}
+        legs = planned_legs(app, item, mixed, selected)
+        path = [leg.spot.line for leg in legs]
+        transfers = [leg.node for leg in legs]
         tracks = {}
     else:
         excluded = {
@@ -170,14 +287,14 @@ def resolve_task(app, item):
         "origin": origin,
         "transfers": transfers or None,
         "family": m == book.FAMILY,
-        "system": key is None,
+        "system": key is None and not mixed,
         "avoid_boss": policy.avoid,
         "include_boss": policy.include,
         "recorded": key if tracks else None,
     }
 
 
-def capture_routes(host, world, items):
+def capture_routes(host, world, items, *, mixed=False):
     """Freeze existing paths only. The worker chooses live stations after loading the map."""
     routes = []
     seen = set()
@@ -186,7 +303,7 @@ def capture_routes(host, world, items):
         key = tuple(item)
         if key not in seen and not all_ignored(host, item):
             seen.add(key)
-            plan = resolve_task(host, item)
+            plan = resolve_task(host, item, mixed=mixed)
             if item[3] is not None:
                 w, mode, pet, _ = item
                 entry = host.book[w, mode][pet]
@@ -203,7 +320,7 @@ def capture_routes(host, world, items):
         for pet, entry in host.book[world, mode].items():
             if not entry.legs:
                 continue
-            selected = library(world, mode, pet).selected
+            selected = None if mixed else library(world, mode, pet).selected
             if selected:
                 try:
                     add([world, mode, pet, selected])
@@ -413,6 +530,8 @@ class Tasks(QWidget):
         self.host = host
         self.file = file
         self.active = False
+        self.path_edits = {}
+        self.pins = {}
         self.dispatching = False
         self.launching = False
         self.worker = None
@@ -426,14 +545,18 @@ class Tasks(QWidget):
         self.setStyleSheet(STYLES if host.styleSheet() else STYLE + STYLES)
         outer = column(self, gap=0)
         body = row(outer, 12)
+        self.body = body
+        self.sidebar = QStackedWidget()
+        body.addWidget(self.sidebar, 6)
         self.left = QFrame()
         self.left.setObjectName("taskPanel")
         self.left.setMinimumWidth(218)
-        self.left.setMaximumWidth(320)
-        body.addWidget(self.left, 1)
+        self.sidebar.addWidget(self.left)
         left = column(self.left, 14, 12)
         head = row(left)
         head.addWidget(label("我的任务", "taskHead"), 1)
+        self.import_button = button(head, "导入", self.import_task, "down", "taskCompact")
+        self.export_button = button(head, "导出", self.export_task, "up", "taskCompact")
         self.new_button = button(head, "新建", self.new, "plus", "taskCompact")
         self.list = QListWidget()
         self.list.setMinimumWidth(0)
@@ -443,15 +566,23 @@ class Tasks(QWidget):
         self.list.setMouseTracking(True)
         self.list.setItemDelegate(SavedTask(self.list))
         self.list.currentRowChanged.connect(self.select)
+        self.list.itemDoubleClicked.connect(lambda _: self.edit_task())
         left.addWidget(self.list, 1)
         self.blank = label("还没有保存的任务")
         self.blank.setAlignment(Qt.AlignCenter)
         left.addWidget(self.blank, 1)
-        self.delete_button = button(left, "删除任务", self.remove_task, "trash", "taskDelete")
+        self.list_status = label("")
+        self.list_status.setWordWrap(True)
+        left.addWidget(self.list_status)
+        actions = row(left)
+        self.delete_button = button(actions, "删除任务", self.remove_task, "trash", "taskDelete")
+        actions.addStretch()
+        self.edit_button = button(actions, "编辑任务", self.edit_task, "edit")
+        self.start_saved = button(actions, "启动任务", self.run, "play", "taskMain")
 
         self.panel = QFrame()
         self.panel.setObjectName("taskPanel")
-        body.addWidget(self.panel, 3)
+        self.sidebar.addWidget(self.panel)
         card = column(self.panel, 16)
         self.pages = QStackedWidget()
         card.addWidget(self.pages)
@@ -469,11 +600,18 @@ class Tasks(QWidget):
                     not isinstance(t["name"], str)
                     or type(t["repeat"]) != bool
                     or type(t["interval"]) != int
+                    or type(t.get("mixed", False)) != bool
+                    or type(t.get("single", False)) is not bool
+                    or type(t.get("radius", 30)) != int or not 1 <= t.get("radius", 30) <= 100
                     or not isinstance(t["items"], list)
                     or not all(valid_step(x) for x in t["items"])
                     for t in data
                 ):
                     raise ValueError("格式错误")
+                for task in data:
+                    validate_precision(task)
+                    task_paths.validate_edits(task.get("path_edits", {}))
+                    task_paths.validate_pins(task.get("pins", {}))
                 self.data = data
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 self.reload(-1)
@@ -530,6 +668,25 @@ class Tasks(QWidget):
         self.count = label("", "taskCount")
         tools.addWidget(self.count)
         tools.addStretch()
+        self.mixed = QCheckBox("混合扫荡")
+        self.mixed.setToolTip("沿当前路线顺路执行后续任务，完成后返回原路线。按到路径的最近距离判断。")
+        self.radius = QSpinBox()
+        self.radius.setRange(1, 100)
+        self.radius.setKeyboardTracking(False)
+        self.radius.setValue(30)
+        self.radius.setButtonSymbols(QSpinBox.NoButtons)
+        self.radius.setAlignment(Qt.AlignCenter)
+        self.radius.setFixedSize(58, 32)
+        self.radius.setStyleSheet("QSpinBox {padding: 0 4px;} QSpinBox::up-button,QSpinBox::down-button {width:0; height:0;}")
+        self.radius.setAccessibleName("混合扫荡距离（米）")
+        self.radius.setToolTip("点位到途经路线的最大水平距离，另核对高度差")
+        self.radius_unit = QLabel("米")
+        self.radius_unit.setBuddy(self.radius)
+        self.mixed.toggled.connect(self.dirty)
+        self.radius.valueChanged.connect(self.dirty)
+        tools.addWidget(self.mixed)
+        tools.addWidget(self.radius)
+        tools.addWidget(self.radius_unit)
         self.add_button = button(tools, "添加任务", self.show_add, "plus")
         self.contents = QWidget()
         main.addWidget(self.contents, 1)
@@ -568,6 +725,7 @@ class Tasks(QWidget):
         self.status.setWordWrap(True)
         self.status.setMinimumWidth(0)
         bottom.addWidget(self.status, 1)
+        self.back = button(bottom, "返回列表", self.back_to_list)
         self.save_button = button(bottom, "保存任务", self.save, "save", "taskMain")
         self.save_button.setEnabled(False)
         self.run_button = button(
@@ -730,8 +888,11 @@ class Tasks(QWidget):
         self.interval_label.setEnabled(i == 1)
 
     def dirty(self):
-        if not hasattr(self, "original"):
+        if not hasattr(self, "original") or getattr(self, "loading", False):
             return
+        self.prune_edits()
+        if hasattr(self.host, "overview"):
+            self.host.overview.queue()
         changed = self.draft() != self.original
         reason = self.save_error()
         self.save_button.setEnabled(changed and not reason and not self.active)
@@ -753,6 +914,11 @@ class Tasks(QWidget):
             "name": self.name.text().strip(),
             "repeat": bool(self.kind.currentIndex()),
             "interval": self.interval.value(),
+            **({"mixed": True} if self.mixed.isChecked() else {}),
+            **({"precision": [self.precise(item) for item in self.items]} if self.precision else {}),
+            **({"radius": self.radius.value()} if self.radius.value() != 30 else {}),
+            **({"path_edits": self.path_edits} if self.path_edits else {}),
+            **({"pins": self.pins} if self.pins else {}),
             "items": self.items,
         }
 
@@ -798,19 +964,45 @@ class Tasks(QWidget):
     def new(self):
         if self.can_leave():
             self.load(-1)
+            self.edit_task()
             self.name.setFocus()
 
+    def edit_task(self):
+        if not self.active:
+            self.sidebar.setCurrentWidget(self.panel)
+            if hasattr(self.host, "overview"):
+                self.host.overview.queue()
+
+    def back_to_list(self):
+        if self.active or not self.can_leave():
+            return
+        self.load(self.index if self.index >= 0 else (0 if self.data else -1))
+        self.sidebar.setCurrentWidget(self.left)
+        if hasattr(self.host, "overview"):
+            self.host.overview.queue()
+
     def load(self, i):
+        self.loading = True
         self.index = i
         with QSignalBlocker(self.list):
             self.list.setCurrentRow(i)
         self.delete_button.setEnabled(i >= 0)
+        for b in (self.edit_button, self.start_saved, self.export_button):
+            b.setEnabled(i >= 0)
+        self.list_status.setText("双击任务可编辑，右侧显示所选任务路线。" if i >= 0 else "新建任务或导入任务文件。")
         t = self.data[i] if i >= 0 else {"name": "", "repeat": False, "interval": 60, "items": []}
         self.items = normalize_steps(t["items"])
+        self.path_edits = dict(t.get("path_edits", {}))
+        self.pins = dict(t.get("pins", {}))
         self.name.setText(t["name"])
         self.kind.setCurrentIndex(int(t["repeat"]))
         self.interval.setValue(t["interval"])
-        self.original = t
+        self.mixed.setChecked(t.get("mixed", False))
+        self.radius.setValue(t.get("radius", 30))
+        self.precision = {step_key(item): enabled for item, enabled in zip(t["items"], t.get("precision", []))}
+        self.original = {k: v for k, v in t.items() if k != "single"}
+        self.previous_layout = deepcopy(self.items), self.radius.value()
+        self.loading = False
         self.cancel_edit()
         self.contents.show()
         self.render()
@@ -819,7 +1011,7 @@ class Tasks(QWidget):
             self.status.setText("已更新旧任务设置，重复项保留首项。保存时备份旧配置。")
             self.save_button.setEnabled(not self.save_error())
         else:
-            self.status.setText("拖动调整顺序，双击可编辑" if self.items else "保存后可在左侧切换任务")
+            self.status.setText("拖动调整顺序，双击可编辑" if self.items else "填写名称并添加任务内容")
 
     def toggle(self):
         self.contents.setVisible(self.contents.isHidden())
@@ -855,7 +1047,7 @@ class Tasks(QWidget):
         widget = QWidget()
         layout = QHBoxLayout(widget)
         layout.setContentsMargins(11, 5, 10, 5)
-        layout.setSpacing(7)
+        layout.setSpacing(4)
         grip = mark("grip", "#8098b8")
         grip.setToolTip("拖动调整顺序")
         grip.setCursor(Qt.OpenHandCursor)
@@ -867,12 +1059,19 @@ class Tasks(QWidget):
             image.setPixmap(rare_icon() if m == SPECIAL else icon(STEP_ICONS[m], "#2462ce", 32).pixmap(32, 32))
         elif p in book.FORMS:
             image.setPixmap(avatar(p, m))
-        image.setFixedSize(80, 58)
+        image.setFixedSize(40, 40)
+        if not image.pixmap().isNull():
+            pix = image.pixmap()
+            image.setAlignment(Qt.AlignCenter)
+            image.setPixmap(pix.scaled(image.size() * pix.devicePixelRatio(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
         layout.addWidget(image)
         titlebox = QVBoxLayout()
         titlebox.setSpacing(4)
         titlebox.setAlignment(Qt.AlignVCenter)
-        titlebox.addWidget(label(title, "taskTitle"))
+        caption = label(title, "taskTitle")
+        caption.setToolTip(title)
+        caption.setText(caption.fontMetrics().elidedText(title, Qt.ElideRight, 110))
+        titlebox.addWidget(caption)
         line = row(titlebox, 4)
         line.addWidget(mark("pin", size=14))
         line.addWidget(label("全部地图" if m == SPECIAL else "两张地图" if m in (CHESTS, SCAN) else WORLDS.get(w, "未知区域")))
@@ -881,7 +1080,7 @@ class Tasks(QWidget):
         if m in TITLES:
             detail = label(
                 FREQUENCY[key] if m == SCAN else
-                card_summary(key) if m == SPECIAL else "沿用宝箱路径 · 跳过已领取"
+                card_summary(key) if m == SPECIAL else "全局路径 · 只领取今日宝箱"
             )
             detail.setWordWrap(True)
             layout.addWidget(detail, 5)
@@ -890,12 +1089,17 @@ class Tasks(QWidget):
             choice.setObjectName("rowRoute")
             choice.setAccessibleName(f"第 {i + 1} 项的扫荡路径")
             route_choices(choice, item[:3], key)
-            choice.setMinimumWidth(135)
+            choice.setMinimumWidth(110)
             choice.setMaximumWidth(316)
             choice.activated.connect(lambda: self.set_route(i, choice))
             layout.addWidget(choice, 5)
-        layout.addSpacing(4)
-        button(layout, "编辑", lambda: self.edit(i), "edit", "taskCompact")
+        precise = QCheckBox("精密导航")
+        precise.setChecked(self.precise(item))
+        precise.setAccessibleName(f"第 {i + 1} 项精密导航")
+        precise.setToolTip("只对本项生效，不改变全局导航设置")
+        precise.toggled.connect(lambda enabled: self.set_precise(item, enabled))
+        layout.addWidget(precise)
+        button(layout, "编辑", lambda: self.edit(i), None, "taskCompact")
         up = button(layout, "", lambda: self.reorder(i, i - 1), "up", "taskIcon", "上移")
         down = button(layout, "", lambda: self.reorder(i, i + 1), "down", "taskIcon", "下移")
         up.setEnabled(i > 0)
@@ -934,6 +1138,7 @@ class Tasks(QWidget):
             option.setToolTip("本任务已添加，可在列表中编辑" if kind in self.taken else "")
 
     def open_picker(self, index):
+        self.edit_task()
         self.editing = index
         self.refresh_types()
         self.contents.show()
@@ -1102,6 +1307,9 @@ class Tasks(QWidget):
             self.items.append(item)
         else:
             i = self.editing
+            old = step_key(self.items[i])
+            if old in self.precision:
+                self.precision[step_key(item)] = self.precision.pop(old)
             self.items[i] = item
         self.render(i)
         self.dirty()
@@ -1128,9 +1336,150 @@ class Tasks(QWidget):
         if i is None:
             i = self.steps.currentRow()
         if 0 <= i < len(self.items):
+            if self.mixed.isChecked() or self.path_edits:
+                before = self.link_keys(self.items, self.radius.value())
+                after = self.link_keys(self.items[:i] + self.items[i+1:], self.radius.value())
+                lost = (before.keys() - after.keys()) | self.orphans(self.items, self.items[:i] + self.items[i+1:])
+                lost = task_paths.related(self.path_edits, lost)
+                affected = sum(before.get(k, True) for k in lost)
+                edited = len(lost & self.path_edits.keys())
+                if affected or edited:
+                    answer = QMessageBox.question(
+                        dialog_parent(self), "移除任务项",
+                        f"移除「{step_name(self.items[i])}」将影响 {affected} 段混合路径，"
+                        f"其中需要删除的路径编辑共 {edited} 段。继续移除吗？",
+                        QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel,
+                    )
+                    if answer != QMessageBox.Yes:
+                        return
+            self.precision.pop(step_key(self.items[i]), None)
             self.items.pop(i)
             self.render(min(i, len(self.items) - 1))
             self.dirty()
+
+    def precise(self, item):
+        from userdata import STRICT_NAVIGATION
+        return self.precision.get(step_key(item), STRICT_NAVIGATION.is_file())
+
+    def set_precise(self, item, enabled):
+        self.precision[step_key(item)] = bool(enabled)
+        self.dirty()
+
+    def link_keys(self, items, radius, snapshot=None, *, auto=False):
+        from route_overview import schedule
+
+        result = {}
+        for world in WORLDS:
+            groups, _ = schedule(self.host, items, world, mixed=True)
+            pins = None if auto else self.pins
+            result.update((link.key, link.mixed) for link in task_paths.layout(groups, radius, pins, snapshot, single=True, nodes=self.host.pools[world]))
+        return result
+
+    def orphans(self, previous, items):
+        """An offline chest or special target may have no current preview."""
+        removed = set(map(step_key, previous)) - set(map(step_key, items))
+        if not removed:
+            return set()
+        missing = set()
+        modes = {"r": SPECIAL, "c": CHESTS, "m": SCAN}
+        for key in self.path_edits:
+            world, primary, endpoints = key.split(":")
+            for tag in [primary, *endpoints.split(">")]:
+                if tag.startswith("p"):
+                    continue
+                if tag.startswith("k"):
+                    try:
+                        owner = int(world), family_of(target(int(tag[1:]), self.host.catalog).pet)
+                    except (KeyError, ValueError):
+                        continue
+                else:
+                    owner = modes[tag[0]]
+                if owner in removed:
+                    missing.add(key)
+                    break
+        return missing
+
+    def radius_decision(self, old, new, count):
+        box = QMessageBox(dialog_parent(self))
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("调整混合扫荡距离")
+        box.setText(f"从 {old} 米改为 {new} 米将改变 {count} 段已编辑路径。")
+        box.setInformativeText("保留会固定这些路段的连接顺序，其余路段按新距离规划。删除后将按新距离重新规划。")
+        keep = box.addButton("保留编辑", QMessageBox.AcceptRole)
+        remove = box.addButton("删除受影响的编辑", QMessageBox.DestructiveRole)
+        box.addButton("取消", QMessageBox.RejectRole)
+        box.setDefaultButton(keep)
+        box.exec()
+        return "keep" if box.clickedButton() is keep else "delete" if box.clickedButton() is remove else "cancel"
+
+    def prune_edits(self):
+        previous, old_radius = self.previous_layout
+        radius = self.radius.value()
+        if previous == self.items and old_radius == radius:
+            return
+        if self.path_edits:
+            snapshot = {}
+            old = self.link_keys(previous, old_radius, snapshot)
+            new = self.link_keys(self.items, radius, auto=old_radius != radius)
+            missing = (old.keys() - new.keys()) | self.orphans(previous, self.items)
+            lost = task_paths.related(self.path_edits, missing) & self.path_edits.keys()
+            if old_radius != radius and lost:
+                choice = self.radius_decision(old_radius, radius, len(lost))
+                if choice == "cancel":
+                    with QSignalBlocker(self.radius):
+                        self.radius.setValue(old_radius)
+                    return
+                if choice == "keep":
+                    for key in task_paths.related(self.path_edits, lost, backwards=True):
+                        base = task_paths.base_key(key)
+                        if base in snapshot:
+                            self.pins[base] = snapshot[base]
+                    lost.clear()
+            for key in lost:
+                self.path_edits.pop(key, None)
+            owners = set(map(task_paths.base_key, task_paths.related(self.path_edits, self.path_edits, backwards=True)))
+            self.pins = {k: v for k, v in self.pins.items() if k in owners}
+        self.previous_layout = deepcopy(self.items), radius
+
+    def export_task(self):
+        if self.index < 0:
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            dialog_parent(self), "导出定时任务", sharing.filename(self.name.text()), "定时任务 (*.json)"
+        )
+        if not path:
+            return
+        try:
+            destination = Path(path).resolve()
+            if destination == self.file.resolve() or (DATA / "routes").resolve() in destination.parents:
+                raise ValueError("请选择其他文件，避免覆盖本机任务或路径")
+            sharing.write_json(destination, task_document(self.host, self.draft()))
+            self.list_status.setText("已导出任务和路径 · " + destination.name)
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            self.list_status.setText(f"导出失败 · {exc}")
+
+    def import_task(self):
+        path, _ = QFileDialog.getOpenFileName(dialog_parent(self), "导入定时任务", "", "定时任务 (*.json)")
+        if not path:
+            return
+        try:
+            doc = json.loads(Path(path).read_text("utf-8-sig"))
+            task, additions = unpack_task(self.host, doc, [t["name"] for t in self.data])
+            written = []
+            try:
+                for lib, key, record in additions:
+                    old = (lib, lib.records, lib.selected)
+                    lib.commit({**lib.records, key: record}, lib.selected or key)
+                    written.append(old)
+                if not self.commit([*self.data, task], len(self.data)):
+                    raise OSError(self.status.text())
+            except Exception:
+                for lib, records, selected in reversed(written):
+                    lib.commit(records, selected)
+                raise
+            self.list_status.setText(f"已导入「{task['name']}」及其路径")
+        except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError, RecursionError) as exc:
+            self.list_status.setText(f"导入失败 · {exc}")
 
     def commit(self, data, index):
         try:
@@ -1145,10 +1494,14 @@ class Tasks(QWidget):
         return True
 
     def remove_task(self):
-        if (
-            self.index < 0
-            or QMessageBox.question(dialog_parent(self), "删除任务", "确认删除所选任务？") != QMessageBox.Yes
-        ):
+        if self.index < 0:
+            return
+        detail = ""
+        if self.mixed.isChecked() or self.path_edits:
+            count = sum(self.link_keys(self.items, self.radius.value()).values())
+            detail = f"\n该任务的混合路径将一并删除（当前 {count} 段，已编辑 {len(self.path_edits)} 段）。"
+        if QMessageBox.question(dialog_parent(self), "删除任务", f"确认删除「{self.name.text()}」？{detail}",
+                                QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) != QMessageBox.Yes:
             return
         data = self.data.copy()
         data.pop(self.index)
@@ -1194,6 +1547,8 @@ class Tasks(QWidget):
             self.status.setText(f"无法初始化运行日志 · {exc}")
             return
         self.active = True
+        self.sidebar.setCurrentWidget(self.panel)
+        self.back.setEnabled(False)
         self.left.setEnabled(False)
         self.save_button.setEnabled(False)
         self.form.setEnabled(False)
@@ -1240,6 +1595,7 @@ class Tasks(QWidget):
         self.active = False
         self.phase = "idle"
         self.left.setEnabled(True)
+        self.back.setEnabled(True)
         self.dirty()
         self.form.setEnabled(True)
         failed = text.startswith(("任务中止", "无法")) or "未启动" in text or "未确认游戏暂停" in text
@@ -1290,6 +1646,71 @@ class Tasks(QWidget):
             path = self.file.with_name("map-scan-daily.json")
             return scan_nodes() <= scanned_nodes(path, date.today().isoformat())
         return False
+
+    def mixed_plan(self, current=()):
+        """Only later items in this round may interrupt the current task."""
+        plan = {
+            "precision": {},
+            "radius": self.radius.value(),
+            "edits": self.path_edits,
+            "pins": dict(self.pins),
+            "round": [self.task_started, self.round],
+            "avoid": self.host.boss_settings.avoid,
+            "stops": [],
+        }
+        if self.path_edits or current:
+            from route_overview import schedule
+
+            plan["approaches"] = {}
+            for w in WORLDS:
+                if current and w != self.items[self.pos][0]:
+                    continue
+                groups, _ = schedule(self.host, self.items, w, mixed=True)
+                snapshot = {}
+                links = list(task_paths.layout(groups, plan["radius"], self.pins, snapshot, single=True, nodes=self.host.pools[w]))
+                shape = None
+                for key in self.path_edits:
+                    base = task_paths.base_key(key)
+                    if base in snapshot:
+                        plan["pins"].setdefault(base, snapshot[base])
+                if links and any(task_paths.source_of(data) is not None for data in self.path_edits.values()):
+                    shape = task_paths.shape_for(w, links, self.path_edits, self.host.pools[w], single=True)
+                    plan["approaches"].update(task_paths.approaches(links, shape, self.path_edits))
+                if current:
+                    plan["visit_order"] = [
+                        links[i].stop.ident for i in task_paths.visit_order(links, shape)
+                        if links[i].stop.kind == "奇波扫荡" and links[i].stop.ident in current
+                    ]
+                    plan["planned_paths"] = {
+                        l.key: [[p.x, p.y, p.z] for p in l.points] for l in links if l.planned
+                    }
+                    plan["chains"] = task_paths.worker_chains(links, set(current), self.path_edits, shape)
+        for item in self.items[self.pos + 1:]:
+            world, mode, pet, config = item
+            if self.done_today(item):
+                continue
+            if mode in (SPECIAL,CHESTS,SCAN):
+                kind = {SPECIAL:"特殊奇波捕捉", CHESTS:"野生宝箱", SCAN:"一键扫图"}[mode]
+                plan["precision"][kind] = self.precise(item)
+            if mode == SPECIAL:
+                plan["special"] = {
+                    "cards": config,
+                    "routes": {str(w): capture_routes(self.host, w, self.items, mixed=self.mixed.isChecked()) for w in WORLDS},
+                }
+            elif mode == CHESTS:
+                plan["chests"] = True
+            elif mode == SCAN:
+                plan["scan"] = config
+            elif not all_ignored(self.host, item):
+                args = resolve_task(self.host, item, mixed=True)
+                form = None if args["family"] else pet
+                ignored = self.host.book[world, mode][pet].ignored
+                for line in args["sweep"]:
+                    area = target(line, self.host.catalog)
+                    if not sweep.member_ids(area, form) <= ignored:
+                        plan["precision"][f"k{line}"] = self.precise(item)
+                        plan["stops"].append([line, form, args["avoid_boss"], args["include_boss"]])
+        return plan
 
     def next_item(self, *, empty=False, daily=False):
         if empty:
@@ -1398,7 +1819,7 @@ class Tasks(QWidget):
                     if not self.active or self.worker is not None:
                         return
                     continue
-                args = resolve_task(self.host, item)
+                args = resolve_task(self.host, item, mixed=self.mixed.isChecked())
                 args["shared"] = shared_targets(self.host, self.items, self.pos, args)
                 if not task_empty(self.host, args):
                     break
@@ -1424,12 +1845,16 @@ class Tasks(QWidget):
                     "cards": config,
                     "markers": {str(w): view.markers for w, view in
                                 getattr(getattr(self.host, "kibo", None), "display", {}).items() if view},
-                    "routes": {str(w): capture_routes(self.host, w, self.items) for w in WORLDS},
+                    "routes": {str(w): capture_routes(self.host, w, self.items, mixed=self.mixed.isChecked()) for w in WORLDS},
                 }}
             elif mode == SCAN:
                 args = {"scan_maps": True, "daily_scan": config == "daily"}
             elif mode == CHESTS:
                 args = {"chest_route": "scheduled", "avoid_boss": self.host.boss_settings.avoid}
+            if self.mixed.isChecked():
+                args["mixed"] = self.mixed_plan(args.get("sweep", ()))
+            if self.precision:
+                args["precise"] = self.precise(item)
             first = None if mode in TITLES else args["sweep"][0]
             self.launching = True
             try:

@@ -10,6 +10,7 @@ from PySide6.QtCore import QEvent
 from PySide6.QtWidgets import QApplication
 
 import app
+import boss_settings
 import model
 import rotation
 import route_book as book
@@ -230,9 +231,11 @@ class CrossSweepTests(TestCase):
         self.assertFalse(u.avoid_check.isEnabled())
 
     def test_task_round_trip_dispatches_each_target_world(self):
+        # Legacy name tasks migrate to the corresponding family before dispatch.
+        settings = boss_settings.Settings(self.setting)
+        settings.set(100, book.FAMILY, tasks.family_of(500024), boss_settings.Policy(False, False))
+        settings.set(101, book.FAMILY, tasks.family_of(self.goal.pet), boss_settings.Policy(True, False))
         u = self.window()
-        u.search.setText("菜鸡")
-        u.include_boss.click()
         u.avoid_check.click()
         t = tasks.Tasks(u, self.tmp / "tasks.json")
         self.enterContext(patch("tasks.LOG", self.tmp / "tracking.log"))

@@ -71,8 +71,10 @@ def start(
     family=False,
     recorded=False,
     shared=None,
+    mixed=None,
     system=False,
     scheduled=False,
+    precise=None,
     task_started=None,
     test_path=False,
     chest_route=None,
@@ -109,6 +111,8 @@ def start(
         args.append("--system-path")
     if scheduled:
         args.append("--scheduled")
+        if precise is not None:
+            args.append("--precise" if precise else "--normal-navigation")
     if task_started is not None:
         args.extend(["--task-started", str(task_started)])
     if test_path:
@@ -157,7 +161,13 @@ def start(
                 args.extend(["--break-time", str(break_time)])
     # The full catalogue can exceed the Windows command-line limit.
     payload = None
+    mix_file = None
     try:
+        if mixed:
+            token = uuid4().hex
+            mix_file = DATA / f"mixed-{token}.json"
+            mix_file.write_text(json.dumps(mixed), "utf8")
+            args.extend(["--mixed", token])
         if special_task is not None:
             token = uuid4().hex
             payload = DATA / f"capture-{token}.json"
@@ -173,6 +183,8 @@ def start(
         )
         return result["hProcess"]
     except Exception:
+        if mix_file:
+            mix_file.unlink(missing_ok=True)
         if payload:
             payload.unlink(missing_ok=True)
         raise

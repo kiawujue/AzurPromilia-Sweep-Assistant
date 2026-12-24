@@ -23,6 +23,8 @@ COLORS = {
 
 def important(text):
     """Whitelist high-level events. Keep the original diagnostics on disk."""
+    if text.startswith(("混合扫荡", "串点复核")):
+        return "进度", text
     if text.startswith(("停止 · ", "停止  ·  ")):
         return ("任务" if "用户已停止" in text else "错误", text)
     if text.startswith(("扫荡结束", "路径测试完成", "扫荡测试结束", "两图宝箱扫荡结束", "防御测试结束")):
@@ -116,6 +118,9 @@ class RunLog(QFrame):
         self.state.setTextFormat(Qt.PlainText)
         head.addWidget(self.state)
         head.addStretch()
+        self.map_toggle = QPushButton("显示俯视图")
+        self.map_toggle.setCheckable(True)
+        head.addWidget(self.map_toggle)
         self.follow = QCheckBox("自动滚动")
         self.follow.setChecked(True)
         head.addWidget(self.follow)
@@ -133,7 +138,9 @@ class RunLog(QFrame):
         self.view.setPlaceholderText("开始扫荡、定时任务或测试后，这里会显示本次运行的重要消息。")
         self.view.setStyleSheet("QTextEdit {background:#f6f9fe;color:#25405d;border:1px solid #dbe6f3;"
                                 "border-radius:10px;padding:12px;font-size:14px;}")
-        outer.addWidget(self.view, 1)
+        self.body = QHBoxLayout()
+        outer.addLayout(self.body, 1)
+        self.body.addWidget(self.view, 4)
         self.footer = QLabel("仅保留本次运行的消息，下次启动任务时自动清空。")
         self.footer.setObjectName("hint")
         outer.addWidget(self.footer)
@@ -177,7 +184,7 @@ class RunLog(QFrame):
                 continue
             event = important(text.strip())
             if event:
-                if text.strip().startswith("无效点位") and "永久忽略" in text:
+                if text.strip().startswith("无效点位") and "忽略" in text:
                     self.ignores_changed = True
                 self.add(*event, stamp=prefix[:8])
         if final:

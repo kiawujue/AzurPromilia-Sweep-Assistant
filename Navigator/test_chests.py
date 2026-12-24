@@ -44,6 +44,30 @@ class ChestTests(TestCase):
         self.mover = Mock()
         self.mover.next.side_effect = lambda f: f
 
+    def test_daily_refresh_follows_preview_and_marks_pickups(self):
+        import daily_chests
+        self.enterContext(patch.object(daily_chests,"DATA",self.tmp))
+        for world in (100,101):
+            base = daily_chests.Board(world,{},{})
+            boxes = list(base.boxes.values())
+            stops = {i:replace(boxes[i-1],id=i) for i in (1,3,6,7,30,31)}
+            route = daily_chests.Board(world,stops,{}).route(True)
+            sample = replace(self.sample,active=stops)
+            frame = replace(self.frame,world=world)
+            self.collector.snapshot = Mock(return_value=(frame,sample))
+            self.collector.collect = Mock(return_value=True)
+            self.collector.after_pickup = Mock()
+            driver = Mock(mixed=None)
+            driver.prepare_opener.return_value = frame
+            with patch("chests.ChestTravel") as travel:
+                travel.return_value.fly.return_value = frame
+                self.assertEqual(self.collector.run(driver,world,stops),len(stops))
+            picked = [c.args[2].id for c in self.collector.collect.call_args_list]
+            self.assertEqual(picked,[leg.spot.line for leg in route])
+            self.assertEqual([c.args[2] for c in driver.transfer.call_args_list],
+                             [leg.node for leg in route if leg.node])
+            self.assertFalse(chests.remaining(stops,self.daily.read()))
+
     def test_scan_visits_both_maps_including_boss_landings(self):
         import model
         import tracker
@@ -161,6 +185,32 @@ class ChestTests(TestCase):
             )
             chests.run_worlds(driver, self.collector)
             self.assertFalse(self.daily.finished())
+
+    def test_recovered_edges_do_not_bridge_distant_chests(self):
+        path = self.tmp / "route.json"
+        self.enterContext(patch("chest_routes.filename", return_value=path))
+        near = replace(self.box, id=27)
+        far = replace(self.box, id=44, x=1500)
+        end = replace(self.box, id=45, x=80)
+        data = {
+            "chest_layout": {"start": None, "stops": [[1, 0, 100, 1, 333]]},
+            "chest_history": [{
+                "chest_layout": {"start": None, "stops": [
+                    [2, 1500, 100, 1, 444], [3, 0, 100, 1, None], [4, 80, 100, 1, None],
+                ]},
+                "curves": {"n444-2": [], "s3-4": [[40, 105, 1, [0, 0], [0, 0]]]},
+            }],
+        }
+        chest_routes.sharing.write_json(path, data)
+        boxes = {b.id: b for b in (near, far, end)}
+        legs, _ = chest_routes.saved_layout(101, boxes, {333, 444})
+        self.assertEqual([(l.spot.line, l.node) for l in legs],
+                         [(27, 333), (45, None), (44, 444)])
+        bound = chest_routes.bind_geometry(data, [l.spot for l in legs])
+        self.assertIn("s27-45", bound["curves"])
+        del boxes[27]
+        legs, _ = chest_routes.saved_layout(101, boxes, {333, 444})
+        self.assertEqual([(l.spot.line, l.node) for l in legs], [(44, 444)])
 
     def test_saved_curves_survive_rotating_daily_positions(self):
         import model
@@ -345,8 +395,18 @@ class ChestTests(TestCase):
         self.mover.d.key.assert_called_once_with(ord("F"))
         self.mover.dismount.assert_not_called()
 
+    def test_centered_at_box_height_waits_for_stable_ground(self):
+        centered = replace(self.frame, mount=6, z=1)
+        self.mover.next.side_effect = [replace(centered, mode="map")]
+        self.feed.sample.return_value = replace(self.sample, ready=0)
+        self.assertFalse(self.collector.collect(self.mover, centered, self.box, ()))
+        self.mover.keys.assert_any_call(set())
+        self.mover.plunge.assert_not_called()
+        self.mover.d.key.assert_not_called()
+
     def test_above_box_steers_outward_without_ctrl_plunge_or_f(self):
-        for height in (100, 113.5, 180):
+        for height in (113.5, 180):
+            self.mover.reset_mock()
             centered = replace(self.frame, mount=1, z=1, y=height)
             self.mover.next.side_effect = [replace(centered, mode="map")]
             self.feed.sample.return_value = replace(self.sample, ready=0)
@@ -577,6 +637,18 @@ class ChestTests(TestCase):
         self.assertTrue(mover.dismount.call_args.kwargs["for_combat"])
         self.assertNotIn({vk.VK_SPACE}, [c.args[0] for c in mover.keys.call_args_list if c.args])
 
+    def test_mimic_delayed_dismount_waits_without_toggling_again(self):
+        hit = replace(self.frame, mount=6, in_battle=True)
+        foot = replace(hit, mount=0)
+        driver = Mock(spot=self.box.point)
+        driver.wait.side_effect = [hit, TimeoutError(), foot]
+        driver.finish_chest_battle.return_value = self.frame
+        mover = self.collector.mover(driver)
+        mover.keys = Mock()
+        self.assertIs(mover.finish_battle(hit), self.frame)
+        driver.key.assert_called_once_with(ord("T"))
+        driver.finish_chest_battle.assert_called_once_with(self.collector.plan, foot)
+
     def test_mimic_immediately_after_f_suspends_confirmation_until_fight_ends(self):
         battle = replace(self.frame, seq=2, in_battle=True)
         quiet = replace(self.frame, seq=3)
@@ -599,8 +671,67 @@ class ChestTests(TestCase):
         self.assertTrue(self.collector.collect(mover, self.frame, self.box, ()))
         self.assertEqual(events, [ord("F"), "battle"])
 
+    def local_route(self, driver, legs=None):
+        driver.prepare_opener.return_value = self.frame
+        legs = legs or [chests.sweep.Leg(self.box.point, 0, None)]
+        self.enterContext(patch("chest_routes.library", return_value=SimpleNamespace(selected="recording")))
+        self.enterContext(patch("daily_chests.supports", return_value=False))
+        self.enterContext(patch("chests.route_layout", return_value=(legs, self.frame)))
+
+    def test_mounted_mimic_dismounts_lands_locks_and_attacks_before_confirmation(self):
+        import combat
+        import model
+        import tracker
+        from test_combat import Sim
+
+        riding = replace(self.frame, mount=6)
+        hit = replace(riding, mount=1, in_battle=True, scanned=True, foes={}, attackers={94401},
+                      monsters={94401: model.Monster(94401, 0, 0, 100, 1)})
+        sim = Sim(hit)
+        driver = Mock(spot=self.box.point, interrupted=0)
+        driver.finish_chest_battle.side_effect = lambda plan, f: tracker.Driver.finish_chest_battle(driver, plan, f)
+        driver.prepare_opener.side_effect = lambda plan, f, **kwargs: f
+        rot = chests.rotation
+        self.collector.plan = rot.Plan((), (rot.Step(rot.XIAOYU, "attack"),), rot.End("timer", 1))
+        mover = self.collector.mover(driver)
+        mover.keys = Mock()
+        events = []
+
+        def press(key):
+            events.append(key)
+            if key == ord("T"):
+                sim.f = replace(sim.f, mount=0, grounded=False)
+            elif key == "left":
+                self.assertTrue(sim.f.grounded)
+                self.assertEqual(sim.f.locked, 94401)
+                sim.f = replace(sim.f, locked=0, in_battle=False, monsters={}, attackers=set())
+
+        def wait(predicate=lambda f: True, *args, **kwargs):
+            sim.sleep(0.1)
+            sim.f.motion_ms += 200
+            if sim.f.mount == 0 and not sim.f.grounded and sim.f.motion_ms > 1600:
+                self.assertFalse(predicate(sim.f))
+                sim.f = replace(sim.f, grounded=True, motion_ms=sim.f.motion_ms + 200)
+            self.assertTrue(predicate(sim.f))
+            return sim.f
+
+        driver.wait.side_effect = wait
+        driver.key.side_effect = sim.on_press = press
+        self.feed.sample.side_effect = [self.sample, replace(self.sample, ms=1600, complete={5}, active={})]
+        with (
+            patch("combat.Inputs", return_value=sim),
+            patch("combat.time", sim),
+            patch("combat.Battle.observe", side_effect=lambda: sim.f),
+            patch("tracker.log"),
+        ):
+            self.assertTrue(self.collector.collect(mover, riding, self.box, ()))
+        self.assertEqual(events, [ord("F"), ord("T"), "middle", "left"])
+        self.assertTrue(driver.prepare_opener.call_args.kwargs["confirmed_idle"])
+        self.assertFalse(sim.held)
+
     def test_delayed_enemy_on_last_box_uses_saved_plan_after_confirmed_pickup(self):
         driver = Mock(spot=self.box.point)
+        self.local_route(driver)
         hit = replace(self.frame, seq=3, in_battle=True)
         driver.wait.return_value = hit
         driver.finish_chest_battle.return_value = self.frame
@@ -756,6 +887,14 @@ class ChestTests(TestCase):
 
     def test_nearby_first_and_only_cross_map_transfer_needed(self):
         driver = Mock()
+        driver.prepare_opener.side_effect = lambda plan, frame, **kwargs: frame
+        self.enterContext(patch("chest_routes.library", return_value=SimpleNamespace(selected="recording")))
+
+        def nearby_route(world, boxes, *args, **kwargs):
+            return [chests.sweep.Leg(boxes[5].point, 0, None)], None
+
+        self.enterContext(patch("daily_chests.supports", return_value=False))
+        self.enterContext(patch("chests.route_layout", side_effect=nearby_route))
         dest = replace(self.frame, world=100)
         other = replace(self.sample, active={5: self.remote}, remote={})
         home = (self.frame, self.sample)
@@ -807,6 +946,7 @@ class ChestTests(TestCase):
 
     def test_chest_recovers_while_locked_and_never_marks_a_blocked_pickup(self):
         driver = Mock()
+        self.local_route(driver)
         hit = replace(self.frame, in_battle=True, locked=96250)
         driver.prepare_segment_retry.return_value = hit
         self.collector.snapshot = Mock(return_value=(self.frame, self.sample))
@@ -821,6 +961,7 @@ class ChestTests(TestCase):
 
     def test_stalled_mimic_after_confirmed_pickup_escapes_without_collecting_twice(self):
         driver = Mock()
+        self.local_route(driver)
         hit = replace(self.frame, in_battle=True, locked=96250)
         driver.prepare_segment_retry.return_value = hit
         self.collector.snapshot = Mock(return_value=(self.frame, self.sample))
@@ -834,6 +975,7 @@ class ChestTests(TestCase):
 
     def test_two_misses_trigger_one_transfer_and_resume_same_box(self):
         driver = Mock()
+        driver.prepare_opener.return_value = self.frame
         target = replace(self.box, z=65)
         sample = replace(self.sample, active={5: target})
         landing = replace(self.frame, x=15, z=target.z)
@@ -844,6 +986,7 @@ class ChestTests(TestCase):
         with (
             patch("chests.transfer_nodes", return_value={333: landing}),
             patch("chest_routes.library", return_value=SimpleNamespace(selected="recording")),
+            patch("daily_chests.supports", return_value=False),
             patch("chests.route_layout", return_value=([chests.sweep.Leg(target.point, 0, 333)], None)),
             patch.object(
                 chests.ChestTravel,
@@ -867,6 +1010,86 @@ class ChestTests(TestCase):
         self.assertEqual(driver.transfer.call_args.args[0], target.point)
         self.assertEqual(self.collector.collect.call_args.args[2], target)
         self.assertEqual(self.daily.read(), {(101, 5): target})
+
+    def test_pickup_rejoins_saved_line_on_foot_and_preserves_bend(self):
+        box = replace(self.box, id=6, x=8, z=18)
+        boxes = {5: self.box, 6: box}
+        section = SimpleNamespace(points=[self.box.point, chests.XYZ(0, 100, 18), box.point])
+        legs = [chests.sweep.Leg(self.box.point, 0, None), chests.sweep.Leg(box.point, 0, None, section)]
+        sample = replace(self.sample, active=boxes)
+        off = replace(self.frame, x=9, z=8, forward=(-1, 0, 0))
+        near = replace(off, x=0, forward=(0, 0, 1))
+        turn = replace(near, z=18, forward=(1, 0, 0))
+        end = replace(turn, x=8)
+        self.collector.snapshot = Mock(side_effect=[(self.frame, sample), (off, sample)])
+        self.collector.strict = self.collector.avoid = False
+        self.collector.collect = Mock(return_value=True)
+        self.collector.after_pickup = Mock()
+        driver = Mock()
+        driver.prepare_opener.return_value = self.frame
+        with (
+            patch("chest_routes.library", return_value=SimpleNamespace(selected="recording")),
+            patch("daily_chests.supports", return_value=False),
+            patch("chests.route_layout", return_value=(legs, None)),
+            patch.object(chests.ChestTravel, "keys") as keys,
+            patch.object(chests.ChestTravel, "follow_view", side_effect=lambda f, *_: f),
+            patch.object(chests.ChestTravel, "next", side_effect=[
+                off, off, near, replace(near, z=14), turn, end,
+            ]),
+            patch.object(chests.ChestTravel, "restore_ride", side_effect=AssertionError("early mount")),
+            patch("chests.route_preview.Navigation.for_chest") as nav,
+        ):
+            self.assertEqual(self.collector.run(driver, 101, boxes), 2)
+        self.assertEqual(next(c.args[0] for c in keys.call_args_list if c.args), {ord("W")})
+        guide, along = nav.return_value.advance.call_args_list[0].args
+        self.assertEqual(guide.at(along), chests.XYZ(0, 100, 8))
+        self.assertIn(chests.XYZ(0, 100, 18), guide.points)
+        self.assertIs(self.collector.collect.call_args.args[1], end)
+
+    def test_chest_rejoin_mounts_for_long_leg_only_after_reaching_line(self):
+        goal = replace(self.box.point, z=80)
+        off = replace(self.frame, x=9, z=10, forward=(-1, 0, 0))
+        near = replace(off, x=1, forward=(0, 0, 1))
+        riding = replace(near, mount=6, y=105)
+        end = replace(riding, x=0, z=80)
+        mover = chests.ChestTravel(Mock(spot=goal), Mock(), transit=True)
+        mover.rejoin_route = True
+        mover.keys = Mock()
+        mover.follow_view = lambda f, *_: f
+        mover.next = Mock(side_effect=[off, off, near, end])
+        mover.restore_ride = Mock(return_value=riding)
+        self.assertIs(mover.fly(off, goal, (), [self.box.point, goal]), end)
+        mover.restore_ride.assert_called_once_with(near, initial=True)
+        self.assertFalse(mover.rejoin_route)
+
+    def test_chest_rejoin_keeps_existing_mount(self):
+        goal = replace(self.box.point, z=18)
+        off = replace(self.frame, x=9, z=8, mount=6, forward=(-1, 0, 0))
+        near = replace(off, x=0, forward=(0, 0, 1))
+        end = replace(near, z=18)
+        mover = chests.ChestTravel(Mock(spot=goal), Mock(), transit=True)
+        mover.rejoin_route = True
+        mover.keys = Mock()
+        mover.follow_view = lambda f, *_: f
+        mover.next = Mock(side_effect=[off, off, near, end])
+        mover.restore_ride = mover.dismount = Mock(side_effect=AssertionError("mount changed"))
+        self.assertIs(mover.fly(off, goal, (), [self.box.point, goal]), end)
+        self.assertEqual(next(c.args[0] for c in mover.keys.call_args_list if c.args), {ord("W")})
+
+    def test_chest_rejoin_stops_at_live_prompt(self):
+        driver = Mock(spot=self.box.point)
+        driver.wait.return_value = self.frame
+        mover = chests.ChestTravel(driver, Mock(), transit=True)
+        mover.rejoin_route = True
+        mover.pickup = chests.PickupInput(self.box, 1)
+        mover.pickup_feed = self.feed
+        self.feed.sample.return_value = self.sample
+        mover.keys = Mock()
+        mover.restore_ride = Mock(side_effect=AssertionError("unexpected mount"))
+        line = [chests.XYZ(0, 100, -50), self.box.point]
+        self.assertIs(mover.fly(self.frame, self.box.point, (), line), self.frame)
+        driver.key.assert_called_once_with(ord("F"))
+        self.assertFalse(mover.flying)
 
     def test_short_ground_leg_does_not_mount_even_after_transfer(self):
         mover = chests.ChestTravel(Mock(spot=self.box.point), Mock(), transit=True)
@@ -939,7 +1162,7 @@ class ChestTests(TestCase):
         mover.mount.assert_called_once_with(self.frame)
         mover.approach.assert_called_once_with(riding, goal, keep_mount=True)
 
-    def test_nearest_is_rechecked_after_deviation(self):
+    def test_deviation_rejoins_planned_order_instead_of_reordering_boxes(self):
         boxes = {i: replace(self.box, id=i, z=z) for i, z in [(1, 30), (2, 8), (3, 15)]}
         legs = chests.plan(boxes, {}, False, self.frame)
         self.assertEqual([l.spot.line for l in legs], [2, 3, 1])
@@ -948,9 +1171,11 @@ class ChestTests(TestCase):
         moved = (replace(self.frame, z=31), sample)
         self.collector.snapshot = Mock(side_effect=[start, moved, moved])
         self.collector.collect = Mock(return_value=True)
+        driver = Mock()
+        self.local_route(driver, legs)
         with patch("chests.ChestTravel"):
-            self.collector.run(Mock(), 101, boxes)
-        self.assertEqual([c.args[2].id for c in self.collector.collect.call_args_list], [2, 1, 3])
+            self.collector.run(driver, 101, boxes)
+        self.assertEqual([c.args[2].id for c in self.collector.collect.call_args_list], [2, 3, 1])
 
     def test_system_edit_and_user_recording_reach_driver(self):
         self.enterContext(patch("chest_routes.DATA", self.tmp))
@@ -1099,10 +1324,11 @@ class ChestTests(TestCase):
         self.assertEqual(page.left_count(), 2)
         page.tabs.button(100).click()
         app.processEvents()
-        self.assertEqual(page.chart.route, [self.remote.point])
+        self.assertEqual(len(page.chart.inactive), 47)
+        self.assertIn(self.remote.point, page.chart.route)
         self.assertFalse(page.chart.editing)
-        page.chart.picked.emit(0)
-        self.assertEqual(page.list.currentRow(), 0)
+        page.chart.picked.emit(47)
+        self.assertEqual(page.list.currentRow(), 47)
         self.assertEqual(page.chart.selected, self.remote.point)
         host.frame = replace(self.frame, mode="map")
         page.tick()

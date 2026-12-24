@@ -236,6 +236,16 @@ class Publisher:
                 str(chart.world), "G trace", "L 0", *("P " + xyz(p) for p in trace),
                 f"M trace:0 B {xyz(trace[0])} 起点", f"M trace:end R {xyz(trace[-1])} 终点",
             ])
+        elif chest and hasattr(chart, "daily_legs") and (not chart.editing or hasattr(chart.shape, "active_paths")):
+            # Use live IDs for the navigation cursor and stable map numbers for labels.
+            from types import SimpleNamespace
+            legs = chart.daily_legs
+            text, _ = geometry(
+                chart.world, [l.spot for l in legs],
+                {l.spot.line: chart.nodes[l.node] for l in legs if l.node},
+                detours={l.spot.line:l.recording.points for l in legs},
+                chest_chart=SimpleNamespace(chest_numbers=chart.daily_numbers, ignored=set()),
+            )
         else:
             text, _ = geometry(
                 chart.world, chart.route, chart.transfers, chart.shape, chart.tracks,

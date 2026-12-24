@@ -40,7 +40,19 @@ from model import FORMS, RARITIES, RARITY_ORDER
 from multi_check import CheckDrag
 from theme import icon, sync_scroll_widgets
 
-ORDER = RARITY_ORDER
+TARGET_GROUPS = {"普通": (0,), "特殊": tuple(k for k in RARITY_ORDER if k != 0)}
+SPECIAL_LABELS = "、".join(RARITIES[k] for k in TARGET_GROUPS["特殊"])
+
+
+def target_groups(targets):
+    return tuple(dict.fromkeys((pet, "特殊" if rarity else "普通") for pet, rarity in targets))
+
+
+def expanded_targets(groups):
+    # Live matching and the pure-shiny card preference need exact rarity codes.
+    return tuple((pet, rarity) for pet, group in groups for rarity in TARGET_GROUPS[group])
+
+
 STYLE = """
 QFrame#capturePanel, QFrame#specialBar {
     background:white; border:1px solid #cddff1; border-radius:14px;
@@ -247,15 +259,23 @@ def footer(dialog, layout, status):
 
 
 class Targets(QDialog):
-    def __init__(self, parent, selected):
+    def __init__(self, parent, selected, name=""):
         super().__init__(dialog_parent(parent))
         self.setStyleSheet(STYLE)
         self.setWindowTitle("选择捕捉目标")
         area = self.screen().availableGeometry()
-        self.resize(min(848, area.width() - 32), min(564, area.height() - 64))
+        self.resize(min(620, area.width() - 32), min(608, area.height() - 64))
         box = QVBoxLayout(self)
         box.setContentsMargins(18, 16, 18, 16)
         box.setSpacing(12)
+        name_row = QHBoxLayout()
+        name_row.addWidget(label("规则名称", "captureStrong"))
+        self.rule_name = QLineEdit(name)
+        self.rule_name.setAccessibleName("规则名称")
+        self.rule_name.setPlaceholderText("选填，留空时按捕捉目标显示")
+        self.rule_name.setClearButtonEnabled(True)
+        name_row.addWidget(self.rule_name, 1)
+        box.addLayout(name_row)
         bar = QHBoxLayout()
         self.search = QLineEdit()
         self.search.setClearButtonEnabled(True)
@@ -267,18 +287,23 @@ class Targets(QDialog):
         bar.addWidget(self.only_selected)
         bar.addWidget(button("清空选择", self.clear))
         box.addLayout(bar)
-        box.addWidget(
-            label("按住左键拖动可连续勾选。点击稀有度列名，可批量勾选或取消当前列表中的目标。")
-        )
-        self.grid = table(["奇波种族", *(RARITIES[k] for k in ORDER)])
+        hint = label(f"特殊包含{SPECIAL_LABELS}。\n可拖动连续勾选，点击列名可批量切换当前列表。")
+        hint.setWordWrap(True)
+        box.addWidget(hint)
+        groups = set(target_groups(selected))
+        if set(expanded_targets(groups)) != set(selected):
+            warning = label("旧规则只选了部分特殊类型。确认目标后，所选「特殊」将包含全部非普通类型。", "captureNote")
+            warning.setWordWrap(True)
+            box.addWidget(warning)
+        self.grid = table(["奇波种族", *TARGET_GROUPS])
         header = self.grid.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.Stretch)
         header.setSectionResizeMode(0, QHeaderView.Fixed)
         header.setSectionsClickable(True)
         header.sectionClicked.connect(self.toggle_column)
-        for col in range(1, len(ORDER) + 1):
+        for col, group in enumerate(TARGET_GROUPS, 1):
             self.grid.horizontalHeaderItem(col).setToolTip(
-                "选择或取消当前列表中的" + RARITIES[ORDER[col - 1]] + "奇波"
+                "选择或取消当前列表中的" + group + "奇波"
             )
         self.grid.setColumnWidth(0, 222)
         self.grid.setIconSize(QSize(92, 36))
@@ -301,13 +326,13 @@ class Targets(QDialog):
             title.setToolTip(chain)
             self.grid.setItem(i, 0, title)
             self.grid.setRowHeight(i, 50)
-            for j, k in enumerate(ORDER, 1):
+            for j, group in enumerate(TARGET_GROUPS, 1):
                 cell = QCheckBox()
-                tip = rules.target_name((p, k))
+                tip = group + name
                 cell.setAccessibleName(tip)
                 cell.setToolTip(tip)
-                cell.setChecked((p, k) in selected)
-                self.checks[p, k] = cell
+                cell.setChecked((p, group) in groups)
+                self.checks[p, group] = cell
                 self.grid.setCellWidget(i, j, centered(cell, check=True))
                 self.drag.add(cell, self.grid.cellWidget(i, j))
                 cell.toggled.connect(self.update_count)
@@ -317,12 +342,14 @@ class Targets(QDialog):
         self.update_count()
         self.filter_rows()
         footer(self, box, self.count)
+        self.search.setFocus()
 
     def toggle_column(self, column):
         if not column:
             return
+        group = self.grid.horizontalHeaderItem(column).text()
         cells = [
-            self.checks[p, ORDER[column - 1]]
+            self.checks[p, group]
             for i, p in enumerate(self.families)
             if not self.grid.isRowHidden(i)
         ]
@@ -337,7 +364,7 @@ class Targets(QDialog):
         self.filter_rows()
 
     def update_count(self):
-        chosen = self.selected()
+        chosen = [key for key, cell in self.checks.items() if cell.isChecked()]
         self.count.setText(f"已选 {len({p for p, _ in chosen})} 个种族 · {len(chosen)} 项")
 
     def filter_rows(self):
@@ -353,7 +380,7 @@ class Targets(QDialog):
         self.no_results.setVisible(not visible)
 
     def selected(self):
-        return tuple(k for k, c in self.checks.items() if c.isChecked())
+        return expanded_targets(key for key, cell in self.checks.items() if cell.isChecked())
 
 
 class Cards(QDialog):
@@ -484,6 +511,21 @@ class Switch(QCheckBox):
             p.drawEllipse(QPointF(28 if self.isChecked() else 12, 12), 8, 8)
 
 
+class PickLabel(QLabel):
+    def __init__(self, text, style):
+        super().__init__(text)
+        self.setObjectName(style)
+        self.setTextFormat(Qt.PlainText)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+
+    def paintEvent(self, event):
+        rect = self.contentsRect()
+        text = self.fontMetrics().elidedText(self.text(), Qt.ElideRight, rect.width())
+        with QPainter(self) as painter:
+            painter.setPen(self.palette().windowText().color())
+            painter.drawText(rect, self.alignment(), text)
+
+
 def pick_button(title, detail, graphic, tooltip, slot):
     btn = button("", slot, "capturePick")
     btn.setToolTip(tooltip)
@@ -495,8 +537,8 @@ def pick_button(title, detail, graphic, tooltip, slot):
     row.addWidget(picture(graphic))
     lines = QVBoxLayout()
     lines.setSpacing(2)
-    lines.addWidget(label(title, "captureStrong"))
-    lines.addWidget(label(detail, "captureSub"))
+    lines.addWidget(PickLabel(title, "captureStrong"))
+    lines.addWidget(PickLabel(detail, "captureSub"))
     row.addLayout(lines, 1)
     row.addWidget(picture(icon("edit", "#587ca9", 15).pixmap(15, 15)))
     for child in btn.findChildren(QLabel):
@@ -507,29 +549,28 @@ def pick_button(title, detail, graphic, tooltip, slot):
 def target_cell(rule, slot):
     if not rule.targets:
         return pick_button(
-            "选择种族",
-            "点击选择稀有度",
+            rule.name or "选择种族",
+            "点击选择目标",
             icon("target", size=29).pixmap(29, 29),
-            "选择种族和稀有度",
+            (rule.name + "\n" if rule.name else "") + "编辑规则名称和捕捉目标",
             slot,
         )
     families = list(dict.fromkeys(k for k, _ in rule.targets))
-    names = "\n".join(rules.target_name(v) for v in rule.targets)
-    if len(families) == 1:
-        title = rules.FAMILIES[families[0]]
-        types = {kind for _, kind in rule.targets}
-        if len(types) == len(ORDER):
-            detail = "全部稀有度"
-        elif len(types) == len(ORDER) - 1 and 0 not in types:
-            detail = "全部特殊类型"
-        elif len(types) > 2:
-            detail = f"{len(types)} 种稀有度"
-        else:
-            detail = " · ".join(RARITIES[k] for k in ORDER if k in types)
-    else:
-        title = f"{len(families)} 个种族"
-        detail = f"{len(rule.targets)} 项目标"
-    image = avatars(families[:3], 32 if len(families) > 1 else 42)
+    groups = target_groups(rule.targets)
+    names = "\n".join(group + rules.FAMILIES[p] for p, group in groups)
+    title = rules.FAMILIES[families[0]] if len(families) == 1 else f"{len(families)} 个种族"
+    kinds = {group for _, group in groups}
+    detail = "+".join(group for group in TARGET_GROUPS if group in kinds)
+    if len(groups) != len(families) * len(kinds):
+        detail = f"混选 {len(groups)} 项"
+    if set(expanded_targets(groups)) != set(rule.targets):
+        detail = "旧规则 · 部分特殊"
+        names = "\n".join(rules.target_name(v) for v in rule.targets)
+    if rule.name:
+        names = rule.name + "\n" + names
+        prefix = title if len(families) == 1 else f"{len(families)}族"
+        title, detail = rule.name, prefix + " · " + detail
+    image = avatars(families[:2] if rule.name else families[:3], 32 if len(families) > 1 else 42)
     return pick_button(title, detail, image, names, slot)
 
 
@@ -584,7 +625,7 @@ def rainbow_cell(rule, stock, any_special, index):
     if any_special:
         text, tip = "全局优先", "全局捕捉仅用常规卡。关闭「抓任意特殊奇波」后恢复单项设置。"
     elif not shiny:
-        text, tip = "先选闪光", "请在稀有度中选择「闪光」。闪光异色和闪光星彩只使用常规卡。"
+        text, tip = "先选特殊", "请在稀有度中选择「特殊」。幻彩卡仅用于纯闪光。"
     else:
         count = stock.get(rules.RAINBOW)
         text = "等待库存" if count is None else f"剩余 {count} 张"
@@ -670,7 +711,7 @@ class CatchPage(QWidget):
         head.addWidget(self.add_button)
         layout.addLayout(head)
 
-        self.grid = table(["种族与稀有度", "星结卡优先级", "幻彩抓闪光", "操作", "自动捕捉"])
+        self.grid = table(["规则名称与目标", "星结卡优先级", "幻彩抓闪光", "操作", "自动捕捉"])
         self.drag = CheckDrag(self.grid, self.apply_checks)
         h = self.grid.horizontalHeader()
         for i in (0, 1):
@@ -791,12 +832,22 @@ class CatchPage(QWidget):
 
     def pick(self, i, kind):
         rule = self.items[i]
-        dlg = Targets(self, rule.targets) if kind == "targets" else Cards(self, rule.cards)
+        dlg = Targets(self, rule.targets, rule.name) if kind == "targets" else Cards(self, rule.cards)
         if dlg.exec() == QDialog.Accepted:
-            changes = {kind: dlg.selected()}
-            if kind == "targets" and not any(k == rules.SHINY for _, k in dlg.selected()):
-                changes["rainbow"] = False
-            self.update_item(i, **changes)
+            selected = dlg.selected()
+            if kind == "targets":
+                name = dlg.rule_name.text().strip()
+                if set(selected) == set(rule.targets):
+                    # Renaming works offline and must not revalidate card inventory.
+                    if name != rule.name:
+                        items = self.items.copy()
+                        items[i] = replace(rule, name=name)
+                        self.commit(items)
+                else:
+                    rainbow = rule.rainbow and any(k == rules.SHINY for _, k in selected)
+                    self.update_item(i, targets=selected, name=name, rainbow=rainbow)
+            else:
+                self.update_item(i, cards=selected)
         dlg.deleteLater()
 
     def build_stock(self, panes):
@@ -881,6 +932,7 @@ class CatchPage(QWidget):
         self.grid.setRowCount(len(self.items))
         reasons = []
         for i, r in enumerate(self.items):
+            title = r.name or f"第 {i + 1} 项"
             self.grid.setCellWidget(i, 0, target_cell(r, lambda _, j=i: self.pick(j, "targets")))
             self.grid.setCellWidget(
                 i,
@@ -894,11 +946,11 @@ class CatchPage(QWidget):
             remove = button("", lambda _, j=i: self.remove(j), "captureRemove")
             remove.setIcon(icon("trash", "#b04c38"))
             remove.setIconSize(QSize(18, 18))
-            remove.setToolTip(f"删除第 {i + 1} 项")
+            remove.setToolTip(f"删除{title}")
             remove.setAccessibleName(remove.toolTip())
             self.grid.setCellWidget(i, 3, centered(remove))
             reason = r.reason(self.stock, self.items[:i] + self.items[i + 1 :])
-            enable = Switch(f"第 {i + 1} 项自动捕捉")
+            enable = Switch(f"{title}自动捕捉")
             enable.setChecked(r.enabled)
             enable.setEnabled(r.enabled or not reason)
             enable.setToolTip(reason or "下一个扫荡站点自动生效")
@@ -908,7 +960,7 @@ class CatchPage(QWidget):
             self.grid.setCellWidget(i, 4, cell)
             self.drag.add(enable, cell, (i, "enabled"))
             if reason:
-                reasons.append(f"第 {i + 1} 项 · {reason}")
+                reasons.append(f"{title} · {reason}")
         self.grid.verticalScrollBar().setValue(scroll)
         warning = self.error or note
         if not self.stock:

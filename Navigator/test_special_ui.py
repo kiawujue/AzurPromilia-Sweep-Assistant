@@ -53,7 +53,7 @@ class SpecialCapturePageTests(TestCase):
         view.show()
         self.addCleanup(view.deleteLater)
         self.addCleanup(view.close)
-        key = (500518, 5)
+        key = (500518, "特殊")
         for width, height, column, action in (
             (852, 510, 0, QDialogButtonBox.Ok),
             (1420, 850, 0, QDialogButtonBox.Cancel),
@@ -72,6 +72,7 @@ class SpecialCapturePageTests(TestCase):
                 try:
                     observations.append((dlg.parentWidget(), dlg.graphicsProxyWidget(), dlg.isModal()))
                     if column == 0:
+                        dlg.rule_name.setText("  木兜兜专用  " if action == QDialogButtonBox.Ok else "取消修改")
                         dlg.search.setText("木兜兜")
                         dlg.checks[key].click()
                     else:
@@ -91,7 +92,25 @@ class SpecialCapturePageTests(TestCase):
             self.assertEqual(observations, [(view, None, True), True])
             self.assertEqual(view.viewport().size(), before)
             self.assertIs(view.proxy.widget(), host)
-            self.assertEqual(rules.load(self.path)[0], rules.Rule((key,)))
+            saved = rules.load(self.path)[0]
+            self.assertEqual(saved.name, "木兜兜专用")
+            self.assertEqual(set(saved.targets), {(500518, i) for i in range(1, len(rules.RARITIES))})
+            self.assertEqual(page.grid.cellWidget(0, 0).findChild(QLabel, "captureStrong").text(), saved.name)
+
+    def test_rename_enabled_rule_offline_preserves_cards_and_switches(self):
+        page = self.page()
+        original = rules.Rule(tuple((500185, i) for i in range(6)), (1000009,), True, True)
+        page.commit([original])
+        for name in ("  蝙蝠  ", ""):
+            def rename(name=name):
+                dialog = self.qt.activeModalWidget()
+                dialog.rule_name.setText(name)
+                dialog.accept()
+
+            QTimer.singleShot(0, rename)
+            page.pick(0, "targets")
+            saved = rules.load(self.path)[0]
+            self.assertEqual(saved, rules.Rule(original.targets, original.cards, True, True, name.strip()))
 
     def test_short_desktop_scrolls_cards_without_hiding_buttons(self):
         page = self.page()
@@ -281,15 +300,18 @@ class SpecialCapturePageTests(TestCase):
         page = self.page()
         picker = Targets(page, ())
         picker.search.setText("木兜兜")
-        picker.toggle_column(6)
-        self.assertEqual(picker.selected(), ((500518, 5),))
+        self.assertEqual(picker.grid.columnCount(), 3)
+        self.assertEqual([picker.grid.horizontalHeaderItem(i).text() for i in (1, 2)], ["普通", "特殊"])
+        picker.toggle_column(2)
+        self.assertEqual(set(picker.selected()), {(500518, i) for i in range(1, 6)})
+        self.assertEqual(picker.count.text(), "已选 1 个种族 · 1 项")
         picker.search.clear()
         picker.only_selected.click()
         self.assertEqual(
             sum(not picker.grid.isRowHidden(i) for i in range(picker.grid.rowCount())), 1
         )
         self.assertFalse(picker.grid.item(picker.families.index(500518), 0).icon().isNull())
-        picker.toggle_column(6)
+        picker.toggle_column(2)
         self.assertFalse(picker.selected())
         self.assertFalse(picker.no_results.isHidden())
         picker.only_selected.click()

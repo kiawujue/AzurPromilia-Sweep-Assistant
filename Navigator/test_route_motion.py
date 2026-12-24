@@ -202,7 +202,7 @@ class MotionTests(TestCase):
             )
         summon.assert_called_once_with(start, initial=True)
 
-    def test_battle_rejoin_stays_on_same_leg(self):
+    def test_battle_rejoin_uses_nearest_segment_even_after_a_turn(self):
         path = Path([XYZ(0, 100, 0), XYZ(6, 100, 0), XYZ(6, 100, 10), XYZ(0, 100, 10)])
         f = replace(state(), x=3, y=100, z=10, in_battle=False)
         self.assertEqual(path.locate(f, 0, joining=True), 3)
@@ -212,9 +212,135 @@ class MotionTests(TestCase):
         with (
             patch.object(t, "keys"),
             patch.object(t, "next", side_effect=[replace(f, x=5), f, f, f]) as nxt,
+            patch.object(t, "restore_ride", return_value=replace(f, mount=6)) as ride,
         ):
-            self.assertEqual(t.rejoin(path, f), (3, f))
+            self.assertEqual(t.rejoin(path, f), (19, f))
             self.assertEqual(nxt.call_count, 4)
+            ride.assert_not_called()
+
+    def test_flat_projection_ignores_height_and_keeps_first_crossing(self):
+        path = Path([XYZ(0, 10, 0), XYZ(0, 110, 0), XYZ(60, 190, 0),
+                     XYZ(60, 190, 10), XYZ(30, 0, 0)], preserve=True)
+        self.assertEqual(path.nearest_flat(XYZ(0, 1000, 0)), 0)
+        self.assertEqual(path.nearest_flat(XYZ(30, 0, 0)), 150)
+        self.assertEqual(path.nearest_flat(XYZ(30, -300, -6)), 150)
+        self.assertEqual(path.at(150), XYZ(30, 150, 0))
+
+    def test_walk_to_line_before_mount_and_keep_next_corner(self):
+        start = replace(state(), x=30, y=1, z=-9, in_battle=False, forward=(0, 0, 1))
+        near = replace(start, z=-2, y=12)
+        air = replace(near, mount=6, y=18)
+        end = replace(air, x=40, z=10, y=100)
+        t = travel.Travel(Mock(), Mock(), transit=True, after_battle=True)
+        t.live_start = True
+        t.navigation = Mock()
+        route = safe_route.Flight([XYZ(0, 100, 0), XYZ(40, 100, 0), XYZ(40, 100, 10)], False)
+        events = []
+        frames = [start, start, near, replace(end, x=35, z=0), replace(end, z=0), end]
+
+        def summon(f, *, initial):
+            self.assertTrue(initial)
+            self.assertIs(f, near)
+            events.append("mount")
+            return air
+
+        with (
+            patch.object(t, "keys", side_effect=lambda keys=(): events.append(set(keys))),
+            patch.object(t, "next", side_effect=frames),
+            patch.object(t, "follow_view", side_effect=lambda f, *_: f),
+            patch.object(t, "restore_ride", side_effect=summon),
+            patch.object(t, "approach", side_effect=AssertionError("direct shortcut")),
+        ):
+            self.assertIs(t.replay(route, start), end)
+        self.assertLess(events.index({ord("W")}), events.index("mount"))
+        guide = t.navigation.advance.call_args_list[1].args[0]
+        self.assertEqual(guide.points, [XYZ(30, 100, 0), XYZ(40, 100, 0), XYZ(40, 100, 10)])
+        self.assertEqual(route.points[0], XYZ(0, 100, 0))
+
+    def test_already_near_route_walks_remaining_short_leg(self):
+        f = replace(state(), x=1, y=5, z=2.9, in_battle=False, forward=(1, 0, 0))
+        t = travel.Travel(Mock(), Mock(), transit=True, after_battle=True)
+        t.live_start = True
+        route = routes.Route(1, [XYZ(-90, 80, 0), XYZ(9, 5, 0)])
+        with (
+            patch.object(t, "keys") as keys,
+            patch.object(t, "next", side_effect=[f, f, replace(f, x=9, z=0)]),
+            patch.object(t, "restore_ride", side_effect=AssertionError("unexpected mount")),
+            patch.object(t, "follow_view", side_effect=lambda f, *_: f),
+        ):
+            self.assertFalse(t.replay(route, f).mounted)
+            self.assertNotIn({ord("S")}, [c.args[0] for c in keys.call_args_list if c.args])
+
+    def test_short_walk_after_return_to_line_uses_ground_thresholds(self):
+        start = replace(state(), x=0, y=0, z=-10, in_battle=False, forward=(0, 0, 1))
+        near = replace(start, z=0, forward=(1, 0, 0))
+        end = replace(near, x=42)
+        route = safe_route.Flight([XYZ(0, 0, 0), XYZ(42, 3.2, 0)], False)
+        t = travel.Travel(Mock(), Mock(), transit=True, after_battle=True)
+        t.live_start = True
+        frames = [start, start, near, *(replace(near, x=x) for x in range(6, 42, 6)), end]
+        with (
+            patch.object(t, "keys") as keys,
+            patch.object(t, "next", side_effect=frames),
+            patch.object(t, "restore_ride", side_effect=AssertionError("unexpected mount")),
+            patch.object(t, "follow_view", side_effect=lambda f, *_: f),
+        ):
+            self.assertIs(t.replay(route, start), end)
+            keys.assert_any_call({ord("W")})
+
+    def test_rejoin_mounts_for_distance_height_or_long_detour(self):
+        f = replace(state(), x=0, y=0, z=0, in_battle=False)
+        for tail in (
+            [XYZ(43, 0, 0)],
+            [XYZ(8, 4, 0)],
+            [XYZ(8, -4, 0)],
+            [XYZ(0, 0, 25), XYZ(5, 0, 0)],
+            [XYZ(5, 8, 0), XYZ(10, 0, 0)],
+        ):
+            t = travel.Travel(Mock(), Mock(), transit=True, after_battle=True)
+            path = Path([XYZ(0, 0, 0), *tail], preserve=True)
+            with (
+                self.subTest(tail=tail),
+                patch.object(t, "keys"),
+                patch.object(t, "next", return_value=f),
+                patch.object(t, "restore_ride", return_value=replace(f, mount=6)) as ride,
+            ):
+                self.assertTrue(t.rejoin(path, f)[1].mounted)
+                ride.assert_called_once_with(f, initial=True)
+
+    def test_blocked_return_double_jumps_without_summoning_off_route(self):
+        f = replace(state(), x=3, z=-10, y=20, in_battle=False, forward=(0, 0, 1), grounded=True)
+        path = Path([XYZ(0, 90, 0), XYZ(10, 90, 0)])
+        t = travel.Travel(Mock(), Mock(), transit=True, after_battle=True)
+
+        def keys(codes=()):
+            t.held = set(codes)
+
+        with (
+            patch.object(t, "keys", side_effect=keys) as inputs,
+            patch.object(t, "next", side_effect=lambda prev: replace(prev, seq=prev.seq + 1)),
+            patch.object(travel.time, "monotonic", side_effect=[0, 0.2, 0.6, 1.0]),
+            patch.object(t, "mount", side_effect=AssertionError("mounted off route")),
+            self.assertRaisesRegex(travel.RetrySegment, "二段跳"),
+        ):
+            t.rejoin(path, f)
+        self.assertEqual(sum(vk.VK_SPACE in c.args[0] for c in inputs.call_args_list if c.args), 2)
+        self.assertFalse(t.held)
+
+    def test_walk_to_high_route_does_not_cross_boss_on_ground(self):
+        f = replace(state(), x=3, z=-10, y=20, in_battle=False, forward=(0, 0, 1))
+        path = Path([XYZ(0, 90, 0), XYZ(10, 90, 0)])
+        t = travel.Travel(Mock(), Mock(), transit=True, after_battle=True)
+        t.zones = [Zone(3, 20, -5, radius=2)]
+        with (
+            patch.object(t, "keys") as keys,
+            patch.object(t, "next", side_effect=[f, f]),
+            patch.object(t, "mount") as mount,
+            self.assertRaisesRegex(travel.RetrySegment, "BOSS"),
+        ):
+            t.rejoin(path, f)
+        mount.assert_not_called()
+        self.assertFalse(any(c.args for c in keys.call_args_list))
 
     def test_flight_overshoot(self):
         path = Path([XYZ(i * 0.4, i * 0.2, 0) for i in range(20)])

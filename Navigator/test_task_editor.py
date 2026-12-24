@@ -54,6 +54,7 @@ class TaskEditorTests(TestCase):
         self.lib = tasks.library(100, book.FAMILY, host.pet)
         self.lib.save("北侧", [500001])
         self.t = tasks.Tasks(host, self.tmp / "tasks.json")
+        self.t.new_button.click()
         host.setAttribute(Qt.WA_DontShowOnScreen)
         host.resize(1000, 520)
         self.t.resize(host.size())
@@ -414,6 +415,64 @@ class TaskEditorTests(TestCase):
             t.tick()
             self.assertFalse(t.active)
 
+    def test_radius_change_offers_cancel_keep_and_delete(self):
+        from route_overview import Leg
+        from test_mixed_sweep import stop
+        import task_paths
+
+        t = self.t
+        t.name.setText("距离")
+        t.show_add()
+        t.apply_button.click()
+        t.mixed.click()
+        pad = model.Node(1000004, 0, 0, 0, 0, "起点")
+        a, b = stop(1, 100, 0), stop(2, 50, 20)
+        groups = [[Leg(s, pad, [pad, s.point])] for s in (a, b)]
+        self.enterContext(patch("route_overview.schedule", side_effect=lambda h,i,w,**kw: (groups if w==100 else [], [])))
+        links = list(task_paths.layout(groups, 30))
+        shape = task_paths.shape_for(100, links, {})
+        shape.edges[0].insert(0, .5, 8)
+        t.path_edits = task_paths.save_links(links, shape, {})
+        with patch.object(t, "radius_decision", side_effect=["cancel", "keep", "delete"]) as ask:
+            t.radius.setValue(5)
+            self.assertEqual(t.radius.value(), 30)
+            t.radius.setValue(5)
+            self.assertEqual(t.radius.value(), 5)
+            self.assertTrue(t.save())
+            self.assertIn(links[0].key, t.link_keys(t.items, 5))
+            self.assertIn(links[0].key, t.path_edits)
+            t.radius.setValue(6)
+            self.assertEqual(ask.call_count, 3)
+            self.assertFalse(t.path_edits)
+            self.assertFalse(t.pins)
+
+    def test_mixed_sweep_is_per_task_and_keeps_distance(self):
+        t = self.t
+        self.assertFalse(t.mixed.isChecked())
+        self.assertTrue(t.radius.isEnabled())
+        self.assertEqual(t.radius.text(), "30")
+        self.assertEqual(t.radius.buttonSymbols(), tasks.QSpinBox.NoButtons)
+        self.assertEqual(t.radius_unit.text(), "米")
+        self.assertFalse(hasattr(t, "route_mode"))
+        t.name.setText("混合")
+        t.show_add()
+        t.apply_button.click()
+        t.radius.selectAll()
+        QTest.keyClicks(t.radius, "42")
+        QTest.keyClick(t.radius, Qt.Key_Return)
+        self.assertEqual(t.radius.value(), 42)
+        self.assertFalse(t.mixed.isChecked())
+        t.mixed.click()
+        self.assertEqual(t.radius.text(), "42")
+        self.assertTrue(t.save())
+        t.new()
+        self.assertFalse(t.mixed.isChecked())
+        t.load(0)
+        self.assertTrue(t.mixed.isChecked())
+        self.assertEqual(t.radius.value(), 42)
+        self.assertFalse(hasattr(t, "route_mode"))
+        self.assertFalse(t.save_button.isEnabled())
+
     def test_save_requires_a_changed_complete_task(self):
         t = self.t
         self.assertFalse(t.save_button.isEnabled())
@@ -518,6 +577,20 @@ class TaskEditorTests(TestCase):
         choice.activated.emit(0)
         self.assertIsNone(t.items[0][3])
         self.assertFalse(self.row(0).findChild(QComboBox, "rowRoute").property("missing"))
+
+    def test_navigation_tracks_steps(self):
+        t = self.t
+        a,b = [100,3,500001,None], [0,tasks.CHESTS,0,None]
+        t.items = [a,b]
+        t.name.setText("精密导航")
+        t.set_precise(a, False)
+        t.set_precise(b, True)
+        self.assertTrue(t.save())
+        t.new()
+        t.load(0)
+        self.assertEqual(t.draft()["precision"], [False,True])
+        t.items.reverse()
+        self.assertEqual(t.draft()["precision"], [True,False])
 
     def test_drag_arrows_and_delete_edit_only_this_draft(self):
         t = self.t

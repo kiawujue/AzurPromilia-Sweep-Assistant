@@ -44,3 +44,14 @@ def initialize(target, *sources):
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(file, dest)
         stage.rename(target)
+
+
+def precise_navigation():
+    import sys
+
+    if "--scheduled" in sys.argv:
+        if "--precise" in sys.argv:
+            return True
+        if "--normal-navigation" in sys.argv:
+            return False
+    return STRICT_NAVIGATION.is_file()

@@ -368,13 +368,20 @@ class BossCaptureTests(TestCase):
             catching.decode(row.replace("94401,1,0,0,", "94401,1,0,"))
 
     def test_complete_capture_stops_skills_then_damage_then_throws(self):
-        self.f.break_ready = True
+        self.f.break_ready = False
+        self.runner.boss_protection = 40
+        self.mob = replace(BOSS, bar_index=0, bar_count=1, bar_hp=4000, bar_max=10000,
+                           catch_limit=3000, rage=0, side=0, up=0)
 
         def press(key):
             if key == ord("E"):
-                self.mob = replace(BOSS, total_hp=3999)
+                self.f.break_ready = True
+                self.mob = replace(self.mob, total_hp=3999, bar_hp=3999)
             elif key == "left":
-                self.mob = replace(BOSS, total_hp=2999)
+                self.mob = replace(self.mob, total_hp=2999, bar_hp=2999)
+            elif key == "middle":
+                self.assertLessEqual(self.mob.hp_ratio, 0.3)
+                self.f.locked = 0
             elif key != ord("W"):
                 self.fail(f"unexpected input {key}")
 
@@ -394,7 +401,7 @@ class BossCaptureTests(TestCase):
         self.runner.throw = Mock(side_effect=throw)
         self.runner.aim = Mock()
         self.runner.capture_all(PLAN)
-        self.assertEqual([k for k in self.sim.down if k != ord("W")], [ord("E"), "left"])
+        self.assertEqual([k for k in self.sim.down if k != ord("W")], [ord("E"), "left", "middle"])
         self.runner.throw.assert_called_once()
         self.assertFalse(self.runner.tracked)
         self.assertFalse(self.sim.held)

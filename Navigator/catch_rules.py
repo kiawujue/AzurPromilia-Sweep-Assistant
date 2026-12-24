@@ -74,6 +74,7 @@ class Rule:
     cards: tuple = tuple(CARDS)
     rainbow: bool = False
     enabled: bool = False
+    name: str = ""
 
     def requires_rainbow(self, rarity):
         return self.rainbow and rarity == SHINY
@@ -183,9 +184,11 @@ def load(path=FILE):
                 tuple(item["cards"]),
                 item["rainbow"],
                 item["enabled"],
+                item.get("name", ""),
             )
             if (
                 type(rule.enabled) is not bool
+                or not isinstance(rule.name, str)
                 or type(rule.rainbow) is not bool
                 or any(type(k) is not int or k not in CARDS for k in rule.cards)
                 or any(

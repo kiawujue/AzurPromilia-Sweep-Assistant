@@ -1137,6 +1137,107 @@ class CombatTests(TestCase):
         self.assertAlmostEqual(self.sim.released[2][1] - 0.075, 0.575, delta=0.02)
         self.assertFalse(self.sim.held)
 
+    def test_break_prompt_during_switch_waits_for_confirmation_and_rechecks(self):
+        self.sim.f = self.nearby((rot.METSA, rot.MAPLE, rot.XIAOYU))
+        self.sim.f.in_battle = True
+        self.b.acquire()
+
+        def press(key):
+            if key == ord("2"):
+                self.sim.f.break_ready = True
+            if key == ord("F"):
+                self.assertFalse(self.b.confirming_role)
+                self.assertEqual(self.b.role_entity, 102)
+                self.assertNotIn(ord("2"), self.sim.held)
+
+        self.sim.on_press = press
+        self.b.switch(rot.MAPLE, 0.12)
+        self.assertEqual(self.sim.down, [ord("2")])
+        self.sim.f.break_ready = False
+        self.b.poll(False)
+        self.assertEqual(self.sim.down, [ord("2")])
+        self.sim.f.break_ready = True
+        self.b.poll(False)
+        self.assertEqual(self.sim.down, [ord("2"), ord("F")])
+        self.assertFalse(self.sim.held)
+
+    def test_stuck_switch_with_fresh_frames_releases_keys_and_retries_segment(self):
+        self.sim.f.in_battle = True
+        self.b.progress.opened = True
+
+        def press(key):
+            if key == ord("2"):
+                self.sim.f.current = 101
+                self.sim.f.break_ready = True
+                self.sim.f.team = tuple(
+                    replace(h, switching=int(h.slot == 2)) for h in self.sim.f.team
+                )
+
+        self.sim.on_press = press
+        with self.assertRaisesRegex(combat.RetrySegment, "切人超时.*目标 2 号.*已按键 1 次"):
+            self.b.run()
+        self.assertLess(self.sim.t, combat.SWITCH_TIMEOUT + 1)
+        self.assertEqual(self.sim.down, [ord("2")])
+        self.assertFalse(self.b.confirming_role)
+        self.assertFalse(self.sim.held)
+
+    def test_continuous_missed_switches_are_bounded(self):
+        self.sim.on_press = lambda key: setattr(self.sim.f, "current", 101)
+        with self.assertRaisesRegex(combat.RetrySegment, "切人超时"):
+            self.b.switch(rot.MAPLE)
+        self.assertGreater(self.sim.down.count(51), 1)
+        self.assertLess(self.sim.t, combat.SWITCH_TIMEOUT + 0.2)
+        self.assertFalse(self.sim.held)
+
+    def test_long_configured_switch_delay_is_not_a_stall(self):
+        self.b.switch(rot.MAPLE, 15)
+        self.assertGreaterEqual(self.sim.t, 15)
+        self.assertEqual(self.sim.down, [51])
+
+    def test_lua_recovery_time_does_not_consume_switch_timeout(self):
+        battle = combat.Battle(self.driver, Mock(), rot.DEFAULT, inputs=self.sim)
+
+        def read(*args, **kwargs):
+            if self.sim.down and self.sim.t < combat.SWITCH_TIMEOUT + 2:
+                raise model.StaleSnapshot()
+            return self.sim.f.seq, self.sim.f, 0
+
+        with patch.object(model, "read_snapshot", side_effect=read):
+            battle.switch(rot.MAPLE)
+        self.assertEqual(battle.role_entity, 103)
+        self.assertEqual(self.sim.down, [51])
+        self.assertFalse(self.sim.held)
+
+    def test_stuck_boss_switch_never_requests_unbounded_in_place_replay(self):
+        self.b.boss_station = True
+        self.sim.on_press = lambda key: setattr(self.sim.f, "current", 101)
+        with self.assertRaisesRegex(RuntimeError, "切人超时") as exc:
+            self.b.switch(rot.MAPLE)
+        self.assertNotIsInstance(exc.exception, combat.RetrySegment)
+        self.assertFalse(self.sim.held)
+
+    def test_ordinary_fight_timeout_tracks_enemy_damage_not_relocks(self):
+        f = self.sim.f
+        f.in_battle = True
+        f.target_hp = (f.locked, 5000)
+        self.b.acquire()
+        self.sim.sleep(combat.NO_DAMAGE_TIMEOUT - 1)
+        f.target_hp = (f.locked, 4500)
+        self.b.check_battle(f)
+        self.sim.sleep(combat.NO_DAMAGE_TIMEOUT - 1)
+        self.b.check_battle(replace(f, locked=0, target_hp=None))
+        self.b.check_battle(f)
+        self.sim.sleep(2)
+        with self.assertRaisesRegex(combat.RetrySegment, "未确认目标掉血"):
+            self.b.check_battle(f)
+
+    def test_boss_fight_exempt_from_ordinary_damage_timeout(self):
+        self.b.boss_station = True
+        self.sim.f.in_battle = True
+        self.b.acquire()
+        self.sim.sleep(combat.NO_DAMAGE_TIMEOUT + 5)
+        self.b.check_battle(self.sim.f)
+
     def test_maple_switch_retries_missed_press_before_first_skill(self):
         def missed(key):
             if key == 51 and self.sim.down.count(51) == 1:

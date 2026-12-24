@@ -216,6 +216,33 @@ class ScheduledRoutes(TestCase):
         self.assertEqual(self.visits, self.lines[:2])
         self.travel.run.assert_called_with(tracks[self.lines[1]])
 
+    def test_finished_side_branch_skipped_after_fight_and_remaining_branch_retraced(self):
+        from following import XYZ
+
+        self.nodes = [1000004, None, None, None]
+        self.frame = replace(self.frame, world=100, scene=100)
+        self.driver.wait.return_value = self.frame
+        self.driver.prepare_opener.return_value = self.frame
+        for index in range(4):
+            self.spawn(index)
+        root, a, b, c = [XYZ(s.x, s.y, s.z) for s in self.spots]
+        via = XYZ(root.x + 3, root.y, root.z)
+        paths = [[via, root], [root, via, a], [a, via, root, b], [b, root, c]]
+        tracks = {line: Mock(points=path) for line, path in zip(self.lines, paths)}
+
+        def clear_nearby(*args, **kwargs):
+            if self.driver.spot.line == self.lines[1]:
+                s = self.spots[2]
+                self.frame.groups[s.object_id] = (s.group_id, "0" * s.capacity, "L")
+            return True
+
+        self.fight.side_effect = clear_nearby
+        with patch("tracker.sweep.load_user", return_value=(self.lines, tracks, self.nodes)):
+            self.sweep(recorded="分支")
+        self.assertEqual(self.visits, [self.lines[i] for i in (0, 1, 3)])
+        self.assertEqual(self.travel.run.call_args.args[0].points, [a, via, root, c])
+        self.driver.transfer.assert_called_once()
+
     def test_segment_rechecked_after_previous_battle(self):
         self.spawn(0)
         self.spawn(2)

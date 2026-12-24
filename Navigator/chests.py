@@ -15,7 +15,7 @@ import airpath
 import chest_routes
 import rotation
 import route_preview
-from userdata import STRICT_NAVIGATION, read_strict_height
+from userdata import precise_navigation, read_strict_height
 import safe_route
 import sharing
 import sweep
@@ -161,7 +161,24 @@ enabled=true
     def sample(self, f):
         try:
             if 0 <= time.time() - self.file.stat().st_mtime < 0.4:
-                return decode(self.file.read_text("utf-8-sig"), f)
+                sample = decode(self.file.read_text("utf-8-sig"), f)
+                signature = (date.today(), f.world, sample.active, sample.remote, sample.collected)
+                if signature != getattr(self, "_overview", None):
+                    self._overview = signature
+                    try:
+                        import sharing
+
+                        boxes = {f.world: sample.active}
+                        if sample.remote is not None:
+                            boxes[101 if f.world == 100 else 100] = sample.remote
+                        sharing.write_json(DATA / "chest-overview.json", {
+                            "day": date.today().isoformat(),
+                            "claimed": [vars(b) for b in (sample.collected or {}).values()],
+                            "maps": {w: [vars(b) for b in active.values()] for w, active in boxes.items()},
+                        })
+                    except OSError:
+                        pass
+                return sample
         except (OSError, ValueError):
             pass
         return None
@@ -316,6 +333,9 @@ def pending_legs(legs, pending):
 
 
 def legs_for(world, active, history, avoid):
+    import daily_chests
+    if daily_chests.supports(world, transfer_nodes(world)):
+        return daily_chests.Board(world, remaining(active, history), history).route(avoid)
     boxes = {b.id: b for b in history.values() if b.world == world}
     boxes.update(active)
     legs, _ = route_layout(world, boxes, transfer_nodes(world), avoid)
@@ -441,19 +461,23 @@ class ChestTravel(Travel):
         self.zones = zones
         if f.in_battle is not False:
             f = self.finish_battle(f)
-        targets = (samples[1:] or samples) if samples else [goal]
-        if f.mounted or not short_ground_leg(f, targets):
-            f = self.board(f)
-            if self.departure:
-                f = self.board(self.lift_off(f))
         self.direct_system_leg = True
-        path = (
-            safe_route.flight(
-                f, samples or [f, goal], goal.world, self.departure, zones=zones, edited=edited
+        if self.rejoin_route and samples and not self.departure:
+            # Keep the actual chest-to-chest line. Replay chooses where to board.
+            path = safe_route.Flight(samples, False, edited=edited)
+        else:
+            targets = (samples[1:] or samples) if samples else [goal]
+            if f.mounted or not short_ground_leg(f, targets):
+                f = self.board(f)
+                if self.departure:
+                    f = self.board(self.lift_off(f))
+            path = (
+                safe_route.flight(
+                    f, samples or [f, goal], goal.world, self.departure, zones=zones, edited=edited
+                )
+                if zones or samples
+                else None
             )
-            if zones or samples
-            else None
-        )
         try:
             self.leg_goal = goal
             self.flying = True
@@ -463,6 +487,7 @@ class ChestTravel(Travel):
         except PickupReached as reached:
             return reached.frame
         finally:
+            self.rejoin_route = False
             self.leg_goal = None
             self.flying = False
             self.keys()
@@ -548,6 +573,9 @@ class ChestTravel(Travel):
                         or self.pickup.last_scroll is not None
                     ):
                         raise PickupReached(frame)
+        if self.rejoin_route:
+            # Rejoin handles encounters and recomputes the projection before mounting.
+            return frame
         if getattr(self, "flying", False) and self.needs_battle(frame):
             self.flying = False
             try:
@@ -814,7 +842,7 @@ class Collector:
         self.avoid = avoid
         self.log = log
         self.plan = plan
-        self.strict = STRICT_NAVIGATION.is_file()
+        self.strict = precise_navigation()
         self.strict_height = read_strict_height()
         self.layouts = {}
 
@@ -866,18 +894,37 @@ class Collector:
             if b.world == world
         }
         boxes.update(stops)
-        legs, start = route_layout(
-            world, boxes, nodes, self.avoid, frozen=self.layouts.get(world),
-        )
+        fresh = getattr(getattr(driver, "mixed", None), "enabled", False) is True
+        import daily_chests
+        board = None
+        if daily_chests.supports(world, nodes):
+            board = daily_chests.Board(world, stops, history, nodes)
+            legs, start = board.route(self.avoid), None
+        elif fresh:
+            legs, start = plan(stops, nodes, self.avoid), None
+        else:
+            legs, start = route_layout(world, boxes, nodes, self.avoid, frozen=self.layouts.get(world))
         tracks = {leg.spot.line: leg.recording for leg in legs}
         shape = None
-        if chest_routes.library(world).selected == "system":
+        if not board and not fresh and chest_routes.library(world).selected == "system":
             shape = chest_routes.geometry(world, legs, nodes, start)
             if shape.error:
                 raise ValueError(shape.error)
             tracks = {edge.knots[-1].line: edge for edge in shape.execution_edges()}
-        numbers = self.daily.numbers(world, [leg.spot for leg in legs])
+        numbers = board.live_numbers() if board else self.daily.numbers(world, [leg.spot for leg in legs])
         pending = pending_legs(legs, stops)
+        mixed = getattr(driver, "mixed", None)
+        if mixed is not None and getattr(mixed, "enabled", False) is True:
+            from mixed_sweep import sections
+
+            origins = {leg.spot.line: nodes[leg.node] for leg in legs if leg.node}
+            paths = sections([leg.spot for leg in legs], origins, tracks, shape, start)
+            if self.avoid:
+                paths = {leg.spot.line: safe_route.guide(paths[leg.spot.line], world,
+                         zones=approach_zones(leg.spot)) for leg in legs}
+            mixed.bind(world, paths, {i: f"{world}:c{i}" for i in paths})
+        indices = {leg.spot.line: index for index, leg in enumerate(legs)}
+        previous_pickup = None
         pending_node = None
         arrival_node = landed
         opener_pending = True
@@ -896,12 +943,16 @@ class Collector:
             section = tracks[ident]
             just_landed = arrival_node
             arrival_node = None
+            join_from, previous_pickup = previous_pickup, None
             self.log(f"宝箱 {i}/{len(stops)} · #{number} · 距离 {box.distance(f):.1f} 米")
             goal = driver.spot = box.point
             zones = approach_zones(goal) if self.avoid else ()
             picked = False
             for recovery in (False, True):
                 mover = self.mover(driver)
+                mixed = getattr(driver, "mixed", None)
+                if mixed is not None and getattr(mixed, "enabled", False) is True:
+                    mover.capture_check = mixed.monitor(None, self.avoid, ident)
                 pickup = PickupInput(box, number)
                 mover.navigation = route_preview.Navigation.for_chest(ident, section)
                 mover.zones = zones
@@ -925,10 +976,18 @@ class Collector:
                         f = driver.prepare_opener(self.plan, f, departure=True)
                         opener_pending = False
                     mover.departure = node is not None or just_landed is not None
+                    mover.rejoin_route = join_from is not None and not mover.departure and not recovery
                     target = step.spot
                     path = None
-                    if section is not None:
+                    if mover.rejoin_route:
+                        path = []
+                        for index in range(join_from + 1, indices[ident] + 1):
+                            leg = legs[index]
+                            edge = tracks[leg.spot.line]
+                            path.extend(edge.points if edge else [legs[index - 1].spot, leg.spot])
+                    elif section is not None:
                         path = [f, *safe_route.departure_targets(section)]
+                    if path:
                         end = path[-1]
                         target = replace(target, x=end.x, y=end.y, z=end.z)
                     plain = section is None or (
@@ -936,18 +995,31 @@ class Collector:
                     )
                     nearby = (plain and not mover.departure and not self.strict
                               and goal.dist(f) <= 7 and -PLUNGE_HEIGHT < goal.y - f.y <= 4)
+                    if mover.rejoin_route:
+                        nearby = in_key_range(box, f) and (sample.ready == ident or ident in sample.choices)
+                    if mixed is not None and getattr(mixed, "enabled", False) is True:
+                        from mixed_sweep import Stop
+
+                        f, replacement = mixed.prepare_leg(
+                            mover, f, ident, Stop("野生宝箱", box.point, ident, box, self.avoid)
+                        )
+                        if replacement:
+                            path, nearby = replacement.points, False
                     if not nearby:
                         segment_zones = approach_zones(target) if self.avoid else ()
                         mover.pickup = pickup
                         mover.pickup_feed = self.feed
                         f = mover.fly(f, target, segment_zones, path, edited=hasattr(section, "knots"))
                         mover.departure = False
+                    else:
+                        mover.rejoin_route = False
                     mover.navigation.select(f"{ident}:end")
                     if self.collect(mover, f, box, zones, pickup):
                         self.daily.mark(box)
                         done += 1
                         picked = True
                         self.after_pickup(mover)
+                        previous_pickup = indices[ident]
                     break
                 except OpenerFailed as exc:
                     mover.keys()
@@ -1261,9 +1333,15 @@ def run_worlds(driver, collector):
                 if b.world == dest
             }
             boxes.update(known or {})
-            legs, _ = route_layout(
-                dest, boxes, nodes, collector.avoid, frozen=collector.layouts.get(dest)
-            )
+            import daily_chests
+            if daily_chests.supports(dest, nodes):
+                board = daily_chests.Board(dest, remaining(known or {}, history), history, nodes)
+                legs = board.route(collector.avoid)
+            elif getattr(getattr(driver, "mixed", None), "enabled", False) is True:
+                pending_boxes = remaining(known or {}, history)
+                legs = plan(pending_boxes, nodes, collector.avoid) if pending_boxes else []
+            else:
+                legs, _ = route_layout(dest, boxes, nodes, collector.avoid, frozen=collector.layouts.get(dest))
             preview = next(pending_legs(legs, remaining(known or {}, history)), None)
             if preview and preview.node is not None:
                 goal = preview.spot
