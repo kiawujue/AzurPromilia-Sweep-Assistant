@@ -409,22 +409,27 @@ class SweepExitTests(TestCase):
         self.d.wait.assert_not_called()
         self.d.key.assert_not_called()
 
-    def test_scheduled_resume_only_leaves_confirmed_pause_menu(self):
+    def simulate_pause(self):
         self.d.focus_game = Mock()
-        self.d.current_page = Mock(side_effect=["pageMainMenu", "pageMainCity"])
-        with patch("world_map.MapLabels") as labels:
-            labels.return_value.wait_page.side_effect = [False, True, True]
-            for _ in range(2):
-                with tracker.sweep_session(self.d, scheduled=True):
-                    pass
+        self.d.guard = Mock()
+        self.d.release_inputs = Mock()
+        self.d.wait = Mock(wraps=tracker.Driver.wait.__get__(self.d))
+        menu = replace(self.f, top_page="pageMainMenu")
+        city = replace(self.f, top_page="pageMainCity", seq=12)
+        self.enterContext(patch.object(tracker, "read", side_effect=[
+            menu, replace(menu, seq=11), city, replace(city, seq=13, scene=city.world),
+        ]))
+
+    def test_scheduled_resume_only_leaves_confirmed_pause_menu(self):
+        self.simulate_pause()
+        for _ in range(2):
+            with tracker.sweep_session(self.d, scheduled=True):
+                pass
         self.d.key.assert_called_once_with(vk.VK_ESCAPE)
 
     def test_interval_resume_waits_for_fresh_group_scan(self):
-        self.d.focus_game = Mock()
-        self.d.current_page = Mock(return_value="pageMainMenu")
-        with patch("world_map.MapLabels") as labels:
-            labels.return_value.wait_page.side_effect = [False, True, True]
-            tracker.resume_interval(self.d)
+        self.simulate_pause()
+        tracker.resume_interval(self.d)
         self.d.key.assert_called_once_with(vk.VK_ESCAPE)
         ready = self.d.wait.call_args.args[0]
         fresh = replace(self.f, seq=13, top_page="pageMainCity", scene=self.f.world)
@@ -612,6 +617,26 @@ class SweepExitTests(TestCase):
             tracker.finish_combat(self.d, rot.DEFAULT, catch_rules.SPECIAL_TARGETS, set(), ordinary)
         self.assertEqual(steps, [(OTHER.entity, 0), (93860, 4)])
         self.d.prepare_opener.assert_called_once()
+
+    def test_unreachable_sweep_attacker_is_skipped_until_disengagement(self):
+        from travel import Travel
+
+        enemy = field(replace(OTHER, rarity=0, z=5, entity=96250))
+        enemy.in_battle = True
+        enemy.mount = 0
+        enemy.attackers = set(enemy.monsters)
+        self.d.guard = Mock()
+        self.d.wait.return_value = enemy
+        progress = self.d.sweep_progress = tracker.SweepProgress(enemy.world, set(), Mock())
+        with patch.object(tracker.Battle, "run") as fight:
+            result = tracker.finish_combat(self.d, rot.DEFAULT, [], set(), enemy)
+        self.assertEqual(fight.call_count, 3)
+        self.assertEqual(progress.unreachable, {96250})
+        mover = Travel(self.d, Mock(), transit=True)
+        self.assertFalse(mover.needs_battle(result))
+        self.assertTrue(mover.leaving_combat)
+        progress.observe(replace(enemy, in_battle=False))
+        self.assertTrue(mover.needs_battle(enemy))
 
     def test_alternating_unreachable_attackers_cannot_reset_each_others_attempts(self):
         enemies = [field(replace(OTHER, rarity=0, z=5, entity=i)) for i in (96250, 96172)]

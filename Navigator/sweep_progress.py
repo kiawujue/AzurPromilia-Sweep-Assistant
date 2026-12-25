@@ -17,6 +17,8 @@ class SweepProgress:
         self.exposed = set()
         self.done = {}
         self.seen = set()
+        # Temporary combat exclusions never affect spawn masks or saved ignores.
+        self.unreachable = set()
 
     def captured(self, target, frame):
         key = target.obj, target.group, target.slot
@@ -28,6 +30,8 @@ class SweepProgress:
     def observe(self, f):
         if f.world != self.world or f.mode != "play" or f.scene not in (0, f.world):
             return
+        if f.in_battle is False:
+            self.unreachable.clear()
         if f.in_battle:
             # Area attacks can clear another spawn without ever locking it.
             # Require a live-to-empty transition, not just a vanished actor.

@@ -90,6 +90,25 @@ class WiringTests(TestCase):
     def save(self):
         return task_paths.save_links(self.links, self.shape, {})
 
+    def test_delete_knots_after_cut_and_reconnect(self):
+        shape = self.shape
+        a = shape.insert_on_line(self.e, 0, .4, 1)
+        b = shape.insert_on_line(self.e, 1, .5, 1)
+        shape.cut(self.e, 2)
+        shape.select([a, self.x])
+        shape.delete()
+        self.assertEqual(self.e.knots, [self.p, b, self.x])
+        self.assertEqual(shape.cuts, {(self.e.key, 1)})
+        self.wire(b, self.x)
+        shape.select([b])
+        shape.delete()
+        self.assertEqual(self.e.knots, [self.p, self.x])
+        self.assertEqual(shape.degree(self.x), 2)
+        self.assertNotIn(b, [k for a,b2,_,_ in shape.lines() for k in (a,b2)])
+        shape.routes()
+        shape.undo()
+        self.assertEqual(len(shape.edges[0].knots), 3)
+
     def test_disconnected_station_and_broken_component(self):
         self.shape.cut(self.e, 0)
         with self.assertRaisesRegex(ValueError, "断点"):
@@ -194,6 +213,32 @@ class WiringTests(TestCase):
         self.assertEqual(links[-1].points, [other, self.b.point])
         self.assertEqual(links[0].points[-1], links[1].points[0])
         self.assertEqual([l.stop.ident for l in links], [3, 1, 2])
+
+    def test_rewired_draft_numbering_and_profile_match_saved_order(self):
+        from route_view import RouteView
+        self.shape.cut(self.e, 0)
+        disconnected = list(self.shape.profile_edges())
+        self.assertEqual(len(disconnected), 1)
+        self.assertEqual(disconnected[0].knots, [self.x, self.y])
+        with self.assertRaises(ValueError):
+            self.shape.apply_lines()
+        bend = self.shape.place(30, 13)
+        self.wire(self.p, bend)
+        self.wire(bend, self.y)
+        order = task_paths.visit_order(self.links, self.shape)
+        self.assertEqual(order, [1, 0])
+        history = len(self.shape.history)
+        view = Mock(showing_detours=False, shape=self.shape)
+        parts = list(RouteView.profile_parts(view))
+        self.assertEqual([part[-1][1] for part in parts], [self.y, self.x])
+        self.assertIs(parts[0][1][1], bend)
+        self.assertIs(parts[1][0][0], self.y)
+        self.assertEqual(len(self.shape.history), history)
+        bend.y = 15
+        saved = task_paths.shape_for(100, self.links, self.save())
+        self.assertEqual(task_paths.visit_order(self.links, saved), order)
+        self.assertEqual([edge.knots[-1].line for edge in saved.profile_edges()], [2, 1])
+        self.assertEqual(saved.edges[1].knots[1].y, 15)
 
     def test_rewire_station_order_and_multiple_pad_branches(self):
         self.shape.cut(self.e, 0)
@@ -340,6 +385,42 @@ class WiringTests(TestCase):
         self.assertEqual(links[-1].points,curve)
         self.assertFalse(links[-1].mixed)
         self.assertTrue(links[-1].planned)
+
+    def test_mixed_color_follows_connected_run_in_edit_and_game_preview(self):
+        from route_overview import Leg, render
+        from route_preview import schedule_geometry
+        from route_view import RouteView
+        from PySide6.QtCore import QPointF
+
+        extra, separate = stop(3, 60, 4), stop(4, 0, 160)
+        groups = [
+            [Leg(self.a, self.pad, [self.pad, self.a.point], automatic=True),
+             Leg(self.b, None, [self.a.point, XYZ(125, 14, 12), self.b.point], automatic=True),
+             Leg(separate, self.pad, [self.pad, separate.point], automatic=True)],
+            [Leg(extra, self.pad, [self.pad, extra.point], automatic=True)],
+        ]
+        chart = Mock(world=100, editing=False)
+        render(chart, groups, 10, nodes={self.pad.id: self.pad}, single=True)
+        shape = chart.shape
+        self.assertEqual([mixed for _, _, mixed in chart.overview], [True, True, True, False])
+        self.assertFalse(chart.links[2].mixed)
+        preview, _ = schedule_geometry(chart)
+        self.assertEqual([s for s in preview.splitlines() if s.startswith("L ")], ["L 3", "L 2", "L 2", "L 1"])
+        chart.editing = True
+        chart.paint_leg = Mock()
+        RouteView.paint_curves(chart, Mock(), lambda p: QPointF(p.x, p.z))
+        self.assertTrue(all(call.kwargs.get("mixed") for call in chart.paint_leg.call_args_list[:-1]))
+        self.assertFalse(chart.paint_leg.call_args_list[-1].kwargs.get("mixed"))
+        edge = shape.edges[2]
+        shape.cut(edge, 0)
+        shape.connect(edge.knots[0])
+        shape.connect(edge.knots[1])
+        preview, _ = schedule_geometry(chart)
+        self.assertIn("L 1", preview)
+        self.assertNotIn("L 0", preview)
+        self.assertNotIn(shape.edges[-1].knots[-1], shape.mixed_knots())
+        render(chart, groups, None, nodes={self.pad.id: self.pad})
+        self.assertFalse(chart.shape.mixed_knots())
 
     def test_replan_inserted_stops_at_50m(self):
         from route_overview import Leg
@@ -558,6 +639,31 @@ class MixedTests(TestCase):
             self.assertTrue(flight.edited)
             self.assertEqual(max(p.y for p in flight.points), 8)
 
+    def test_moved_insert_and_next_leg_use_authored_positions(self):
+        path = [XYZ(-30, 0, 10), XYZ(30, 0, 10)]
+        self.mix.bind(100, {2: path})
+        self.mix.plan(self.frame)
+        primary = stop(2, 30, 10)
+        batches = [(0, [stop(1, 5, 23)])]
+        self.mix.assignments = {2: batches}
+        first, second = task_paths.split_links(primary, path, batches)
+        moved = XYZ(9, 4, 18)
+        self.cfg["edits"] = {
+            link.key: [[p.x,p.y,p.z,[0,0],[0,0]] for p in points]
+            for link, points in ((first, [path[0], moved]), (second, [moved, path[-1]]))
+        }
+        mover = Mock(zones=(), departure=False, d=Mock(capture_only=False))
+        mover.d.wait.return_value = replace(self.frame, x=9, y=4, z=18)
+        self.mix.insert = Mock(return_value=replace(self.frame, x=22, y=3, z=15))
+        with patch.object(tracker, "Travel") as travel:
+            _, last = self.mix.prepare_leg(mover, self.frame, 2, primary)
+        station = self.mix.insert.call_args.args[2].point
+        self.assertEqual((station.x, station.y, station.z), (9, 4, 18))
+        self.assertEqual(travel.return_value.spot, station)
+        self.assertTrue(mover.rejoin_route)
+        self.assertEqual(last.points[0], moved)
+        self.assertEqual(last.points[-1], path[-1])
+
     def test_worker_continues_without_branch(self):
         path = [XYZ(-30, 0, 10), XYZ(30, 0, 10)]
         self.mix.bind(100, {2: path})
@@ -572,6 +678,19 @@ class MixedTests(TestCase):
         self.assertEqual(first.points[-1], XYZ(5, 0, 23))
         self.assertEqual(last.points, [XYZ(5, 0, 23), XYZ(30, 0, 10)])
         self.mix.insert.assert_called_once()
+
+    def test_skipped_insert_keeps_one_way_bends(self):
+        a, b, c = stop(2, 80, 0), stop(3, 60, 30), stop(4, 25, 55)
+        via, corner = XYZ(70, 3, 9), XYZ(60, 0, 50)
+        links = [
+            *task_paths.split_links(b, [a.point, via, b.point], []),
+            *task_paths.split_links(c, [b.point, corner, c.point], []),
+        ]
+        self.cfg["planned_paths"] = {l.key: [[p.x, p.y, p.z] for p in l.points] for l in links}
+        self.mix.bind(100, {4: [a.point, c.point]})
+        self.mix.available = Mock(return_value=[])
+        remaining = list(self.mix.chain_links([(l.stop.ident, l.key) for l in links], self.frame, c))
+        self.assertEqual(remaining[0].points[1:-1], [via, XYZ(60, 0, 30), corner])
 
     def test_mixed_chain_skips_finished_spur_but_keeps_return_bends(self):
         a, b, c = stop(2, 80, 0), stop(3, 60, 30), stop(4, 25, 55)

@@ -499,6 +499,45 @@ BOSS_LANDINGS = {
 }
 
 
+# Stable mounted positions observed after teleporting. Keep waypoints() and
+# Frame.nodes in map-marker space for projection and icon selection.
+NODE_LANDINGS = {
+    1000001: (-219.928, 139.609, -611.387),  # 狼嚎平原·星脉节点
+    1000002: (293.936, 147.316, -338.380),  # 倚风林地·星脉节点
+    1000003: (-384.584, 166.984, -60.704),  # 雾叶密林·星脉节点
+    1000004: (437.312, 107.282, -116.333),  # 缘岩山地·星脉节点
+    1000005: (-77.484, 131.880, 448.836),  # 迹影崖谷·星脉节点
+    1000011: (-346.629, 109.224, -343.574),  # 灰石遗迹·简易节点
+    1000012: (-32.157, 122.128, -583.670),  # 残迹深涧·简易节点
+    1000013: (90.590, 150.382, -330.061),  # 沐风小径·简易节点
+    1000014: (354.173, 180.972, 30.545),  # 风障山坞·简易节点
+    1000015: (123.735, 105.362, 524.267),  # 唤雷遗迹·简易节点
+    1000016: (-407.992, 107.504, 369.397),  # 帝那图姆·简易节点
+    1000017: (-49.986, 112.100, 740.503),  # 幽湾白陵·简易节点
+    1010001: (657.706, 207.027, 576.941),  # 贡多洛镇·简易节点
+    1010002: (426.967, 244.691, 1208.865),  # 融冬湖·星脉节点
+    1010003: (228.364, 249.054, 816.341),  # 弗利斯城·星脉节点
+    1010004: (86.499, 256.010, 316.843),  # 迷迹森林·星脉节点
+    1010005: (641.436, 246.547, 80.599),  # 终战之痕·星脉节点
+    1010006: (15.917, 244.670, 1226.101),  # 护林员之家·简易节点
+    1010007: (-39.025, 238.117, 630.145),  # 缤纷巡游团·简易节点
+    1010008: (-140.256, 251.104, 89.307),  # 花林幽境·简易节点
+    1010009: (915.665, 247.729, -112.819),  # 壬阳关·简易节点
+    1010010: (676.233, 291.457, 1097.106),  # 执言者祭坛·简易节点
+    1010011: (398.908, 244.667, 1454.007),  # 融冬飞瀑·简易节点
+    1010012: (365.349, 237.114, -151.777),  # 瀑布湖·简易节点
+    1010014: (-133.627, 329.080, 1075.329),  # 丰饶谷地·简易节点
+}
+
+
+def landing_node(node):
+    coords = NODE_LANDINGS.get(node.id)
+    if coords is None:
+        return node
+    x, y, z = coords
+    return replace(node, x=x, y=y, z=z)
+
+
 def transfer_nodes(world, live=None):
     """Combine all in-world pins, including bosses outside the current viewport."""
     nodes = waypoints()[world]
@@ -508,7 +547,7 @@ def transfer_nodes(world, live=None):
         if b.world == world:
             nodes[b.id] = Node(b.id, 0, *BOSS_LANDINGS[b.id], b.name)
     return {
-        i: n
+        i: landing_node(n)
         for i, n in nodes.items()
         if i not in BORDERS and (i not in BOSSES or BOSSES[i].world == world)
     }
@@ -517,7 +556,7 @@ def transfer_nodes(world, live=None):
 def nearest(spot, nodes, preview=False):
     return min(
         (n for n in nodes.values() if n.id not in BORDERS),
-        key=lambda n: (spot.dist(n), n.id),
+        key=lambda n: (spot.dist(landing_node(n)), n.id),
         default=None,
     )
 

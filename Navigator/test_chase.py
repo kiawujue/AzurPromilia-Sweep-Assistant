@@ -714,11 +714,41 @@ class ChaseTests(TestCase):
             loop=(rot.Step(rot.XIAOYU, "attack", count=2),),
         ))
 
-    def test_failed_locks_play_main_and_one_loop_then_request_transfer_if_idle(self):
+    def test_wrong_lock_before_battle_waits_for_scan_then_walks_and_opens(self):
+        self.failed_locks()
+        self.b.plan = replace(self.b.plan, end=rot.End("timer", 10))
+        self.f.foes[99] = (4500999, 5260, 0)
+        sleep = self.sim.sleep
+
+        def refresh(dt):
+            sleep(dt)
+            if sum(k == "middle" for k, _ in self.sim.released) == 2:
+                self.f.scanned = True
+
+        def wrong_lock(key):
+            if key == "middle":
+                self.f.locked = 99 if self.sim.down.count(key) == 1 else 0
+                self.f.scanned = False
+            if key == ord("E"):
+                self.assertEqual(self.f.locked, 0)
+                self.assertLessEqual(self.mob.z - self.f.z, 3)
+                self.f.in_battle = True
+            if key == "left":
+                self.f.groups[4500229] = (5260, "000", "L")
+
+        self.sim.sleep = refresh
+        self.sim.on_press = wrong_lock
+        self.b.run()
+        self.assertEqual(self.sim.down.count("middle"), 2)
+        self.assertTrue(self.b.entered)
+        self.assertTrue(self.b.cleared)
+        self.assertFalse(self.sim.held)
+
+    def test_failed_lock_approaches_then_plays_one_opening_if_idle(self):
         self.failed_locks()
         with self.assertRaisesRegex(combat.RetrySegment, "仍未进入战斗"):
             self.b.run()
-        self.assertEqual(self.sim.down.count("middle"), 3)
+        self.assertEqual(self.sim.down.count("middle"), 1)
         self.assertEqual(self.sim.down[-3:], [ord("E"), "left", "left"])
         self.assertLessEqual(self.mob.z - self.f.z, 3)
         self.assertFalse(self.sim.held)
@@ -739,7 +769,7 @@ class ChaseTests(TestCase):
         self.b.run()
         self.assertTrue(self.b.entered)
         self.assertTrue(self.b.cleared)
-        self.assertEqual(self.sim.down.count("middle"), 3)
+        self.assertEqual(self.sim.down.count("middle"), 1)
         self.assertEqual(self.sim.down.count("left"), 3)
         self.assertFalse(self.sim.held)
 
@@ -761,7 +791,7 @@ class ChaseTests(TestCase):
         self.b.run()
         self.assertTrue(self.b.entered)
         self.assertFalse(self.b.unlocked)
-        self.assertEqual(self.sim.down.count("middle"), 3)
+        self.assertEqual(self.sim.down.count("middle"), 1)
         self.assertFalse(self.sim.held)
 
     def test_no_unlocked_actions_against_replaced_target(self):
@@ -769,7 +799,7 @@ class ChaseTests(TestCase):
 
         def replace_owner(key):
             self.f.locked = 0
-            if self.sim.down.count("middle") == 3:
+            if self.sim.down.count("middle") == 1:
                 self.f.foes[94401] = (4500999, 5260, 0)
 
         self.sim.on_press = replace_owner
@@ -839,10 +869,9 @@ class ChaseTests(TestCase):
         self.assertTrue(self.b.need_approach)
         self.assertFalse(self.sim.held)
 
-    def test_site_recheck_preserves_walk_before_relock(self):
-        # Outside combat a wrong lock still needs the normal site recheck.
+    def test_wrong_lock_without_live_actor_rechecks_once_before_skipping(self):
         self.f.in_battle = False
-        self.check_wrong_lock_retries(3)
+        self.check_wrong_lock_retries(2)
 
     def test_disengaging_wrong_lock_leaves_without_retry(self):
         self.check_wrong_lock_retries(0)

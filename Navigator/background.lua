@@ -3,9 +3,9 @@ do
     local folder=__PROFILE__
     local name='KiboBackground'
     local b=rawget(_G,name)
-    if b and (b.folder~=folder or not b.physical) then b.dispose(); b=nil end
+    if b and (b.folder~=folder or not b.cameraReset) then b.dispose(); b=nil end
     if not b then
-        b={folder=folder,physical={}}
+        b={folder=folder,physical={},cameraReset=true}
         local file=S.IO.File
         local cmd,ack=folder..'bg.cmd',folder..'bg.ack'
         local input,keyboard,mouse,submitKeyboard,submitMouse
@@ -203,6 +203,23 @@ do
                 pointer.position=getMouse().position:ReadValue()
                 return
             end
+            if op=='recenter' then
+                -- Retire only our own idle pointer. Never replay a click,
+                -- disturb held keys, or move the desktop cursor.
+                assert(not b.drag and not b.buttons,'Mouse busy')
+                if b.pointer then
+                    input.InputSystem.RemoveDevice(b.pointer)
+                    b.pointer=nil
+                end
+                ms=getMouse()
+                ms:MakeCurrent()
+                b.pos=U.Vector2(U.Screen.width/2,U.Screen.height/2)
+                local state=mouse()
+                state.position=b.pos
+                submitMouse(ms,state)
+                b.untilTime=U.Time.realtimeSinceStartup+0.9
+                return
+            end
             assert(op=='buttons' or op=='point' or op=='turn' or op=='wheel','Bad operation')
             local keys,mask,dragging={},0,false
             for k in list:gmatch('[%w]+') do
@@ -238,8 +255,10 @@ do
                     state.delta=target-pos
                     pos=target
                 elseif op=='turn' then
+                    if input.Mouse.current~=ms then ms:MakeCurrent() end
                     state.delta=U.Vector2(x,-y)
-                    pos=ms.position:ReadValue()
+                    -- Do not leave the gameplay pointer over a map button.
+                    pos=mask==0 and U.Vector2(U.Screen.width/2,U.Screen.height/2) or ms.position:ReadValue()
                 elseif op=='wheel' then
                     state.scroll=U.Vector2(0,x)
                 end

@@ -7,7 +7,7 @@ from functools import lru_cache
 
 import boss_avoid
 from following import Path
-from model import BORDERS, BOSSES, Spot, alive, located, singles, transfer_nodes
+from model import BORDERS, BOSSES, Spot, alive, located, singles, transfer_nodes, landing_node
 from routes import Route
 
 TRANSFER_MARGIN = 25.0  # metres saved before interrupting continuous riding
@@ -95,6 +95,8 @@ def plan(
         return []
     pool = frame.nodes if preview_nodes is None else preview_nodes
     nodes = [n for n in pool.values() if n.id not in BORDERS]
+    if preview_nodes is None:
+        nodes = [landing_node(n) for n in nodes]
     if initial and not nodes:
         raise RuntimeError("扫荡首站需要传送，未找到传送点")
     # A virtual origin has no walking edge. The solver chooses its first
@@ -375,6 +377,10 @@ def member_ids(spot, pet):
     return {s.line for s in singles(spot) if s.pet == pet}
 
 
+def excluded_lines(spots, pet, ignored):
+    return {s.line for s in spots if (keys := member_ids(s, pet)) and keys <= ignored}
+
+
 def validate_drawing(path, spots, ignored):
     route = resolve(path, spots)
     if any(isinstance(stop, Spot) and stop.line in ignored for stop in route):
@@ -400,24 +406,57 @@ def load_user(file, spots, ignored, legacy=None, record_id=None):
 
 
 def decode_user(data, spots, ignored, *, raw=False):
-    """Never splice an incompatible leg out of a saved route."""
+    """Drop ignored stops and their incident legs from the active route only."""
     from routes import Point
 
+    def check_stations(lines):
+        if isinstance(data, dict) and ("stations" in data or data.get("schema") != 2):
+            saved = [row for row in data["stations"] if row[0] not in ignored]
+            if saved != coordinates(lines, spots):
+                raise ValueError("录制位置已改变")
+
     if isinstance(data, list) or "path" in data:
-        path = data if isinstance(data, list) else data["path"]
-        validate_drawing(path, spots, ignored)
-        if isinstance(data, dict) and data["stations"] != coordinates(path, spots):
-            raise ValueError("录制位置已改变")
+        original = data if isinstance(data, list) else data["path"]
+        if not isinstance(original, list) or len(original) > 400:
+            raise ValueError("路径无效或超过 400 个节点")
+        path, bends = [], []
+        for v in original:
+            if type(v) is not int:
+                if bends is not None:
+                    bends.append(v)
+            elif v in ignored:
+                bends = None
+            else:
+                if bends is not None:
+                    path.extend(bends)
+                path.append(v)
+                bends = []
+        if bends:
+            path.extend(bends)
+        check_stations(path)
+        if path or not original:
+            validate_drawing(path, spots, ignored)
         return path, {}, []
     if data["schema"] == 3:
-        # A shared default route freezes its visit order and transfer choices.
-        # Resolve anchors locally, without inventing recorded movement frames.
-        path, transfers = data["lines"], data["transfers"]
-        stops = validate_drawing(path, spots, ignored)
-        if not all(isinstance(s, Spot) for s in stops) or data["stations"] != coordinates(path, spots):
-            raise ValueError("导入路径的站点已变化")
-        if not isinstance(transfers, list) or len(transfers) != len(stops) or not transfers[0]:
+        lines, nodes_by_stop = data["lines"], data["transfers"]
+        if (not isinstance(lines, list) or not isinstance(nodes_by_stop, list)
+                or len(nodes_by_stop) != len(lines) or not nodes_by_stop or not nodes_by_stop[0]):
             raise ValueError("导入路径的传送安排不完整")
+        path, transfers = [], []
+        departure = None
+        for line, node in zip(lines, nodes_by_stop):
+            if node is not None:
+                departure = node
+            if line not in ignored:
+                path.append(line)
+                transfers.append(departure)
+                departure = None
+        check_stations(path)
+        if not path:
+            return [], {}, []
+        stops = validate_drawing(path, spots, ignored)
+        if not all(isinstance(s, Spot) for s in stops):
+            raise ValueError("导入路径的站点已变化")
         nodes = transfer_nodes(stops[0].world)
         tracks = {}
         origin = transfers[0]
@@ -439,6 +478,7 @@ def decode_user(data, spots, ignored, *, raw=False):
     tracks = {}
     transfers = []
     lookup = {s.line: s for s in spots}
+    bridges = set()
     for section in data["sections"]:
         lines = section["lines"]
         cuts = section["cuts"]
@@ -447,25 +487,35 @@ def decode_user(data, spots, ignored, *, raw=False):
         samples = [Point.read(p) for p in section["points"]]
         if not lines or len(cuts) != len(lines) + 1 or len(starts) != len(lines):
             raise ValueError("录制分段不完整")
+        previous = None
         for i, line in enumerate(lines):
+            if line in ignored:
+                continue
             s = lookup[line]
             start, end = starts[i], cuts[i + 1]
             if not 0 <= start < end < len(samples) or s.dist(samples[end]) > 12:
                 raise ValueError("录制终点偏离当前分布")
             track = Route(node, samples[start : end + 1])
             track.validate(s)
+            if i and lines[i - 1] in ignored:
+                # Do not fly the old recording back through the skipped stop.
+                start_point = tracks[previous].points[-1] if previous is not None else samples[0]
+                track = Route(node, [start_point, samples[end]])
+                bridges.add(line)
             path.append(line)
-            transfers.append(node if not i else None)
+            transfers.append(node if previous is None else None)
             tracks[line] = track
+            previous = line
+    check_stations(path)
+    if not path and ignored and data["sections"]:
+        return [], {}, []
     validate_drawing(path, spots, ignored)
-    if "stations" in data and data["stations"] != coordinates(path, spots):
-        raise ValueError("录制位置已改变")
-    if not raw and "edits" in data:
+    if not raw and ("edits" in data or bridges):
         shape = recording_shape([lookup[line] for line in path], tracks, transfers, data)
         if shape.error:
             raise ValueError(shape.error)
         for edge in shape.edges:
-            if shape.changed(edge):
+            if shape.changed(edge) or edge.knots[-1].line in bridges:
                 tracks[edge.knots[-1].line] = edge
     return path, tracks, transfers
 

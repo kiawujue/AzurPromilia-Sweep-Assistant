@@ -227,22 +227,23 @@ def schedule_geometry(chart):
         rows.append(f"L {int(bool(dashed)) + 2 * int(bool(mixed))}")
         rows.extend("P " + xyz(p) for p in points)
 
+    mixed = chart.shape.mixed_knots()
     draft = getattr(chart, "editing", False)
     if draft:
         rows.append("G draft")
-        colors = {edge.key: link.mixed for edge, link in zip(chart.shape.edges, chart.links)}
         for a, b, edge, j in chart.shape.lines():
             samples = edge.samples[j] if edge else chart.shape.wire_curve(j).samples[0]
-            segment((p for _, p in samples), a.warp or b.warp, colors[edge.key] if edge else chart.is_mixed)
+            segment((p for _, p in samples), a.warp or b.warp, a in mixed or b in mixed)
 
     starts = set()
     for i, link in enumerate(chart.links):
         stop = link.stop
         key = f"s{i}"
+        is_mixed = anchors[i + 1] in mixed
         rows.append(f"G {key}")
         if not draft:
             for points, dashed in chart.leg_parts[i]:
-                segment(points, dashed, link.mixed)
+                segment(points, dashed, is_mixed)
                 if dashed and points:
                     origin = xyz(points[0])
                     if origin not in starts:
@@ -251,7 +252,7 @@ def schedule_geometry(chart):
         number = chart.chest_numbers.get(i + 1, chart.visit_numbers.get(i, i + 1))
         label = point_label(stop.point, number)
         anchor = anchors[i + 1]
-        rows.append(f"M {key}:end {'P' if link.mixed else 'O'} {xyz(anchor)} {label}")
+        rows.append(f"M {key}:end {'P' if is_mixed else 'O'} {xyz(anchor)} {label}")
         targets.setdefault(str(getattr(stop.point, "line", stop.ident)), f"{key}:end")
     return "\n".join(rows), targets
 

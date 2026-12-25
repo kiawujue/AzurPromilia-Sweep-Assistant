@@ -65,6 +65,69 @@ class CaptureTests(TestCase):
         self.runner = c.Catcher(self.driver, self.options, Mock())
         self.runner.inputs = Mock()
 
+    def test_fifth_miss_repositions_by_height_and_distance(self):
+        frame = replace(self.f, mount=6, forward=(0, 0, 1))
+        for z, y, expected in [
+            (8, 4, {ord("W"), c.vk.VK_SPACE}),
+            (8, -4, {ord("W")}),
+            (8, 0, {ord("W")}),
+            (2, 1.5, {ord("S")}),
+            (0, 6, {c.vk.VK_SPACE}),
+            (0, -6, {c.vk.VK_CONTROL}),
+        ]:
+            with self.subTest(z=z, y=y):
+                target = replace(FIRST, z=z, y=y)
+                sample = replace(scan(target), active=False, aimed=0)
+                runner = c.Catcher(self.driver, self.options, Mock())
+                runner.riding = True
+                runner.steer_walk = Mock()
+                runner.misses[target.entity] = 4
+                self.assertFalse(runner.move_after_misses(frame, sample, target, 1, None))
+                runner.misses[target.entity] += 1
+                with patch.object(c.boss_avoid, "zones_for", return_value=()):
+                    self.assertTrue(runner.move_after_misses(frame, sample, target, 2, None))
+                runner.steer_walk.assert_called_once_with(expected)
+                self.assertTrue(runner.move_after_misses(frame, sample, target, 5, None))
+                self.assertFalse(runner.move_after_misses(frame, sample, target, 6, None))
+                self.assertNotIn(target.entity, runner.misses)
+
+    def test_mounted_reposition_stops_before_reaiming(self):
+        runner = self.runner
+        runner.riding = True
+        runner.steer_walk = Mock()
+        runner.stop_walk = Mock()
+        target = replace(FIRST, z=8, y=4)
+        runner.misses[target.entity] = 5
+        frame = replace(self.f, mount=6, forward=(0, 0, 1))
+        sample = replace(scan(target), active=False, aimed=0)
+        with patch.object(c.boss_avoid, "zones_for", return_value=()):
+            self.assertTrue(runner.move_after_misses(frame, sample, target, 0, None))
+            higher = replace(frame, y=3)
+            self.assertTrue(runner.move_after_misses(higher, sample, target, .3, None))
+            runner.steer_walk.assert_called_with({ord("W")})
+            closer = replace(higher, z=3)
+            runner.stop_walk.reset_mock()
+            self.assertTrue(runner.move_after_misses(closer, sample, target, .5, None))
+            runner.stop_walk.assert_called_once()
+            self.assertFalse(runner.move_after_misses(closer, sample, target, .6, None))
+
+    def test_miss_count_is_per_actor_and_late_hit_cancels_move(self):
+        target = replace(FIRST, z=8, y=4)
+        sample = scan(target)
+        self.runner.misses[SHINY.entity] = 3
+        for i in range(5):
+            self.runner.pending_throws[target.entity] = c.Throw(target, COMMON, i)
+            self.runner.reconcile(self.f, sample, i + .3, STOCK)
+            self.assertEqual(self.runner.misses[target.entity], i + 1)
+        self.runner.close_mode = Mock()
+        self.assertTrue(self.runner.move_after_misses(self.f, sample, target, 5, None))
+        self.runner.close_mode.assert_called_once()
+        late = scan(replace(target, busy=1))
+        self.runner.restore_late_results(self.f, late, 5.1)
+        self.runner.reconcile(self.f, late, 5.1, STOCK)
+        self.assertEqual(self.runner.misses, {SHINY.entity: 3})
+        self.assertFalse(self.runner.move_after_misses(self.f, late, target, 5.2, None))
+
     def test_bag_protocol_unknown_and_empty(self):
         for data, expected in [
             ("", {}),
@@ -82,6 +145,7 @@ class CaptureTests(TestCase):
         )
         row += "|94134,500206,0,4500170,5086,0,0,0,0,3,1,-.4,5,-1,-1,-1"
         s = c.decode(row)
+        self.assertEqual(c.decode(row + "|ENGAGED,94134").engaged, {FIRST.entity})
         result = c.decode(row + "|RESULT,958,1004")
         self.assertEqual(result.result, (958, 1004))
         self.assertFalse(result.aligned(FIRST, COMMON))
@@ -126,6 +190,32 @@ class CaptureTests(TestCase):
         self.runner.dismiss_result(f, unsafe)
         self.driver.click.assert_not_called()
 
+    def test_result_esc_after_failed_click_or_missing_hint(self):
+        f = replace(self.f, width=1920, height=1080, top_page="pageGetPet")
+        for hint in ((958, 1004), (0, 0)):
+            with self.subTest(hint=hint):
+                self.driver.reset_mock()
+                opened = replace(scan(), active=0, result=hint)
+                frames = [(f, replace(opened, ms=ms)) for ms in range(1100, 2800, 100)]
+                frames.append((replace(f, top_page="pageMainCity"), replace(opened, ms=2800, result=None)))
+                self.runner.sample = Mock(side_effect=frames)
+                self.runner.dismiss_result(f, opened)
+                self.driver.key.assert_called_once_with(c.vk.VK_ESCAPE)
+                self.assertEqual(self.driver.click.call_count, int(hint != (0, 0)))
+
+    def test_late_result_does_not_press_escape_over_another_page(self):
+        f = replace(self.f, top_page="pageGetPet")
+        opened = replace(scan(), active=0, result=(0, 0))
+        other = replace(f, top_page="pageMainCity")
+        self.runner.sample = Mock(side_effect=[
+            (f, replace(opened, ms=2100)),
+            (other, replace(opened, ms=2200)),
+            (other, replace(opened, ms=2300, result=None)),
+        ])
+        self.runner.dismiss_result(f, opened)
+        self.driver.key.assert_not_called()
+        self.driver.click.assert_not_called()
+
     def test_rank_excludes_rainbow_for_both_hybrids(self):
         stock = {key: 1 for key in r.NAMES}
         for k in (0, 1, 3, 4, 5):
@@ -148,6 +238,37 @@ class CaptureTests(TestCase):
         self.assertEqual(self.runner.select(self.f, scan(FIRST, rare, SHINY)), (SHINY, r.RAINBOW))
         with self.assertRaisesRegex(RuntimeError, "稀有度"):
             self.runner.select(self.f, scan(replace(FIRST, rarity=-1)))
+
+    def test_battle_roster_tracks_individuals_across_partial_scans(self):
+        other = replace(FIRST, obj=777, entity=12, z=19)
+        idle = replace(other, entity=13, slot=1, z=2)
+        runner = c.Catcher(self.driver, self.options, Mock(), monitor=True, reserved={777})
+        f = replace(self.f, attackers={other.entity}, locked=0)
+        runner.pending_throws[FIRST.entity] = c.Throw(FIRST, COMMON, 0)
+        sample = scan(FIRST, idle, other)
+        self.assertEqual(runner.select(f, sample)[0], other)
+        partial = replace(f, attackers=set(), scanned=False)
+        self.assertEqual(runner.select(partial, sample)[0], other)
+        self.assertIsNone(runner.select(partial, scan(idle, replace(other, obj=778)))[0])
+        self.assertEqual(runner.select(partial, replace(sample, engaged={other.entity}))[0], other)
+        self.assertIsNone(runner.select(replace(partial, in_battle=False), sample)[0])
+
+    def test_battle_throws_at_second_individual_before_first_result(self):
+        first = replace(FIRST, side=0, up=0)
+        other = replace(first, entity=2, obj=777, z=7)
+        runner = c.Catcher(self.driver, self.options, Mock(), monitor=True)
+        runner.inputs = Mock()
+        runner.guard_attack = Mock(return_value=False)
+        f = replace(self.f, attackers={first.entity, other.entity}, locked=0)
+        runner.sample = Mock(side_effect=[
+            (f, scan(first, other, aimed=actor.entity, ms=ms))
+            for actor, ms in [(first,1000), (first,1050), (other,1100), (other,1150)]
+        ])
+        runner.throw = Mock()
+        with patch.object(c, "time", Sim(f)), self.assertRaises(StopIteration):
+            runner.capture_all(c.rotation.DEFAULT)
+        self.assertEqual(runner.throw.call_count, 2)
+        self.assertEqual(set(runner.pending_throws), {first.entity, other.entity})
 
     def test_settings_roundtrip(self):
         with TemporaryDirectory() as d:

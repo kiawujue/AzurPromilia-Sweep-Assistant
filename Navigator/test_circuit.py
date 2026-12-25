@@ -111,8 +111,10 @@ class MapSweep(TestCase):
             self.assertEqual(travel.return_value.run.call_count, 2)
             travel.return_value.dismount.assert_not_called()
             self.assertEqual(travel.return_value.run.call_args.args[0].points[-1].x, last.x)
-            with self.assertRaises(ValueError):
-                sweep.load_user(lib.file, [first, last], {first.line}, record_id=key)
+            filtered, tracks, origins = sweep.load_user(lib.file, [first, last], {first.line}, record_id=key)
+            self.assertEqual(filtered, [last.line])
+            self.assertEqual(list(tracks), [last.line])
+            self.assertEqual(origins, [node.id])
 
     def test_invalid_paths(self):
         a, b = self.spots[:2]
@@ -158,9 +160,9 @@ class MapSweep(TestCase):
             saved = u.path_file.read_bytes()
             first = u.chart.spots[0]
             u.ignore_boxes[0].click()
-            self.assertFalse(u.use.isEnabled())
-            self.assertTrue(u.system.isChecked())
-            self.assertIn("重新录制", u.route_note.text())
+            self.assertTrue(u.use.isChecked())
+            self.assertEqual(u.path, [chosen[-1]])
+            self.assertEqual(u.places.item(u.chart.spots.index(first), 4).text(), "用户忽略")
             self.assertEqual(u.path_file.read_bytes(), saved)
             u.ignore_boxes[u.chart.spots.index(first)].click()
             self.assertTrue(u.use.isEnabled())
@@ -177,7 +179,8 @@ class MapSweep(TestCase):
             u.ignore_boxes[u.chart.spots.index(first)].click()
             self.assertTrue(u.use.isEnabled())
             u.switch_record(0)
-            self.assertFalse(u.use.isEnabled())
+            self.assertTrue(u.use.isEnabled())
+            self.assertEqual(u.path, [chosen[-1]])
             u.switch_record(1)
             self.assertTrue(u.use.isChecked())
             with patch("app.QInputDialog.getText", return_value=("高等级", True)):
@@ -274,6 +277,92 @@ class MapSweep(TestCase):
             self.assertEqual(rotation.required(e.plan()), [104001, 107001, 108001])
             self.assertFalse(rotation.blocker(f, e.plan()))
             e.close()
+            q.processEvents()
+
+    def test_task_map_click_uses_catalogue_identity_and_manual_ignore(self):
+        from PySide6.QtCore import Qt, QTimer
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QMessageBox
+        from scaled_window import ScaledWindow
+        import route_book as book
+        import tasks
+
+        q = QApplication.instance() or QApplication([])
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(sweep, "drawing", side_effect=lambda w, p, v: Path(tmp) / f"{w}-{p}-{v}.json"),
+            patch.object(app, "read", return_value=self.f),
+            patch.object(app, "game_pid", return_value=1),
+        ):
+            u = app.App()
+            window = ScaledWindow(u)
+            window.setAttribute(Qt.WA_DontShowOnScreen)
+            window.resize(1221, 731)
+            window.show()
+            u.timer.stop()
+            u.switch_page(2)
+            t, view = u.tasks, u.overview
+            t.new_button.click()
+            chart = view.chart
+
+            def click_point(pos, action):
+                observed = []
+
+                def answer():
+                    box = q.activeModalWidget()
+                    if isinstance(box, QMessageBox):
+                        buttons = {b.text(): b for b in box.buttons()}
+                        observed.append((box.parentWidget() is window, box.graphicsProxyWidget(),
+                                         bool(box.text() and box.informativeText()), set(buttons)))
+                        if action in buttons:
+                            buttons[action].click()
+                        else:
+                            box.reject()
+
+                with patch.object(QMessageBox, "exec", side_effect=AssertionError("point opened a dialog")):
+                    QTest.mouseClick(chart, Qt.LeftButton, pos=pos)
+                self.assertFalse(view.ignore_button.isHidden())
+                QTimer.singleShot(30, answer)
+                QTest.mouseClick(view.ignore_button, Qt.LeftButton)
+                self.assertEqual(observed, [(True, None, True, {"确认忽略", "取消"})])
+                u.timer.stop()
+
+            original = u.world, u.mode, u.pet
+            for mode in (book.NAME, book.FAMILY):
+                pet = next(p for p, e in u.book[101, mode].items() if len(e.legs) > 1)
+                t.items = [[101, mode, pet, None]]
+                t.mixed.setChecked(mode == book.FAMILY)
+                view.choose(101)
+                chart.grab()
+                stop = chart.labels[chart.spots[0].line]
+                point = stop.point
+                chart.center_position(point.x, point.z, 16)
+                chart.grab()
+                pos = next(p for p, i in chart.hover if i == 0).toPoint()
+                t.sidebar.setCurrentWidget(t.left)
+                chart.picked.emit(0)
+                self.assertTrue(view.ignore_button.isHidden())
+                t.edit_task()
+                view.delay.stop()
+                chart.grab()
+                click_point(pos, "取消")
+                self.assertIn(point.line, tasks.resolve_task(u, t.items[0])["sweep"])
+                chart.grab()
+                click_point(pos, "确认忽略")
+                self.assertNotIn(point.line, tasks.resolve_task(u, t.items[0])["sweep"])
+                self.assertNotIn(point.line, [s.point.line for s in chart.labels.values()])
+                self.assertEqual((u.world, u.mode, u.pet), original)
+                path = book.ignore_file(101, mode, pet)
+                self.assertTrue(sweep.member_ids(point, stop.data) <= book.read_ignored(
+                    path.with_name("manual-" + path.name)))
+                if mode == book.FAMILY:
+                    for plan in tasks.capture_routes(u, 101, t.items):
+                        if point.line in plan["sweep"]:
+                            self.assertIn(point.line, plan["ignored_stops"])
+                u.update_ignored((101, mode, pet), [point], False)
+                self.assertIn(point.line, tasks.resolve_task(u, t.items[0])["sweep"])
+            t.load(-1)
+            window.close()
             q.processEvents()
 
     def test_ignore_replans_persists_and_restores(self):

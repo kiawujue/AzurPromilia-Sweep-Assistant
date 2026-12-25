@@ -37,7 +37,7 @@ class RouteCaptureTests(TestCase):
         self.enterContext(patch.object(catching.CatchFeed, "start", side_effect=AssertionError()))
         self.f = replace(field(), mount=6, forward=(0, 0, 1))
         self.driver = Mock(spot=SPOT, deadline=180)
-        self.mover = Mock(d=self.driver)
+        self.mover = Mock(d=self.driver, transit=False)
         self.completed = set()
         self.check = tracker.RouteCapture(Policy(), self.completed)
 
@@ -167,6 +167,16 @@ class RouteCaptureTests(TestCase):
                 [XYZ(0, 0, 24), XYZ(0, 0, 0)],
             )
             self.assertIs(self.driver.spot, SPOT)
+
+    def test_sweep_resumes_on_line_without_visiting_checkpoint(self):
+        with patch.object(tracker, "Catcher") as factory, patch.object(tracker, "wait_landing"):
+            catcher = factory.return_value.__enter__.return_value
+            self.simulate_detour(catcher)
+            self.mover.transit = True
+            catcher.run.side_effect = lambda plan: catcher.specials.clear() or True
+            self.assertIs(self.check(self.mover, self.f), self.driver.wait.return_value)
+            self.check.move.assert_called_once()
+            self.assertIs(self.mover.resume_nearest, True)
 
     def test_return_after_capture_deals_with_attackers_before_rejoining(self):
         with patch.object(tracker, "Catcher") as factory, patch.object(tracker, "wait_landing"):

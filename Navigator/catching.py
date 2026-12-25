@@ -30,10 +30,10 @@ MATCH_RANGE = 7.0
 RETURN_RANGE = 9.0
 RETURN_STOP = 6.0
 RETURN_JUMPS = 2
-MISSES_BEFORE_MOVE = 3
+MISSES_BEFORE_MOVE = 5
 MISS_RETRY_SECONDS = 0.25
 BACKOFF_RANGE = 5.0
-UNDERFOOT_RANGE = 2.5
+CLOSE_RANGE = 4.0
 AIM_INTERVAL = 0.055
 CENTER_RADIUS = 0.008  # Fraction of screen height, about 9 px at 1080p.
 ASSIST_CONFIRM_MS = 120
@@ -200,6 +200,7 @@ class Scan:
     reject: int = 0
     result: tuple[int, int] | None = None
     cooldown: float | None = None
+    engaged: frozenset[int] = frozenset()
 
     def on_target(self, target):
         return bool(self.active and self.aimed == target.entity and not target.busy
@@ -255,10 +256,14 @@ def decode(line):
     if cards.keys() != rules.NAMES.keys() or min(cards.values()) < 0:
         raise ValueError("背包数据不完整")
     mobs = {}
+    engaged = set()
     result = None
     cooldown = None
     for row in rows:
         fields = row.split(",")
+        if fields[0] == "ENGAGED" and len(fields) == 2:
+            engaged.add(int(fields[1]))
+            continue
         if fields[0] == "COOLDOWN" and len(fields) == 2:
             cooldown = float(fields[1])
             continue
@@ -279,6 +284,7 @@ def decode(line):
         int(reject),
         result,
         cooldown,
+        frozenset(engaged.intersection(mobs)),
     )
 
 
@@ -419,7 +425,7 @@ def nearby_special(spot, m, f, completed):
 
 
 def choose(spot, options, s, f, tracked, completed=(), *, pending=(), preferred=0,
-           deferred=(), reserved=(), battlefield=False):
+           deferred=(), reserved=(), combatants=(), retries=(), adjusting=()):
     current = s.targets.get(preferred)
     if current and f.in_battle and not current.boss(f.world) and current.distance(f) > CATCH_RANGE:
         preferred = 0
@@ -427,10 +433,8 @@ def choose(spot, options, s, f, tracked, completed=(), *, pending=(), preferred=
     for m in s.targets.values():
         # Seeing a distant spawn in the reader does not make it a combatant.
         in_range = m.distance(f) <= CATCH_RANGE or s.on_target(m)
-        nearby = battlefield and not m.boss(f.world) and (
-            in_range or m.entity in f.attackers or m.entity == f.locked
-        )
-        if m.entity in pending or (m.obj in reserved and not nearby):
+        engaged = m.entity in combatants and not m.boss(f.world)
+        if m.entity in pending or (m.obj in reserved and not engaged):
             continue
         # A completed catch may briefly reappear as a despawning actor. Only
         # suppress that exact entity while its matching group slot stays empty.
@@ -443,7 +447,7 @@ def choose(spot, options, s, f, tracked, completed=(), *, pending=(), preferred=
         if rule is rules.SPECIAL:
             if not nearby_special(spot, m, f, completed):
                 continue
-        elif not nearby and (spot is None or not matches(spot, m)):
+        elif not engaged and (spot is None or not matches(spot, m)):
             continue
         if rarity not in range(len(model.RARITIES)):
             if any(p == family for p, _ in options):
@@ -451,7 +455,7 @@ def choose(spot, options, s, f, tracked, completed=(), *, pending=(), preferred=
             continue
         if not rule:
             continue
-        if pending and not in_range and rule is not rules.SPECIAL:
+        if pending and not in_range and not engaged and rule is not rules.SPECIAL:
             continue
         if isinstance(options, rules.StationRules) and not rule.requires_rainbow(rarity):
             card = options.card_for_actor(m.pet, s.stock)
@@ -465,6 +469,8 @@ def choose(spot, options, s, f, tracked, completed=(), *, pending=(), preferred=
             not card,
             m.needs_damage(f.world),
             m.entity in deferred,
+            m.entity not in adjusting,
+            m.entity in retries and bool(f.in_battle),
             not rule.requires_rainbow(rarity),
             rarity == 0,
             not in_range,
@@ -491,7 +497,7 @@ class Catcher:
         self.retry_shots = {}
         self.reaim = set()
         self.misses = {}
-        self.backoff = {}
+        self.adjustments = {}
         self.receipts = []
         self.station = None if transit else driver.spot
         # Navigation may split a station into several approaches. Combat can
@@ -516,8 +522,9 @@ class Catcher:
         self.sweep_capture = monitor and not transit
         self.can_ride = False
         self.riding = False
-        self.battlefield = False
+        self.combatants = {}
         self.global_capture = rules.SPECIAL in options.values()
+        self.monitor_ordinary = self.sweep_capture and any(rule is not rules.SPECIAL for rule in options.values())
         self.specials = {}
         self.opened = False
         self.watch = None
@@ -621,8 +628,18 @@ class Catcher:
                 time.sleep(0.015)
 
     def select(self, f, s, preferred=0, deferred=()):
-        if self.sweep_capture and f.in_battle and not self.riding:
-            self.battlefield = True
+        if (not self.sweep_capture or isinstance(self.options, rules.StationRules)
+                or f.in_battle is False):
+            self.combatants.clear()
+        elif f.in_battle:
+            # A lock or attack may disappear between casts. Remember individuals
+            # through those gaps, never a whole species, spawn group or slot.
+            for m in s.targets.values():
+                identity = (m.pet, m.obj, m.group, m.slot)
+                if m.entity in f.attackers or m.entity in s.engaged or m.entity == f.locked:
+                    self.combatants[m.entity] = identity
+                elif self.combatants.get(m.entity) != identity:
+                    self.combatants.pop(m.entity, None)
         scope = self.station
         if self.siblings:
             # Leave distant, idle members to their own approach. Include
@@ -638,7 +655,7 @@ class Catcher:
         return choose(
             scope, self.options, s, f, self.tracked, self.completed,
             pending=self.pending_throws, preferred=preferred, deferred=deferred, reserved=self.reserved,
-            battlefield=self.battlefield,
+            combatants=self.combatants, retries=self.retry_shots, adjusting=self.adjustments,
         )
 
     def remember_specials(self, f, s):
@@ -757,23 +774,30 @@ class Catcher:
         return True
 
     def dismiss_result(self, f, s):
-        """Only the bottom-centre blank-area hint, never the pet action row."""
+        """Try the blank-area hint, then one Esc only on a confirmed acquisition page."""
         self.inputs.clear()
         end = time.monotonic() + 4
         previous = None
-        clicked = False
+        clicked = escaped = False
+        retry_ms = s.ms + 1200
         while s.result is not None:
             if time.monotonic() >= end:
                 raise RuntimeError("未确认捕捉结算页关闭，已暂停战斗")
             x, y = s.result
             safe = 0.45 * f.width < x < 0.55 * f.width and 0.9 * f.height < y < 0.98 * f.height
-            if safe and not clicked:
-                if previous and previous[0] == s.result and 0 < s.ms - previous[1] <= 180:
-                    self.driver.click(f, s.result)
-                    clicked = True
-                previous = s.result, s.ms
-            elif not safe:
-                previous = None
+            fresh = previous is not None and 0 < s.ms - previous.ms <= 180
+            # RESULT comes from the capture reader. Cross-check the independent
+            # top page before sending Esc so a late result cannot open the menu.
+            if (not escaped and fresh and s.ms >= retry_ms and f.top_page == "pageGetPet"):
+                self.log("捕捉结算页仍未关闭，按 Esc 关闭")
+                self.driver.key(vk.VK_ESCAPE)
+                escaped = True
+            elif (not clicked and not escaped and safe and fresh and previous.result == s.result
+                  and f.top_page in ("", "pageGetPet")):
+                self.driver.click(f, s.result)
+                clicked = True
+                retry_ms = s.ms + 1000
+            previous = s
             self.driver.pause(0.065)
             f, s = self.sample()
         self.log("已确认捕捉结算页关闭，重新核对本站目标")
@@ -805,14 +829,16 @@ class Catcher:
             ):
                 continue
             obj, group, index = f.foes.get(entity, (0, 0, -1))
-            if obj in self.reserved:
+            engaged = (self.sweep_capture and f.in_battle and not isinstance(self.options, rules.StationRules)
+                       and (entity in f.attackers or entity == f.locked))
+            if obj in self.reserved and not engaged:
                 continue
             if (entity, obj, group, index) in self.completed and cleared_slot(f, obj, group, index):
                 continue
             if boss_spawn(f.world, obj, group, mob.pet):
                 if (obj, group, index) not in self.sites:
                     continue
-            elif not self.global_capture and not (
+            elif not engaged and not self.global_capture and not (
                 belongs_here(self.station, mob, obj, group, index)
                 or (obj, group, index) in self.siblings
             ):
@@ -873,7 +899,7 @@ class Catcher:
             )
             # Start detailed sampling before the first attack. The ordinary
             # monster scan only runs on a subset of navigation frames.
-            if not self.needs_feed(f) and not (self.sweep_capture and f.mount == 0):
+            if not self.needs_feed(f) and not (self.monitor_ordinary and f.mount == 0):
                 return False
             self.start_feed()
         while True:
@@ -902,7 +928,7 @@ class Catcher:
 
     def check_battle(self, f):
         if self.monitor:
-            if (self.sweep_capture and f.in_battle) or (f.scanned and self.needs_feed(f)):
+            if (self.monitor_ordinary and f.in_battle) or (f.scanned and self.needs_feed(f)):
                 raise CapturePending()
             return
         f, s = self.battle_scan(f)
@@ -1032,7 +1058,7 @@ class Catcher:
         if self.walk_keys:
             self.steer_walk(set())
 
-    def walk(self, f, goal, distance, exempt=None, *, returning=False, jump=False):
+    def walk(self, f, goal, distance, exempt=None, *, returning=False, jump=False, lift=False):
         # Keep unchanged directions down while the capture loop polls for attacks.
         now = time.monotonic()
         if self.boss_station and (
@@ -1069,7 +1095,7 @@ class Catcher:
             raise RetrySegment(f"捕捉步行路线受 BOSS 区域阻挡 · {exc}") from exc
         keys = toward(f, waypoint)
         # Keep a 5 degree margin around the 22.5 degree sector boundary.
-        if self.walk_keys and keys != self.walk_keys and len(path) == 2:
+        if self.walk_keys and keys != self.walk_keys and len(path) == 2 and vk.VK_SPACE not in self.walk_keys:
             right = int(ord("D") in self.walk_keys) - int(ord("A") in self.walk_keys)
             forward = int(ord("W") in self.walk_keys) - int(ord("S") in self.walk_keys)
             delta = math.remainder(heading(f, waypoint) - math.atan2(right, forward), math.tau)
@@ -1077,7 +1103,7 @@ class Catcher:
                 keys = self.walk_keys
         if self.riding:
             # Space is the mount lift control, not a walking obstacle jump.
-            self.steer_walk(keys)
+            self.steer_walk(keys | {vk.VK_SPACE} if lift and f.mounted else keys)
             return
         stalled = jump if returning else self.walk_watch.check(f, time.monotonic(), True, chasing=True)
         if stalled and self.boss_station:
@@ -1134,45 +1160,69 @@ class Catcher:
             self.stop_walk()
 
     def move_after_misses(self, f, s, m, now, exempt):
-        """Back away on fresh scans without firing during movement."""
+        """Reposition between throws using fresh samples for this individual."""
         entity = m.entity
         if self.misses.get(entity, 0) < MISSES_BEFORE_MOVE:
             return False
-        # Other actors can spend several seconds in capture animations.
-        # Their results must not block a retry on this actor.
         if entity in self.pending_throws or s.held:
             self.stop_walk()
             return True
-        dx, dz = f.x - m.x, f.z - m.z
-        gap = math.hypot(dx, dz)
-        if entity not in self.backoff:
-            if gap >= UNDERFOOT_RANGE:
-                self.misses.pop(entity, None)
-                return False
-            self.log(f"调整投卡位置 · #{entity} 连续 {self.misses[entity]} 次未确认命中"
-                     f" · 水平距离 {gap:.1f} 米，拉开距离后重新瞄准")
-            self.walk_watch = WalkWatch()
-            self.backoff[entity] = (BACKOFF_RANGE, now + 3)
-        desired, deadline = self.backoff[entity]
         if s.active:
             self.stop_walk()
             self.close_mode()
             self.next_mode = time.monotonic() + 0.32
             return True
-        if gap >= desired - 0.3 or now >= deadline:
+        dx, dz = f.x - m.x, f.z - m.z
+        gap = math.hypot(dx, dz)
+        dy = m.y - f.y
+        if entity not in self.adjustments:
+            away = m.distance(f) < CLOSE_RANGE
+            desired = BACKOFF_RANGE if away else max(3.0, gap - 3.0)
+            rise = not away and self.riding and f.mounted and dy > 1
+            ceiling = min(m.y, f.y + 3) if rise else None
+            action = "拉开距离" if away else "上升靠近" if rise else "靠近目标"
+            self.log(f"调整投卡位置 · #{entity} 连续 {self.misses[entity]} 次未确认命中"
+                     f" · 水平距离 {gap:.1f} 米 · 高差 {dy:+.1f} 米 · {action}")
             self.stop_walk()
-            if gap < UNDERFOOT_RANGE:
-                raise RetrySegment(f"目标 #{entity} 仍在脚下，无法拉开投卡距离")
+            self.walk_watch = WalkWatch()
+            self.adjustments[entity] = (away, desired, ceiling, now + 2.5)
+        away, desired, ceiling, deadline = self.adjustments[entity]
+        lift = (ceiling is not None and self.riding and f.mounted
+                and f.y < ceiling - 0.5 and dy > 0.8)
+        reached = gap >= desired - 0.3 if away else gap <= desired + 0.3
+        # Only descend when already horizontally over the target.
+        descend = (not away and reached and self.riding and f.mounted
+                   and dy < -3 and gap < 3 and not f.mount_floor)
+        if now >= deadline or (reached and not lift and not descend):
+            self.stop_walk()
             self.log(f"调整投卡位置 · #{entity} 当前水平距离 {gap:.1f} 米，重新瞄准")
             self.misses.pop(entity, None)
-            self.backoff.pop(entity, None)
+            self.adjustments.pop(entity, None)
             self.walk_watch = WalkWatch()
+            return True
+        if reached:
+            self.steer_walk({vk.VK_SPACE if lift else vk.VK_CONTROL})
             return True
         if not f.forward or math.hypot(f.forward[0], f.forward[2]) < 0.1:
             # Looking straight down at a target leaves no reliable walking yaw.
             self.stop_walk()
             self.inputs.turn(0, -120)
             self.driver.pause(0.08)
+            return True
+        if not away:
+            step = gap - desired
+            if not self.boss_station and self.anchor:
+                # Stay inside the station leash even when the target is roaming.
+                radius = max(RETURN_RANGE - 0.5, math.hypot(f.x - self.anchor.x, f.z - self.anchor.z))
+                while step > 0.25:
+                    end = XYZ(f.x - dx * step / gap, f.y, f.z - dz * step / gap)
+                    if end.flat(self.anchor) <= radius:
+                        break
+                    step *= 0.5
+            if step > 0.25:
+                self.walk(f, m, step, exempt, lift=lift)
+            else:
+                self.steer_walk({vk.VK_SPACE} if lift else set())
             return True
         if gap < 0.25:
             dx, dz = -f.forward[0], -f.forward[2]
@@ -1231,7 +1281,7 @@ class Catcher:
                 shot.busy_at = now
                 shot.free_ms = None
                 self.misses.pop(entity, None)
-                self.backoff.pop(entity, None)
+                self.adjustments.pop(entity, None)
                 continue
             if not m:
                 shot.free_ms = None
@@ -1256,7 +1306,7 @@ class Catcher:
                 self.tracked.pop(entity, None)
                 self.reaim.discard(entity)
                 self.misses.pop(entity, None)
-                self.backoff.pop(entity, None)
+                self.adjustments.pop(entity, None)
                 self.specials.pop(entity, None)
                 self.completed.add((entity, original.obj, original.group, original.slot))
                 if self.sweep_progress:
@@ -1419,7 +1469,7 @@ class Catcher:
             if not self.can_ride:
                 raise RuntimeError("未确认全站可骑乘捕捉")
             self.riding = True
-            self.battlefield = False
+            self.combatants.clear()
             self.log("全站均为捕捉目标 · 保持骑乘，不格挡、不闪避")
         elif not self.pending():
             return False
@@ -1434,7 +1484,6 @@ class Catcher:
             self.watch = None
             self.riding = self.can_ride = False
         self.close_mode()
-        self.battlefield = False
         return True
 
     def capture_all(self, plan=None):
@@ -1586,7 +1635,11 @@ class Catcher:
                     self.log(f"同站分散成员 · #{m.entity} 优先捕捉")
             if m:
                 previous_anchor = self.anchor
-                if self.transit or (self.options.get(m.key) is rules.SPECIAL
+                if (m.entity in self.combatants and not self.boss_station and not m.boss(f.world)
+                        and not matches(self.encounter, m)):
+                    # An engaged neighbour may be outside the station's leash.
+                    self.anchor = anchors.setdefault(m.entity, XYZ(m.x, m.y, m.z))
+                elif self.transit or (self.options.get(m.key) is rules.SPECIAL
                                     and not matches(self.encounter, m)):
                     # Freeze a field encounter's first position, never chase a moving anchor.
                     group = (m.obj, m.group) if m.obj else m.entity
@@ -1606,7 +1659,10 @@ class Catcher:
                     self.returning = False
             if not self.boss_station and self.anchor and m:
                 offset = math.hypot(f.x - self.anchor.x, f.z - self.anchor.z)
-                if s.on_target(m) or m.busy or s.held or not card:
+                if self.misses.get(m.entity, 0) >= MISSES_BEFORE_MOVE:
+                    self.returning = False
+                elif (s.on_target(m) or m.busy or s.held or not card
+                        or ((self.riding or m.entity in self.combatants) and m.distance(f) <= CATCH_RANGE)):
                     self.stop_walk()
                     self.returning = False
                 elif self.return_to_anchor(f, s, now, exempt):
@@ -1636,7 +1692,7 @@ class Catcher:
                     if not live and cleared_slot(f, original.obj, original.group, original.slot):
                         self.log(f"捕捉目标 #{entity} 已离场 · 槽位已清空")
                     elif (live and self.sweep_capture and not matches(self.encounter, live)
-                          and live.distance(f) > CATCH_RANGE and live.entity not in f.attackers
+                          and live.distance(f) > CATCH_RANGE and live.entity not in self.combatants
                           and f.locked != entity and not live.rarity):
                         self.log(f"捕捉目标 #{entity} 已离开投卡范围 · 不追往其他点位")
                     else:

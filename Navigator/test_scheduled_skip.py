@@ -30,6 +30,7 @@ class ScheduledRoutes(TestCase):
             )
         )
         self.enterContext(patch("tracker.catch_rules.load", return_value=[]))
+        self.real_fight = tracker.fight_site
         self.fight = self.enterContext(patch("tracker.fight_site", return_value=True))
         self.travel = self.enterContext(patch("tracker.Travel")).return_value
         self.travel.run.side_effect = lambda *args: self.visits.append(self.driver.spot.line)
@@ -132,6 +133,52 @@ class ScheduledRoutes(TestCase):
         )
         self.assertEqual(self.fight.call_count, 3)
         self.assertEqual([c.args[2] for c in self.driver.transfer.call_args_list], [1000015] * 2)
+
+    def test_navigation_recovery_keeps_all_completed_system_approaches(self):
+        self.nodes = [1000004, None, None, None]
+        for index in range(4):
+            self.spawn(index)
+        self.driver.prepare_segment_retry.return_value = self.frame
+
+        def move(*args):
+            self.visits.append(self.driver.spot.line)
+            if len(self.visits) == 4:
+                raise tracker.RetrySegment("航线受阻")
+
+        self.travel.run.side_effect = move
+        self.sweep(system=True)
+        self.assertEqual(self.visits, self.lines * 2)
+        self.assertEqual(self.fight.call_count, 4)
+        self.assertEqual(self.driver.transfer.call_count, 2)
+
+    def test_empty_middle_mixed_station_keeps_its_transit_leg(self):
+        from contextlib import ExitStack
+
+        self.nodes = [1000004, None, None, None]
+        for i in (0, 2, 3):
+            self.spawn(i)
+        self.driver.prepare_opener.return_value = self.frame
+        self.driver.mixed = tracker.MixedSweep(
+            {"radius": 10, "round": [1, 1], "stops": [], "avoid": False},
+            self.enterContext(ExitStack()),
+        )
+        self.sweep(system=True)
+        self.assertEqual(self.visits, self.lines)
+        self.assertEqual(self.fight.call_count, 3)
+        self.driver.transfer.assert_called_once()
+
+    def test_failed_opening_continues_without_transfer_or_clear_credit(self):
+        self.spawn(0)
+        self.spawn(1)
+        self.driver.prepare_opener.return_value = self.frame
+        self.fight.side_effect = self.real_fight
+        with patch("tracker.Battle") as battle, patch("tracker.remaining", return_value=0):
+            battle.return_value.run.side_effect = [tracker.OpeningFailed("未开战"), None]
+            self.sweep(system=True)
+        self.assertEqual(self.visits, self.lines[:2])
+        self.driver.transfer.assert_called_once()
+        self.driver.prepare_segment_retry.assert_not_called()
+        self.assertIn("已清理 1 处", self.driver.finish_summary)
 
     def test_blocked_route_replay_is_bounded_and_cancellation_wins(self):
         self.spawn(3)

@@ -195,11 +195,58 @@ def unpack_task(host, doc, names):
     return task, additions
 
 
+def active_paths(host, items, edits, pins):
+    """Exclude ignored stations without deleting geometry needed after recovery."""
+    if not edits and not pins:
+        return edits, pins
+    hidden, visible = set(), set()
+    for world, mode, pet, _ in items:
+        if mode in TITLES:
+            continue
+        entry = host.book[world, mode][pet]
+        form = None if mode == book.FAMILY else pet
+        excluded = sweep.excluded_lines(entry.spots, form, entry.ignored)
+        for spot in entry.spots:
+            (hidden if spot.line in excluded else visible).add(f"{world}:k{spot.line}")
+    hidden -= visible
+    if not hidden:
+        return edits, pins
+
+    def affected(key):
+        world, primary, ends = key.split(":")
+        return any(f"{world}:{tag}" in hidden for tag in (primary, *ends.split(">")))
+
+    lost = {key for key in edits if affected(key)}
+    for key, value in edits.items():
+        source = task_paths.source_of(value)
+        if isinstance(source, str) and affected(source):
+            lost.add(key)
+    lost = task_paths.related(edits, lost)
+    current = {key: value for key, value in edits.items() if key not in lost}
+    kept = {base: batches for base, batches in pins.items() if base not in hidden
+            and not any(base[:4] + tag in hidden for _, tags in batches for tag in tags)}
+    return current, kept
+
+
 def all_ignored(app, item):
-    w, mode, pet, _ = item
+    w, mode, pet, key = item
     entry = app.book[w, mode][pet]
+    if not entry.ignored:
+        return False
     form = None if mode == book.FAMILY else pet
-    return bool(entry.spots) and all(sweep.member_ids(s, form) <= entry.ignored for s in entry.spots)
+    excluded = sweep.excluded_lines(entry.spots, form, entry.ignored)
+    if key is not None and excluded:
+        record = library(w, mode, pet).records.get(key)
+        if record:
+            data = record["data"]
+            if isinstance(data, list) or "path" in data:
+                lines = [x for x in (data if isinstance(data, list) else data["path"]) if type(x) is int]
+            elif data.get("schema") == 2:
+                lines = [line for section in data["sections"] for line in section["lines"]]
+            else:
+                lines = data.get("lines", [])
+            return bool(lines) and set(lines) <= excluded
+    return bool(entry.spots) and all(s.line in excluded for s in entry.spots)
 
 
 def resolve_task(app, item, *, mixed=False):
@@ -214,16 +261,12 @@ def resolve_task(app, item, *, mixed=False):
         transfers = [leg.node for leg in legs]
         tracks = {}
     else:
-        excluded = {
-            s.line
-            for s in entry.spots
-            if sweep.member_ids(s, None if m == book.FAMILY else p) <= entry.ignored
-        }
+        excluded = sweep.excluded_lines(entry.spots, None if m == book.FAMILY else p, entry.ignored)
         lib = library(w, m, p)
         if key not in lib.records:
             raise ValueError("用户路径已删除，请在该项重新选择路径")
         path, tracks, transfers = sweep.decode_user(
-            lib.records[key]["data"], entry.spots, excluded - book.read_ignored(book.invalid_file(w))
+            lib.records[key]["data"], entry.spots, excluded
         )
     if not path:
         if any(policy.blocked(s) for s in entry.spots):
@@ -269,6 +312,13 @@ def capture_routes(host, world, items, *, mixed=False):
     """Freeze existing paths only. The worker chooses live stations after loading the map."""
     routes = []
     seen = set()
+    # Special capture can reach a family via a fallback name route. Keep
+    # ignored stations out of that fallback as well as the family plan.
+    hidden = {
+        (family, spot.object_id)
+        for family, entry in host.book[world, book.FAMILY].items() if entry.ignored
+        for spot in entry.spots if sweep.member_ids(spot, None) <= entry.ignored
+    }
 
     def add(item):
         key = tuple(item)
@@ -282,6 +332,14 @@ def capture_routes(host, world, items, *, mixed=False):
                 plan["ignored_stops"] = [
                     s.line for s in entry.spots if sweep.member_ids(s, form) <= entry.ignored
                 ]
+            if hidden and not plan["family"]:
+                ignored = set(plan.get("ignored_stops", ()))
+                for line in plan["sweep"]:
+                    spot = target(line, host.catalog)
+                    if (spot.chain[-1], spot.object_id) in hidden:
+                        ignored.add(line)
+                if ignored:
+                    plan["ignored_stops"] = sorted(ignored)
             routes.append(plan)
 
     for item in items:
@@ -1359,7 +1417,7 @@ class Tasks(QWidget):
         for world in WORLDS:
             groups, _ = schedule(self.host, items, world, mixed=True)
             pins = None if auto else self.pins
-            result.update((link.key, link.mixed) for link in task_paths.layout(groups, radius, pins, snapshot, single=True, nodes=self.host.pools[world]))
+            result.update((link.key, link.mixed) for link in task_paths.layout(groups, radius, pins, snapshot, single=True, nodes=self.host.pools[world], edits=self.path_edits))
         return result
 
     def orphans(self, previous, items):
@@ -1638,16 +1696,17 @@ class Tasks(QWidget):
 
     def mixed_plan(self, current=()):
         """Only later items in this round may interrupt the current task."""
+        edits, pins = active_paths(self.host, self.items, self.path_edits, self.pins)
         plan = {
             "precision": {},
             "radius": self.radius.value(),
-            "edits": self.path_edits,
-            "pins": dict(self.pins),
+            "edits": edits,
+            "pins": dict(pins),
             "round": [self.task_started, self.round],
             "avoid": self.host.boss_settings.avoid,
             "stops": [],
         }
-        if self.path_edits or current:
+        if edits or current:
             from route_overview import schedule
 
             plan["approaches"] = {}
@@ -1656,15 +1715,15 @@ class Tasks(QWidget):
                     continue
                 groups, _ = schedule(self.host, self.items, w, mixed=True)
                 snapshot = {}
-                links = list(task_paths.layout(groups, plan["radius"], self.pins, snapshot, single=True, nodes=self.host.pools[w]))
+                links = list(task_paths.layout(groups, plan["radius"], pins, snapshot, single=True, nodes=self.host.pools[w], edits=edits))
                 shape = None
-                for key in self.path_edits:
+                for key in edits:
                     base = task_paths.base_key(key)
                     if base in snapshot:
                         plan["pins"].setdefault(base, snapshot[base])
-                if links and any(task_paths.source_of(data) is not None for data in self.path_edits.values()):
-                    shape = task_paths.shape_for(w, links, self.path_edits, self.host.pools[w], single=True)
-                    plan["approaches"].update(task_paths.approaches(links, shape, self.path_edits))
+                if links and any(task_paths.source_of(data) is not None for data in edits.values()):
+                    shape = task_paths.shape_for(w, links, edits, self.host.pools[w], single=True)
+                    plan["approaches"].update(task_paths.approaches(links, shape, edits))
                 if current:
                     plan["visit_order"] = [
                         links[i].stop.ident for i in task_paths.visit_order(links, shape)
@@ -1673,7 +1732,7 @@ class Tasks(QWidget):
                     plan["planned_paths"] = {
                         l.key: [[p.x, p.y, p.z] for p in l.points] for l in links if l.planned
                     }
-                    plan["chains"] = task_paths.worker_chains(links, set(current), self.path_edits, shape)
+                    plan["chains"] = task_paths.worker_chains(links, set(current), edits, shape)
         for item in self.items[self.pos + 1:]:
             world, mode, pet, config = item
             if self.done_today(item):

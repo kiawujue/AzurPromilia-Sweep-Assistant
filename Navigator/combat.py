@@ -75,6 +75,10 @@ class NewCombatant(Exception):
     pass
 
 
+class OpeningFailed(RetrySegment):
+    """The opening rotation completed without entering combat."""
+
+
 class NoTarget(Exception):
     pass
 
@@ -1533,10 +1537,11 @@ class Battle:
     def face_target(self, f, *, before_approach=False):
         # Turn toward the same live entity used for walking. A timeout must
         # never be interpreted as a successful turn during a sweep.
-        deadline = time.monotonic() + 1.0
+        started = time.monotonic()
         try:
             while not f.locked:
                 mob = self.live_target(f)
+                deadline = started + (2.5 if background.enabled and mob else 1.0)
                 if before_approach and self.needs_air_chase(f, mob):
                     break
                 if mob and self.aim.aligned(f, mob, self.inputs.turn, self.log):
@@ -1883,6 +1888,26 @@ class Battle:
             )
         return f
 
+    def approach_opening(self, f):
+        # Unlock updates can precede the next full scan of station members.
+        self.need_approach = True
+        if not f.scanned:
+            f = self.wait(0.6, defense=False, until=lambda v: v.scanned or v.locked)
+        if f.locked:
+            return self.start_unlocked()
+        mob = self.live_target(f)
+        if (not f.scanned or not mob or not self.pursuit_verified or self.site_empty(f)
+                or not belongs_to(self.spot, f, mob.entity)
+                or (self.lock_attempt and self.lock_attempt != mob.entity)):
+            raise NoTarget("靠近前无法确认本站原目标")
+        self.lock_attempt = mob.entity
+        self.log(f"未锁定本站目标 · 直接靠近 #{mob.entity} 尝试开战")
+        if math.hypot(mob.x - f.x, mob.z - f.z) > LOCK_STEPS[-1]:
+            f = self.pursue(f, opening=True, lock_radius=LOCK_STEPS[-1], downhill=f.y - mob.y >= 1.2)
+        # start_unlocked verifies identity, height and reach again. The normal
+        # strike preparation checks facing and accepts a late automatic lock.
+        return self.start_unlocked()
+
     def acquire(self):
         f = self.verify_new_lock(self.poll(False))
         staged = self.spot is not None and not self.capture_target
@@ -1898,7 +1923,10 @@ class Battle:
                     continue
             elif self.closer_target(f):
                 f = self.drop_wrong_lock(f, transfer=True)
+            direct = staged and not self.boss_station and not self.entered and f.in_battle is False
             if not f.locked:
+                if direct and self.need_approach:
+                    return self.approach_opening(f)
                 if radius is not None:
                     label = "交战敌人" if self.attacker else "本站目标"
                     self.log(f"瞄准{label} · 尝试在 {radius:g} 米内锁定")
@@ -1916,6 +1944,8 @@ class Battle:
                     f = self.drop_wrong_lock(f)
                     if f.locked:
                         continue
+                if direct and f.in_battle is False:
+                    return self.approach_opening(f)
                 mob = self.live_target(f)
                 if not mob or self.site_empty(f):
                     raise NoTarget("锁定时目标消失，重新核对现场")
@@ -2212,7 +2242,7 @@ class Battle:
             if self.opening_pass:
                 if self.boss_station:
                     raise NoTarget("BOSS 暂未进入战斗，留在场内重新核对")
-                raise RetrySegment("无锁定战斗方案已执行一轮，仍未进入战斗")
+                raise OpeningFailed("无锁定战斗方案已执行一轮，仍未进入战斗")
 
     def cycle(self):
         progress = self.progress

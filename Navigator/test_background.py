@@ -63,6 +63,42 @@ class BackgroundTests(TestCase):
         self.assertEqual([r[4] for r in self.rows], ["-", "mapdrag", "mapdrag", "-"])
         self.assertFalse(c.held)
 
+    def test_route_and_lock_recover_stalled_camera(self):
+        from aiming import Aim
+        from travel import Travel
+
+        def frame(seq, moved=False):
+            return SimpleNamespace(seq=seq, x=0, y=0, z=0, locked=False,
+                                   forward=(1, 0, 0) if moved else (0, 0, 1))
+
+        target = SimpleNamespace(x=5, y=0, z=0, entity=17, pet=10)
+        with patch.object(background, "enabled", True), patch.object(background, "channel", self.channel):
+            driver = Mock()
+            mover = Travel(driver, Mock())
+            mover.next = lambda f: frame(f.seq + 1, driver.turn.call_count >= 4)
+            self.assertEqual(mover.align_route(frame(0), target).forward, (1, 0, 0))
+            aim = Aim()
+            turn = Mock()
+            for i in range(5):
+                self.assertFalse(aim.aligned(frame(i), target, turn, Mock()))
+            self.assertTrue(aim.aligned(frame(5, True), target, turn, Mock()))
+            self.assertEqual(turn.call_count, 4)
+            self.assertEqual([r[3] for r in self.rows], ["recenter", "recenter"])
+
+    def test_camera_reset_requires_fresh_samples_and_idle_mouse(self):
+        with patch.object(background, "enabled", True), patch.object(background, "channel", self.channel):
+            feedback = background.CameraFeedback()
+            f = SimpleNamespace(seq=1, forward=(0, 0, 1), locked=False)
+            for _ in range(8):
+                self.assertFalse(feedback.recover(f, Mock()))
+            self.channel.held = {"left", ord("W")}
+            for f.seq in range(2, 9):
+                self.assertFalse(feedback.recover(f, Mock()))
+            self.channel.held.remove("left")
+            for f.seq in range(9, 30):
+                feedback.recover(f, Mock())
+            self.assertEqual([r[3:5] for r in self.rows], [["recenter", "W"]] * 2)
+
     def test_error_disables_input(self):
         self.reply = " ERR unsupported\n"
         with self.assertRaisesRegex(RuntimeError, "unsupported"):

@@ -339,9 +339,8 @@ class ChestPage(QWidget):
         self.update_save()
         if self.chart.editing:
             self.undo_btn.setEnabled(bool(self.chart.shape.history))
-            v = self.chart.shape.active
-            self.remove_btn.setEnabled(bool(v and v.vertex))
             shape = self.chart.shape
+            self.remove_btn.setEnabled(any(v.vertex for v in shape.selection))
             for button,drawing in ((self.vertex_mode,False),(self.line_mode,True)):
                 button.setVisible(hasattr(shape,"save_network") and not self.chart.profile)
                 button.setChecked(getattr(shape,"drawing",None) == drawing)

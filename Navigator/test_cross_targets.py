@@ -86,11 +86,13 @@ class CrossTargetsTests(TestCase):
         live = self.frame(self.low)
         during = []
         self.travel.return_value.run.side_effect = lambda edge: during.append(self.driver.spot)
-        edge = Mock(knots=[Mock(line=self.high.line)])
+        landing = replace(self.low, x=self.low.x + 7, y=self.low.y + 1, z=self.low.z - 3)
+        edge = Mock(knots=[Mock(line=self.high.line)], points=[self.high, landing])
         with patch.object(tracker, "Shape", return_value=Mock(error="", edges=[edge])):
             self.run_site(self.high, [live, live] + [replace(live, seq=14)] * 3, system=True)
         self.travel.return_value.run.assert_called_once_with(edge)
-        self.assertEqual(during, [self.low])
+        self.assertEqual(during, [landing])
+        self.assertEqual(self.driver.spot, landing)
         self.assertEqual(model.site_count(self.driver.spot, live), 4)
         self.fight.assert_called_once()
 

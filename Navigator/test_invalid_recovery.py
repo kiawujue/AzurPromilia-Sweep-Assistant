@@ -38,6 +38,26 @@ class RecoveryTests(TestCase):
         self.assertFalse(book.read_ignored(self.history))
         self.assertFalse(book.restore_invalid(self.f, self.catalog))
 
+    def test_ignored_stop_drops_dependent_links_and_recovers(self):
+        import tasks
+        line = self.area.line
+        item = [101, book.FAMILY, 500098, "saved"]
+        other = replace(self.area, line=line + 1)
+        entry = Mock(spots=[self.area, other], ignored={line})
+        host = Mock(book={(101, book.FAMILY): {500098: entry}})
+        start = f"101:k{line}:p0,0,0>k{line}"
+        child = "101:c15:p1,2,3>c15"
+        keep = "101:c16:p1,2,3>c16"
+        point = [0, 0, 0, [0, 0], [0, 0]]
+        edits = {start: [point, point], child: [[*point, start], point], keep: [point, point]}
+        pins = {"101:c15": [[0, [f"k{line}"]]]}
+        self.assertEqual(tasks.active_paths(host, [item], edits, pins), ({keep: edits[keep]}, {}))
+        with patch.object(tasks, "library", return_value=Mock(records={"saved": {"data": [line]}})):
+            self.assertTrue(tasks.all_ignored(host, item))
+            entry.ignored.clear()
+            self.assertFalse(tasks.all_ignored(host, item))
+        self.assertEqual(tasks.active_paths(host, [item], edits, pins), (edits, pins))
+
     def test_unconfirmed(self):
         book.ignore_invalid([self.area])
         for row in [(6403, "000", "C"), (6403, "1??", "L"), (6403, "1", "L"),

@@ -48,6 +48,17 @@ class SystemPathTests(TestCase):
     def shape(self):
         return Shape(100, 500001, 0, [self.a, self.b], {self.a.line: self.node})
 
+    def test_departure_follows_first_bezier_without_returning_to_pad(self):
+        from safe_route import departure_targets
+        from system_path import Edge, Knot
+
+        edge = Edge("test", [Knot(0, 0, 0, right=(0, 30), warp=True),
+                             Knot(30, 0, 0, left=(0, 30)), Knot(50, 0, 0)], True)
+        edge.rebuild()
+        self.assertEqual(departure_targets(edge, edge.points[0]), edge.points[1:])
+        self.assertEqual(departure_targets(edge, edge.points[8]), edge.points[9:])
+        self.assertIn(edge.knots[1].point(), departure_targets(edge, edge.points[-1]))
+
     def test_recorded_edits_preserve_raw_samples_and_replay_both_sides(self):
         stops = [self.a, self.b]
         lines = [s.line for s in stops]
@@ -412,6 +423,74 @@ class SystemPathTests(TestCase):
                     [replace(self.a, x=self.a.x + 1), self.b], 500001, set(), self.nodes
                 )
                 self.assertTrue(plan.called)
+
+    def test_line_tool_box_selection_and_backspace(self):
+        import task_paths
+        q = QApplication.instance() or QApplication([])
+        c = Chart()
+        self.addCleanup(c.close)
+        c.setAttribute(Qt.WA_DontShowOnScreen)
+        c.resize(700, 700)
+        c.spots = c.route = [self.a, self.b]
+        c.pet = 500001
+        c.transfers = {self.a.line: self.node}
+        shape = c.shape = task_paths.catalogue_draft(self.shape(), self.nodes, c.transfers)
+        c.editing = True
+        c.center_on(self.a)
+        c.show()
+        q.processEvents()
+        start, end = QPoint(240, 220), QPoint(430, 220)
+        QTest.mouseClick(c, Qt.LeftButton, pos=start)
+        self.assertFalse(shape.vertices)
+        shape.drawing = False
+        c.set_profile(False)
+        q.processEvents()
+        for pos in (start, end):
+            QTest.mouseClick(c, Qt.LeftButton, pos=pos)
+            q.processEvents()
+        self.assertEqual(len(shape.vertices), 2)
+        shape.drawing = True
+        shape.clear_pick()
+        c.set_profile(False)
+        q.processEvents()
+        for pos in (start, end):
+            QTest.mouseClick(c, Qt.LeftButton, pos=pos)
+            q.processEvents()
+        self.assertEqual(shape.wires, [tuple(shape.vertices)])
+        QTest.mouseClick(c, Qt.LeftButton, pos=start)
+        QTest.mouseClick(c, Qt.LeftButton, Qt.ShiftModifier, QPoint(335, 220))
+        self.assertFalse(shape.wires)
+        self.assertIsNone(shape.pending)
+        for drawing in (True, False):
+            shape.drawing = drawing
+            c.set_profile(False)
+            q.processEvents()
+            origin = start - QPoint(20, 30)
+            QTest.mousePress(c, Qt.LeftButton, pos=origin)
+            QTest.mouseMove(c, end + QPoint(30, 30))
+            QTest.mouseRelease(c, Qt.LeftButton, pos=end + QPoint(30, 30))
+            self.assertEqual({k for k in shape.selection if k.vertex}, set(shape.vertices))
+            self.assertEqual(len(shape.vertices), 2)
+        QTest.keyClick(c, Qt.Key_Delete)
+        self.assertEqual(len(shape.vertices), 2)
+        QTest.keyClick(c, Qt.Key_Backspace)
+        self.assertFalse(shape.vertices)
+        QTest.keyClick(c, Qt.Key_Z, Qt.ControlModifier)
+        self.assertEqual(len(shape.vertices), 2)
+
+    def test_ignored_intermediate_station_removes_incident_curves(self):
+        stops = self.spots[:3]
+        a, b, c = [s.line for s in stops]
+        data = dict(schema=3, stations=sweep.coordinates([a,b,c], stops),
+                    lines=[a,b,c], transfers=[self.node.id, None, None],
+                    edits={"curves": {f"s{a}-{b}": [], f"s{b}-{c}": []}})
+        lines, tracks, transfers = sweep.decode_user(data, [stops[0], stops[2]], {b})
+        self.assertEqual(lines, [a, c])
+        self.assertEqual(transfers, [self.node.id, None])
+        self.assertEqual(tracks[c].knots[0].line, a)
+        self.assertEqual(sweep.decode_user(data, stops, set())[0], [a,b,c])
+        self.assertEqual(sweep.decode_user(data, stops, {a,b})[2], [self.node.id])
+        self.assertEqual(sweep.decode_user(data, stops, {a,b,c}), ([], {}, []))
 
     def test_pen_and_height_gestures(self):
         q = QApplication.instance() or QApplication([])

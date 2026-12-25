@@ -146,10 +146,35 @@ return function()
     local valid,x,y=pcall(resultHint)
     if not valid then return 'WAIT' end
     if x then rows[#rows+1]=table.concat({'RESULT',x,y},',') end
+    -- The navigation reader only scans monsters every third poll. Sample
+    -- combat membership alongside each catchable actor, including idle turns.
+    local team={}
+    local ok,fighting=pcall(function()
+        return B.BattleManager.IsInBattle(E.MainPlayer) or B.BattleManager.IsInBattle(player)
+    end)
+    if ok and fighting then
+        team[d.entityId]=true
+        pcall(function()
+            local heroes=E.GetAllLocalHeroes()
+            for i=0,heroes.Count-1 do team[heroes[i].entity.data.entityId]=true end
+        end)
+    end
+    local function engaged(h)
+        local lock=h.entity.data.lockTarget
+        if lock and lock:IsValid() then return team[lock.entity.data.entityId] end
+        return B.BattleManager.IsInBattle(h)
+    end
     local all=E.GetAllMonsters()
     for i=0,all.Count-1 do
-        local value=row(all[i],origin,camera,active)
-        if value then rows[#rows+1]=value end
+        local h=all[i]
+        local value=row(h,origin,camera,active)
+        if value then
+            rows[#rows+1]=value
+            if ok and fighting then
+                local known,member=pcall(engaged,h)
+                if known and member then rows[#rows+1]='ENGAGED,'..h.entity.data.entityId end
+            end
+        end
     end
     table.insert(rows,1,table.concat(first,','))
     return table.concat(rows,'|')

@@ -1,5 +1,6 @@
 """Single worker, one outstanding request. Never dispatch to the desktop."""
 import ctypes
+import math
 import os
 import time
 import uuid
@@ -99,6 +100,37 @@ class RunIsolation:
 
 class InputTimeout(RuntimeError):
     """A command expired in Lua or its acknowledgement did not arrive in time."""
+
+
+class CameraFeedback:
+    """Check the actual camera, independently of target or player movement."""
+
+    def __init__(self):
+        self.previous = None
+        self.misses = self.resets = 0
+
+    def recover(self, frame, log):
+        if not enabled or not frame.forward:
+            return False
+        x, _, z = frame.forward
+        yaw = math.degrees(math.atan2(x, z))
+        previous = self.previous
+        self.previous = frame.seq, yaw
+        if previous is None or previous[0] == frame.seq:
+            return False
+        if abs(math.remainder(yaw - previous[1], 360)) >= 0.6:
+            self.misses = 0
+            return False
+        self.misses += 1
+        if (self.misses < 3 or self.resets >= 2 or frame.locked
+                or channel.held.intersection(("left", "middle", "right", "mapdrag"))):
+            return False
+        channel.send("recenter")
+        self.resets += 1
+        self.previous = None
+        self.misses = 0
+        log(f"后台转向后镜头未移动 · 已重建虚拟鼠标，重新对准 {self.resets}/2")
+        return True
 
 
 class Channel:

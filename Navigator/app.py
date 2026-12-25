@@ -701,10 +701,12 @@ class App(QWidget):
             else "已为两张地图关闭「绕开其他 BOSS」。"
         )
 
-    def recompute_item(self, ignored, policy):
-        # Read Qt state before entering the route solver's worker thread.
-        spots, target, nodes = self.groups[self.pet], self.target_pet, self.pools[self.world]
-        name = book.title(self.pet, self.mode)
+    def recompute_item(self, ignored, policy, *, scope=None):
+        # The task map may show another world or family than the catalogue.
+        world, mode, pet = scope or (self.world, self.mode, self.pet)
+        spots = self.book[world, mode][pet].spots
+        target, nodes = None if mode == book.FAMILY else pet, self.pools[world]
+        name = book.title(pet, mode)
 
         def recompute(report):
             report(0, 1, name)
@@ -920,11 +922,7 @@ class App(QWidget):
         self.preview()
 
     def excluded(self):
-        return {
-            s.line
-            for s in self.groups.get(self.pet, [])
-            if sweep.member_ids(s, self.target_pet) <= self.ignored
-        }
+        return sweep.excluded_lines(self.groups.get(self.pet, []), self.target_pet, self.ignored)
 
     def load_user_path(self, select=False):
         self.path_error = ""
@@ -947,7 +945,7 @@ class App(QWidget):
                 self.saved_path, self.tracks, self.recorded_transfers = sweep.decode_user(
                     self.library.records[key]["data"],
                     self.groups.get(self.pet, []),
-                    self.excluded() - self.invalid_lines,
+                    self.excluded(),
                     raw=True,
                 )
                 if any(n and n not in self.pools[self.world] for n in self.recorded_transfers):
@@ -982,33 +980,53 @@ class App(QWidget):
     def toggle_ignore(self, spot, checked):
         self.apply_ignores([spot], checked)
 
+    def update_ignored(self, scope, changed, checked):
+        if self.worker or self.draft is not None or self.chart.editing:
+            raise RuntimeError("请先停止运行或结束路径编辑")
+        world, mode, pet = scope
+        entries = self.book[world, mode]
+        current = entries[pet]
+        target = None if mode == book.FAMILY else pet
+        keys = set().union(*(sweep.member_ids(s, target) for s in changed))
+        if not keys:
+            raise ValueError("该点位不属于当前任务")
+        updated = current.ignored | keys if checked else current.ignored - keys
+        entry = self.recompute_item(updated, current.policy, scope=scope)
+        path = book.ignore_file(world, mode, pet)
+        path.parent.mkdir(exist_ok=True)
+        book.remember_manual(path, keys, updated)
+        sharing.write_json(path, sorted(updated))
+        entries[pet] = entry
+        if scope == (self.world, self.mode, self.pet):
+            self.ignored = updated
+            self.load_user_path()
+            self.preview()
+        if self.overview:
+            self.overview.queue()
+
     def apply_ignores(self, changed, checked):
         if self.worker or self.draft is not None or self.chart.editing:
             return
-        keys = set().union(*(sweep.member_ids(s, self.target_pet) for s in changed))
-        updated = self.ignored | keys if checked else self.ignored - keys
-        name = book.title(self.pet, self.mode)
         try:
-            entry = self.recompute_item(updated, self.boss_policy)
-            self.ignore_file.parent.mkdir(exist_ok=True)
-            if self.invalid_lines:
-                book.remember_manual(self.ignore_file, keys, updated)
-            sharing.write_json(self.ignore_file, sorted(updated))
+            self.update_ignored((self.world, self.mode, self.pet), changed, checked)
         except (OSError, RuntimeError, ValueError) as e:
             self.message.setText(f"未更改忽略设置 · {e}")
+            self.preview()
         else:
-            self.entries[self.pet] = entry
-            self.ignored = updated
+            name = book.title(self.pet, self.mode)
             self.message.setText(
                 ("已忽略" if checked else "已恢复") + f"{len(changed)} 个位置 · {name}路径已更新"
             )
-        self.load_user_path()
-        self.preview()
         self.places.selectRow(self.chart.spots.index(changed[-1]))
 
     def preview(self):
         spots = self.groups.get(self.pet, [])
         ignored = self.excluded()
+        manual = book.read_ignored(self.ignore_file.with_name("manual-" + self.ignore_file.name))
+        self.system_ignored = {
+            s.line for s in spots if s.line in ignored and s.line in self.invalid_lines
+            and not sweep.member_ids(s, self.target_pet) <= manual
+        }
         policy = self.boss_policy
         blocked = {s.line for s in spots if policy.blocked(s)}
         skipped = {s.line for s in spots if not policy.include and boss_for(s)}
@@ -1054,7 +1072,7 @@ class App(QWidget):
             if s.line in blocked:
                 return "已绕开"
             if s.line in ignored:
-                return "已忽略"
+                return "系统忽略" if s.line in self.system_ignored else "用户忽略"
             if s.line in included:
                 return "用户路径" if user else "默认路径"
             return "—"
@@ -1073,7 +1091,7 @@ class App(QWidget):
             if col in (2, 3):
                 return self.status_rank(s)
             if col == 4:
-                return ("默认路径", "用户路径", "已忽略", "已绕开", "不扫荡", "—").index(route_type(s))
+                return ("默认路径", "用户路径", "系统忽略", "用户忽略", "已绕开", "不扫荡", "—").index(route_type(s))
             return ignore_level(s)
 
         # Stable ties retain route order. Sorting must never change self.path.
@@ -1181,7 +1199,9 @@ class App(QWidget):
             box.setObjectName("ignore")
             box.setCursor(Qt.PointingHandCursor)
             box.setAccessibleName(f"忽略第 {row + 1} 行")
-            box.setToolTip("跳过该位置并更新路径。取消勾选即可恢复。")
+            box.setToolTip("系统忽略，确认刷新后自动恢复" if spot.line in self.system_ignored
+                           else "用户忽略，仅手动取消勾选后恢复" if spot.line in ignored
+                           else "手动忽略该点位并更新路径")
             if spot.line in ignored:
                 box.setChecked(True)
             elif self.ignored & sweep.member_ids(spot, self.target_pet):
@@ -1250,15 +1270,10 @@ class App(QWidget):
         self.update_status()
 
     def change_map(self, index):
-        if (index and self.chart.editing and not self.chart.profile and (self.chart.shape.cuts or self.chart.shape.wires)
-                and not self.finish_wiring()):
-            self.map_views.button(0).setChecked(True)
-            return
         self.map_views.button(index).setChecked(True)
         self.chart.set_profile(bool(index))
         if self.chart.editing:
             self.chart.setFocus()
-        if self.chart.editing:
             self.update_system_edit()
 
     def finish_wiring(self):
@@ -1298,9 +1313,12 @@ class App(QWidget):
         shape = self.chart.shape
         if not self.chart.editing or not shape:
             return
-        if self.chart.profile and (shape.cuts or shape.wires):
-            self.chart.set_profile(False)
-            self.map_views.button(0).setChecked(True)
+        numbers = self.chart.sync_visit_order()
+        for row, spot in enumerate(self.chart.spots):
+            if spot.line in numbers:
+                kind = "BOSS" if boss_for(spot) else "群居" if spot.members else "单点"
+                self.places.item(row, 0).setText(f"{kind}{numbers[spot.line]}")
+                self.places.item(row, 4).setToolTip(f"第 {numbers[spot.line]} 站")
         self.wire_mode.setVisible(not self.chart.profile)
         self.line_mode.setVisible(not self.chart.profile)
         self.wire_mode.setChecked(not shape.drawing)
@@ -1311,14 +1329,14 @@ class App(QWidget):
             "保存路径  ·  Ctrl+S" if self.save_system_button.isEnabled()
             else "请检查曲线范围和高度" if shape.modified() else "尚未修改路径"
         )
-        self.remove_curve.setEnabled(bool(shape.active and shape.active.vertex and len(shape.selection) <= 1))
+        self.remove_curve.setEnabled(any(k.vertex for k in shape.selection))
         self.route_note.setStyleSheet("color:#205fc2;font-size:13px")
         self.route_note.setText(
             "上下拖动站点或顶点，双击输入高度。蓝点为传送起点。"
             if self.chart.profile
-            else (shape.notice or "点线删除 · Shift 点线接分支 · 先选端点再点线也可连接")
+            else (shape.notice or "点线删除 · 依次点击两个端点连线 · 点空白取消")
             if shape.drawing
-            else "点线加点，拖动站点或顶点 · Ctrl 单侧手柄 · Shift 对称手柄"
+            else "单击加点 · 拖空白框选 · 退格键删点 · Ctrl 单侧手柄 · Shift 对称手柄"
         )
         self.chart.redraw()
         self.queue_preview()
@@ -1608,7 +1626,7 @@ class App(QWidget):
             name.setText(f'{book.title(pet, self.mode)}<b style="color:{color}">({value})</b>')
         self.pet_hints.set_rows(rare_tiles)
         rare_places = []
-        invalid = self.invalid_lines & self.excluded()
+        invalid = self.system_ignored
         for i, station in enumerate(self.chart.spots):
             s = self.kibo.display_spot(station, self.target_pet)
             item = self.places.item(i, 2)
@@ -1737,6 +1755,7 @@ class App(QWidget):
             return
         if restored:
             self.precompute([f.world])
+            self.overview.queue()
             if f.world == self.world:
                 self.conditions = self.active_conditions()
                 self.filter()
@@ -1748,6 +1767,7 @@ class App(QWidget):
             self.run_log.ignores_changed = False
             self.precompute()
             self.filter()
+            self.overview.queue()
 
     def end_run(self, message=None, failed=False):
         self.isolation.close()
@@ -2041,7 +2061,7 @@ class App(QWidget):
             if reason := self.sweep_blocker(self.path, test_path=test_path):
                 self.message.setText(reason)
                 return
-            route = sweep.validate_drawing(self.path, self.chart.spots, self.excluded() - self.invalid_lines)
+            route = sweep.validate_drawing(self.path, self.chart.spots, self.excluded())
             ids = [s.line for s in route if hasattr(s, "line")]
             self.worker = start(
                 ids[0],

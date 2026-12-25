@@ -80,6 +80,54 @@ class SweepSafety(TestCase):
         self.assertTrue(boss.needs_damage(100))
         self.assertFalse(replace(boss, total_hp=1500, bar_hp=1500).needs_damage(100))
 
+    def test_only_tap_forward_once_after_mounted_arrival(self):
+        mover = travel.Travel(self.d, Mock(), transit=True)
+        events = []
+        self.d.pause.side_effect = lambda seconds: events.append("pause")
+        self.d.key.side_effect = lambda code: events.append(code)
+        with patch.object(travel.background, "enabled", False), patch.object(
+            travel.win32api, "keybd_event", side_effect=lambda key, scan, flags, extra:
+                events.append("up" if flags else "down")
+        ):
+            mover.keys({ord("W")})
+            mover.keys()
+            self.assertEqual(events, ["down", "up"])
+            mover.report(self.f)
+            mover.report(self.f)
+            self.assertEqual(events, ["down", "up", "pause", ord("W")])
+            mover.keys({ord("W")})
+            mover.report(replace(self.f, mount=0))
+            self.d.pause.assert_called_once_with(0.1)
+            self.d.key.assert_called_once_with(ord("W"))
+
+    def test_mounted_capture_waits_for_coast_and_correction(self):
+        near = replace(self.f, x=2.2, z=PAIR.z, in_battle=False)
+        far = replace(near, x=9.9)
+        mover = travel.Travel(self.d, Mock(), transit=True)
+        mover.next = Mock(side_effect=[far, far, near])
+        mover.approach = Mock(return_value=near)
+        catcher = Mock(can_ride=True)
+        catcher.pending.side_effect = lambda: mover.approach.called
+        with patch.object(travel.time, "monotonic", side_effect=[0, .1, .35, .4, .65]):
+            landed, _, captured = tracker.prepare_station_capture(
+                mover, near, PAIR, catcher, rotation.DEFAULT, False)
+        self.assertTrue(captured)
+        self.assertIs(landed, near)
+        mover.approach.assert_called_once_with(far, PAIR, keep_mount=True)
+        catcher.run.assert_called_once_with(rotation.DEFAULT, mounted=True)
+
+    def test_mounted_switch_keeps_capture_open_in_range(self):
+        self.c.riding = True
+        self.c.opened = True
+        self.c.monitor = False
+        frame = replace(self.f, x=9.9, z=PAIR.z, in_battle=False)
+        self.c.sample = Mock(side_effect=[(frame, scan(FIRST, aimed=0))])
+        self.c.return_to_anchor = Mock()
+        with patch.object(catching, "time", Sim(frame)), self.assertRaises(StopIteration):
+            self.c.capture_all(rotation.DEFAULT)
+        self.c.return_to_anchor.assert_not_called()
+        self.d.key.assert_not_called()
+
     def test_mounted_throw_without_defense(self):
         self.c.monitor = False
         self.f.groups[FIRST.obj] = (FIRST.group, "10", "L")

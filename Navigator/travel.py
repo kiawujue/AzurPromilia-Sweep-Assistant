@@ -103,7 +103,7 @@ def transfer_needs_lift(frame, goal, route):
 
     if frame.mounted:
         return True
-    targets = departure_targets(route) if route else [goal]
+    targets = departure_targets(route, frame) if route else [goal]
     return not frame.in_battle and not short_ground_leg(frame, targets)
 
 
@@ -478,6 +478,7 @@ class Travel:
 
     def __init__(self, driver, log, *, transit=False, after_battle=False):
         self.rejoin_route = after_battle
+        self.resume_nearest = False
         self.transit = transit
         from userdata import precise_navigation
         self.strict = precise_navigation()
@@ -499,6 +500,7 @@ class Travel:
         self.dashes = []
         self.walk_start = None
         self.forward_run = ForwardRun()
+        self.used_forward = False
         self.ride_seq = None
         self.last_boost = -100.0
         self.boost_armed = True
@@ -580,6 +582,8 @@ class Travel:
 
     def keys(self, desired=()):
         keys = set(desired)
+        if ord("W") in keys:
+            self.used_forward = True
         if not MOVE_DIRECTIONS.intersection(keys):
             self.walk_start = None
         if background.enabled:
@@ -720,6 +724,10 @@ class Travel:
             # uses its own teleport, even when the previous catch drew aggro.
             self.leaving_combat = True
             return False
+        excluded = getattr(getattr(self.d, "sweep_progress", None), "unreachable", None)
+        if isinstance(excluded, set) and excluded:
+            self.leaving_combat = active_attacker(frame, self.spot, exclude=excluded) is None
+            return not self.leaving_combat
         return not self.leaving_combat or active_attacker(frame, self.spot) is not None
 
     def step_clear(self, f):
@@ -1105,8 +1113,17 @@ class Travel:
                 return f
         raise MountUnavailable("后退重试后仍无法召唤坐骑")
 
-    def report(self, f, recorded=False):
+    def stop_at_destination(self, f):
+        # A sustained W can leave mounted auto-flight on after key-up.
         self.keys()
+        tap = self.used_forward and f.mounted
+        self.used_forward = False
+        if tap:
+            self.d.pause(0.1)
+            self.d.key(ord("W"))
+
+    def report(self, f, recorded=False):
+        self.stop_at_destination(f)
         # A scan can count nearby individuals, but must never change the destination.
         # On a sweep the caller already checks the group's live mask before T.
         for _ in range(0 if self.transit else 5):
@@ -1326,6 +1343,32 @@ class Travel:
         self.walk_watch = WalkWatch()
         return air
 
+    def settle_capture(self, f, goal):
+        """A single frame inside the arrival radius can be a fly-through."""
+        for attempt in range(3):
+            self.keys()
+            start = time.monotonic()
+            anchor = f
+            since = start
+            while f.mounted and not f.in_battle:
+                f = self.next(f)
+                now = time.monotonic()
+                if math.hypot(f.x - anchor.x, f.z - anchor.z) > 0.45:
+                    anchor, since = f, now
+                if now - since >= 0.2:
+                    if goal.dist(f) <= 5:
+                        return f
+                    break
+                if now - start >= 1.5:
+                    break
+            if not f.mounted or f.in_battle:
+                return f
+            if attempt == 2:
+                raise RetrySegment("骑乘到站后未停稳，暂不进入捕捉")
+            self.log(f"骑乘滑行 · 距点位 {goal.dist(f):.1f} 米，先停稳再捕捉")
+            f = self.approach(f, goal, keep_mount=True)
+            self.stop_at_destination(f)
+
     def descend(self, f, goal):
         self.keys()
         if f.y - goal.y >= PLUNGE_HEIGHT:
@@ -1346,7 +1389,7 @@ class Travel:
         finally:
             self.keys()
 
-    def rejoin(self, path, f):
+    def rejoin(self, path, f, minimum=0.0):
         """Rejoin in XZ, then decide whether the remaining leg needs a mount."""
         from boss_avoid import crosses
 
@@ -1369,6 +1412,7 @@ class Travel:
             while True:
                 if self.capture_check and (resume := self.capture_check(self, f)) is not None:
                     self.clear()
+                    self.resume_nearest = False
                     f, goal = resume, None
                     continue
                 if self.needs_battle(f):
@@ -1376,7 +1420,7 @@ class Travel:
                     continue
                 now = time.monotonic()
                 if goal is None:
-                    station = path.nearest_flat(f)
+                    station = path.nearest_flat(f, minimum)
                     goal = path.at(station)
                     best, progress = goal.flat(f), now
                     ride_watch = MotionWatch()
@@ -1385,10 +1429,13 @@ class Travel:
                 distance = goal.flat(f)
                 if distance <= REJOIN_RADIUS:
                     self.clear()
-                    station = path.nearest_flat(f)
+                    station = path.nearest_flat(f, minimum)
                     offset = path.at(station).flat(f)
                     # Ignore travelled sections, including any earlier climbs or bends.
                     ahead = path.points[path.segment(station) + 1:]
+                    if self.leaving_combat and f.in_battle:
+                        self.log("已接回路线，沿路径步行脱战")
+                        return station, f
                     if not f.mounted and short_ground_leg(f, ahead):
                         self.log(f"已接回路线 · 水平偏差 {offset:.1f} m · 下一站较近，沿路线步行")
                         return station, f
@@ -1444,6 +1491,7 @@ class Travel:
             yaw = math.atan2(point.x - f.x, point.z - f.z)
         gain = self.yaw_gain
         previous = None
+        feedback = background.CameraFeedback()
         for attempt in range(15):
             angle = yaw_delta(f, yaw)
             if abs(angle) <= (10 if attempt else 18):
@@ -1451,6 +1499,10 @@ class Travel:
             if not attempt:
                 self.keys()
                 self.log(f"对准录制路径 · 水平偏差 {angle:+.0f}°")
+            if feedback.recover(f, self.log):
+                previous = None
+                f = self.next(f)
+                continue
             if previous:
                 old, move = previous
                 measured = math.remainder(old - angle, 360) / move
@@ -1460,7 +1512,9 @@ class Travel:
             self.d.turn(move)
             previous = angle, move
             g = self.next(f)
-            if abs(math.remainder(yaw_delta(g, yaw) - angle, 360)) < 0.6:
+            # A queued background turn may still be settling on the first
+            # sample. Do not steer again on a partial large rotation.
+            if (background.enabled and abs(move) >= 180) or abs(math.remainder(yaw_delta(g, yaw) - angle, 360)) < 0.6:
                 g = self.next(g)
             f = g
         raise RetrySegment("镜头无法对准录制路径")
@@ -1515,7 +1569,7 @@ class Travel:
             import safe_route
 
             # The previous stop is an origin, not a waypoint to revisit.
-            targets = safe_route.departure_targets(route)
+            targets = safe_route.departure_targets(route, f)
             samples = [XYZ(f.x, f.y, f.z), *targets]
             if self.zones:
                 samples = safe_route.guide(samples, f.world, zones=self.zones)
@@ -1590,8 +1644,13 @@ class Travel:
                 last_sector = None
                 watch = MotionWatch()
             if self.capture_check and (resume := self.capture_check(self, f)) is not None:
-                # Keep the recorded segment and station, even at a hairpin.
                 f = resume
+                if self.resume_nearest:
+                    self.resume_nearest = False
+                    s, f = self.rejoin(path, f, minimum=s)
+                    if self.navigation is not None:
+                        self.navigation.advance(path, s)
+                    next_report = s
                 best, progress, turns = math.inf, time.monotonic(), 0
                 last_sector = None
                 watch = MotionWatch()
@@ -1931,7 +1990,7 @@ class Travel:
         pools = water.active(self.d)
         if route and pools and pools.zones:
             import safe_route
-            points = (safe_route.departure_targets(route) if self.departure or self.live_start
+            points = (safe_route.departure_targets(route, f) if self.departure or self.live_start
                       else route.points[1:] or route.points)
             path = pools.path([f, *points], self.zones)
             if path:
@@ -1974,7 +2033,12 @@ class Travel:
         interruption = getattr(self.d, "interrupted", 0)
         while True:
             if self.capture_check and (resume := self.capture_check(self, f)) is not None:
-                f = resume
+                if self.resume_nearest:
+                    self.resume_nearest = False
+                    path = Path(line, preserve=True)
+                    _, f = self.rejoin(path, resume, minimum=path.nearest_flat(f))
+                else:
+                    f = resume
                 start = progress = time.monotonic()
                 best, last_sector, settle = math.inf, None, None
                 watch = MotionWatch()

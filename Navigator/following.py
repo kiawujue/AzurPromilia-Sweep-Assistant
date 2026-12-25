@@ -183,15 +183,20 @@ class Path:
             (s - self.marks[i]) / (self.marks[i + 1] - self.marks[i]),
         )
 
-    def nearest_flat(self, f):
+    def nearest_flat(self, f, minimum=0.0):
         """Project onto this leg in XZ, retaining the first station at a crossing."""
-        best, distance = 0.0, self.points[0].flat(f)
+        best = min(self.length, max(0.0, minimum))
+        distance = self.at(best).flat(f)
         for i, (a, b) in enumerate(pairwise(self.points)):
+            if self.marks[i + 1] <= minimum:
+                continue
             dx, dz = b.x - a.x, b.z - a.z
             length2 = dx * dx + dz * dz
             if not length2:
                 continue
             t = min(1.0, max(0.0, ((f.x - a.x) * dx + (f.z - a.z) * dz) / length2))
+            if self.marks[i] < minimum:
+                t = max(t, (minimum - self.marks[i]) / (self.marks[i + 1] - self.marks[i]))
             error = math.hypot(f.x - (a.x + t * dx), f.z - (a.z + t * dz))
             if error < distance:
                 distance = error

@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 from following import XYZ
 from mixed_sweep import connections, distance_to_leg, seconds, timed_legs
-from model import MAPS
+from model import MAPS, NODE_LANDINGS, waypoints
 from system_path import Edge, Knot, Shape
 
 TAGS = {"奇波扫荡": "k", "特殊奇波捕捉": "r", "野生宝箱": "c", "一键扫图": "m"}
@@ -30,13 +30,26 @@ class Link:
     planned: bool = False
 
 
+# Saved task keys use the original map marker, even when the actual flight
+# starts at the landing. Resolve by coordinates since the worker omits node.
+def _coords(x, y, z):
+    return f"p{x:.2f},{y:.2f},{z:.2f}"
+
+
+_markers = {_coords(n.x, n.y, n.z): n for pins in waypoints().values()
+            for n in pins.values() if n.id in NODE_LANDINGS}
+_legacy_starts = {key: NODE_LANDINGS[n.id] for key, n in _markers.items()}
+_marker_keys = {_coords(*xyz): key for key, xyz in _legacy_starts.items()}
+
+
 def split_links(primary, points, batches, node=None):
     if not points or any(v.y is None for v in points):
         return
     world = primary.point.world
     base = tag(primary)
     first = points[0]
-    start = f"p{first.x:.2f},{first.y:.2f},{first.z:.2f}"
+    start = _coords(first.x, first.y, first.z)
+    start = _marker_keys.get(start, start)
     path = [first]
     selected = dict(batches)
     for i, end in enumerate(points[1:]):
@@ -107,7 +120,7 @@ def assign(paths, candidates, radius, bases, pins):
     return result
 
 
-def _insertions(groups, radius, pins, snapshot):
+def _insertions(groups, radius, pins, snapshot, legacy=None):
     used = set()
     for index, group in enumerate(groups):
         # Already cleared stations still belong to the original flight corridor.
@@ -133,9 +146,14 @@ def _insertions(groups, radius, pins, snapshot):
                 if not leg.transit_to and leg.stop.key not in used
             ]
             bases = {i: f"{leg.stop.point.world}:{tag(leg.stop)}" for i, leg in enumerate(legs)}
-            insertions = assign(
-                {i: leg.points for i, leg in enumerate(legs)}, candidates, radius, bases, pins
-            )
+            paths = {i: leg.points for i, leg in enumerate(legs)}
+            if legacy:
+                # Recover old insertion ownership only. Never put the marker
+                # in split_links, the editor, or the worker's flight samples.
+                for i, leg in enumerate(legs):
+                    if leg.node and leg.node.id in legacy and leg.points:
+                        paths[i] = [legacy[leg.node.id], *leg.points[1:]]
+            insertions = assign(paths, candidates, radius, bases, pins)
             if snapshot is not None:
                 for i, base in bases.items():
                     snapshot[base] = [[j, [tag(s) for s in batch]] for j, batch in insertions.get(i, ())]
@@ -154,7 +172,7 @@ def _point(p):
     return XYZ(p.x, p.y, p.z)
 
 
-def optimized_routes(links, origins, owners, fixed, radius, nodes, originals):
+def optimized_routes(links, origins, owners, fixed, radius, nodes, originals, legacy=None):
     """Pool eligible approaches across landings, never across unrelated tasks."""
     # Each original departure starts separate. An actual distance-qualified
     # insertion joins two approaches, even when their landing pads differ.
@@ -165,6 +183,19 @@ def optimized_routes(links, origins, owners, fixed, radius, nodes, originals):
         group = owners[key]
         labels.setdefault(group, group)
         by_tag[tag(link.stop)] = group
+    if legacy:
+        # Inserted stops retained by an edit belong to the run they were
+        # inserted into, even if their standalone route now joins two runs.
+        parents = defaultdict(set)
+        for link in links:
+            base = link.key.split(":")[1]
+            node = origins.get(link.stop.key)
+            if node and node.id in legacy and base in by_tag and base != tag(link.stop):
+                parents[owners[link.stop.key]].add(by_tag[base])
+        for link in links:
+            base = link.key.split(":")[1]
+            if len(parents[owners[link.stop.key]]) > 1 and base in by_tag:
+                by_tag[tag(link.stop)] = by_tag[base]
     for link in links:
         base = link.key.split(":")[1]
         if base in by_tag:
@@ -216,8 +247,23 @@ def optimized_routes(links, origins, owners, fixed, radius, nodes, originals):
             yield link
 
 
-def layout(groups, radius, pins=None, snapshot=None, *, single=False, nodes=None):
+def layout(groups, radius, pins=None, snapshot=None, *, single=False, nodes=None, edits=None):
     links = list(_insertions(groups, radius, pins, snapshot))
+    legacy = None
+    if radius and edits and nodes:
+        # A pad shift can move an insertion to another run and orphan both
+        # edited neighbours. Recover the old order only if it restores edits.
+        starts = {_coords(*rows[0][:3]) for rows in edits.values() if rows}
+        starts = {_marker_keys.get(k, k) for k in starts}
+        markers = {n.id: n for key, n in _markers.items() if key in starts and n.id in nodes}
+        current_keys = {l.key for l in links} & edits.keys()
+        if markers and len(current_keys) < len(edits):
+            previous = {}
+            old = list(_insertions(groups, radius, pins, previous, markers))
+            if current_keys < ({l.key for l in old} & edits.keys()):
+                links, legacy = old, markers
+                if snapshot is not None:
+                    snapshot.update(previous)
     if not radius:
         yield from links
         return
@@ -241,10 +287,10 @@ def layout(groups, radius, pins=None, snapshot=None, *, single=False, nodes=None
             owners[key] = run
             if not getattr(leg, "automatic", False):
                 fixed.add(key)
-    yield from optimized_routes(links, origins, owners, fixed, radius, nodes, originals)
+    yield from optimized_routes(links, origins, owners, fixed, radius, nodes, originals, legacy)
 
 
-def bypass_finished(parts):
+def bypass_finished(parts, *, keep_through=False):
     """Cancel only matching outbound/return segments across skipped stops."""
     path = []
     shortened = False
@@ -262,22 +308,31 @@ def bypass_finished(parts):
                 shortened = True
             else:
                 path.append(p)
-    return path if shortened and len(path) >= 2 else None
+    return path if (shortened or keep_through) and len(path) >= 2 else None
 
 
 def visit_order(links, shape):
     """Return stable link indices in traversal order, including edited branches."""
     if not shape:
         return list(range(len(links)))
-    successors = {edge.knots[0]: i for i, edge in enumerate(shape.edges) if not edge.transfer}
+    return shape.visit_indices()
+
+
+def _visit_indices(edges, sources):
+    # Keep the identity of each destination stable for saving edits. Only the
+    # display and traversal order follow the new predecessor relationships.
+    successors = {start: i for i, start in enumerate(sources) if start and not start.warp}
     result = []
-    for i, edge in enumerate(shape.edges):
-        if not edge.transfer:
+    for i, start in enumerate(sources):
+        if not start or not start.warp:
             continue
         while i is not None:
             result.append(i)
-            i = successors.pop(shape.edges[i].knots[-1], None)
-    return result if len(result) == len(links) else list(range(len(links)))
+            i = successors.pop(edges[i].knots[-1], None)
+    # Keep disconnected stations accessible while the user is rewiring them.
+    seen = set(result)
+    result.extend(i for i in range(len(edges)) if i not in seen)
+    return result
 
 
 def worker_chains(links, current, edits, shape=None):
@@ -356,7 +411,7 @@ def read_edge(key, data, transfer=False):
     if not isinstance(data, list) or not 2 <= len(data) <= 1500:
         raise ValueError("混合路段顶点数量无效")
     knots = []
-    source_of(data)
+    source = source_of(data)
     for i, row in enumerate(data):
         x, y, z, left, right = row[:5] if i == 0 else row
         if (
@@ -367,6 +422,9 @@ def read_edge(key, data, transfer=False):
             or max(map(abs, (*left, *right))) > size
         ):
             raise ValueError("混合路段高度或手柄无效")
+        if i == 0 and not isinstance(source, str):
+            # Rebuild the curve from the pad, without moving user vertices.
+            x, y, z = _legacy_starts.get(_coords(x, y, z), (x, y, z))
         knots.append(Knot(x, y, z, tuple(left), tuple(right)))
     edge = Edge(key, knots, transfer)
     edge.rebuild()
@@ -393,6 +451,8 @@ class TaskShape(Shape):
             self.__dict__.update(template.draft().__dict__)
         self.single = single
         self.route_owners = {}
+        self.mixed_stations = set()
+        self.mix_owners = {}
         self.drawing = True
         self.cuts = set()
         self.vertices = []
@@ -456,6 +516,34 @@ class TaskShape(Shape):
         for i, (a, b) in enumerate(self.wires):
             yield a, b, None, i
 
+    def mixed_knots(self):
+        """Mark connected runs, stopping at pads shared by independent departures."""
+        if not self.mix_owners and not self.mixed_stations:
+            return set()
+        adjacent = defaultdict(list)
+        for a, b, _, _ in self.lines():
+            if not a.warp:
+                adjacent[a].append(b)
+            if not b.warp:
+                adjacent[b].append(a)
+        mixed, seen = set(), set()
+        for start in adjacent:
+            if start in seen:
+                continue
+            pending, component, owners = [start], set(), set()
+            while pending:
+                k = pending.pop()
+                if k.warp or k in seen:
+                    continue
+                seen.add(k)
+                component.add(k)
+                if k.line in self.mix_owners:
+                    owners.add(self.mix_owners[k.line])
+                pending.extend(adjacent[k])
+            if len(owners) > 1 or any(k.line in self.mixed_stations for k in component):
+                mixed.update(component)
+        return mixed
+
     def is_pad(self, knot):
         return knot.warp and knot.geometry()[:3] in self.pads
 
@@ -481,7 +569,7 @@ class TaskShape(Shape):
         knot = Knot(x, nearby.y, z)
         self.vertices.append(knot)
         self.select([knot])
-        self.notice = "已添加顶点，点击顶点开始连线"
+        self.notice = "已添加顶点，切换到线编辑连接端点"
         return knot
 
     def wire_handles(self, a, b):
@@ -599,29 +687,48 @@ class TaskShape(Shape):
         self.notice = "已连接"
 
     def delete(self):
-        if not self.drawing and self.active not in self.vertices and not (self.cuts or self.wires):
-            return super().delete()
-        k = self.active
-        if not k or not k.vertex:
+        selected = {k for k in self.selection if k.vertex}
+        if not selected:
             return
         self.checkpoint()
-        for a, b, edge, i in list(self.lines()):
-            if edge and k in (a, b):
-                self.cuts.add((edge.key, i))
-        self.wires = [(a, b) for a, b in self.wires if k not in (a, b)]
-        if k in self.vertices:
-            self.vertices.remove(k)
+        for k in selected:
+            ends = [b if a is k else a for a, b, _, _ in self.lines() if k in (a, b)]
+            bridge = len(ends) == 2 and ends[0] is not ends[1] and not all(v.warp for v in ends)
+            self.wires = [(a, b) for a, b in self.wires if k not in (a, b)]
+            if k in self.vertices:
+                self.vertices.remove(k)
+            for edge in self.edges:
+                if k not in edge.knots:
+                    continue
+                i = edge.knots.index(k)
+                if i in (0, len(edge.knots) - 1):
+                    # Saved chest graph vertices can be shared edge endpoints.
+                    self.cuts.add((edge.key, 0 if not i else i - 1))
+                    continue
+                # Removing an interior knot shifts every later segment index.
+                # Preserve an existing cut on either side of the removed knot.
+                key = edge.key
+                broken = (key, i - 1) in self.cuts or (key, i) in self.cuts
+                self.cuts = {(name, j - int(name == key and j > i))
+                             for name, j in self.cuts if name != key or j != i}
+                if broken:
+                    self.cuts.add((key, i - 1))
+                edge.knots.pop(i)
+                edge.rebuild()
+            if bridge and not any({a, b} == set(ends) for a, b, _, _ in self.lines()):
+                self.wires.append(tuple(ends))
         self.clear_pick()
 
-    def routes(self):
+    def routes(self, *, preview=False):
         """Trace each independent departure. A pad does not join unrelated branches."""
-        self.gaps.clear()
+        gaps = set() if preview else self.gaps
+        gaps.clear()
         adj = defaultdict(list)
         for a, b, edge, i in self.lines():
-            left, right = (a.right, b.left) if edge else self.wire_handles(a, b)
+            left, right = (a.right, b.left) if edge or preview else self.wire_handles(a, b)
             adj[a].append((b, left, right))
             adj[b].append((a, right, left))
-        if self.route_owners:
+        if self.route_owners and not preview:
             seen = set()
             for root in adj:
                 if root.warp or root in seen:
@@ -635,23 +742,23 @@ class TaskShape(Shape):
                     component.add(k)
                     pending.extend(v for v, _, _ in adj[k])
                 if len({self.route_owners[k.line] for k in component if k.line in self.route_owners}) > 1:
-                    self.gaps.update(component)
+                    gaps.update(component)
                     raise ValueError("未开启混合扫荡，不能连接不同种族或任务的点位")
         # Compile each rooted tree to a walk. Reverse edges swap their
         # Bezier handles. Revisited stations are waypoints, never actions.
-        if self.single:
+        if self.single and not preview:
             # A saved return walk can contain several waypoint copies of
             # the same junction. Treat all copies as one physical location.
             neighbours = defaultdict(set)
             for k, adjacent in adj.items():
                 pos = k.geometry()[:3]
                 neighbours[pos].update(v.geometry()[:3] for v, _, _ in adjacent if v.geometry()[:3] != pos)
-            self.gaps.update(
+            gaps.update(
                 k
                 for k, adjacent in adj.items()
                 if not k.warp and (len(adjacent) > 2 or len(neighbours[k.geometry()[:3]]) > 2)
             )
-            if self.gaps:
+            if gaps and not preview:
                 raise ValueError("单线模式不允许分支，请先删除多余连线")
         routes, visited = {}, set()
         for pad in [k for k in adj if k.warp]:
@@ -664,7 +771,7 @@ class TaskShape(Shape):
                         trail.append((parent, incoming, outgoing))
                         continue
                     if k.warp or k in visited:
-                        self.gaps.update((parent, k))
+                        gaps.update((parent, k))
                         continue
                     visited.add(k)
                     trail.append((k, outgoing, incoming))
@@ -673,16 +780,64 @@ class TaskShape(Shape):
                         start, trail = k, []
                     children = [item for item in adj[k] if item[0] is not parent]
                     if not children and k.vertex and start is not pad:
-                        self.gaps.add(k)
+                        gaps.add(k)
                     stack.append((parent, (k, outgoing, incoming), True))
                     stack.extend((k, child, False) for child in reversed(children))
         for e in self.edges:
             end = e.knots[-1]
             if end not in routes:
-                self.gaps.add(end)
-        if self.gaps:
+                gaps.add(end)
+        if gaps and not preview:
             raise ValueError("存在断点、孤立点位、闭环或重复起点，请检查红圈处的路线")
         return routes
+
+    def visit_indices(self, routes=None):
+        if not (self.cuts or self.wires):
+            sources = [edge.knots[0] for edge in self.edges]
+        else:
+            if routes is None:
+                routes = self.routes(preview=True)
+            sources = [routes.get(edge.knots[-1], (None,))[0] for edge in self.edges]
+        return _visit_indices(self.edges, sources)
+
+    def profile_edges(self):
+        """Show the live graph without applying the draft or replacing editable knots."""
+        if not (self.cuts or self.wires):
+            for index in self.visit_indices():
+                yield self.edges[index]
+            return
+        routes = self.routes(preview=True)
+        segments = {}
+        for a, b, edge, i in self.lines():
+            samples = edge.samples[i] if edge else self.wire_curve(i).samples[0]
+            segments[a, b] = samples
+        used = set()
+        visible = set()
+        for index in self.visit_indices(routes):
+            end = self.edges[index].knots[-1]
+            if end not in routes:
+                continue
+            start, trail = routes[end]
+            knots = [start, *(k for k, _, _ in trail)]
+            parts = []
+            for a, b in pairwise(knots):
+                if (a, b) in segments:
+                    used.add((a, b))
+                    parts.append(segments[a, b])
+                else:
+                    used.add((b, a))
+                    parts.append([(1 - t, p) for t, p in reversed(segments[b, a])])
+            visible.update(knots)
+            yield Edge("", knots, start.warp, parts)
+        # A cut or unfinished connection must never draw a fictitious bridge.
+        for (a, b), samples in segments.items():
+            if (a, b) not in used:
+                yield Edge("", [a, b], a not in visible, [samples])
+                visible.update((a, b))
+        for edge in self.edges:
+            end = edge.knots[-1]
+            if end not in visible:
+                yield Edge("", [end], True)
 
     def apply_lines(self):
         routes = self.routes()

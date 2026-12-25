@@ -143,16 +143,6 @@ class ChestGraph(TaskShape):
         self.cuts.clear()
         self.clear_pick()
 
-    def delete(self):
-        k = self.active
-        if k in self.vertices and not self.drawing and self.degree(k) == 2:
-            ends = [b if a is k else a for a,b,_,_ in self.lines() if k in (a,b)]
-            super().delete()
-            if not all(v.warp for v in ends):
-                self.wires.append(tuple(ends))
-            return
-        super().delete()
-
     def reachable(self):
         adj = defaultdict(set)
         for a,b,_,_ in self.lines():

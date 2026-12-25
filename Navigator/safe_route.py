@@ -16,13 +16,18 @@ class Flight:
     edited: bool = False
 
 
-def departure_targets(route):
+def departure_targets(route, origin=None):
     """Return the first real destination and the rest of this leg, never the pad."""
     sections = getattr(route, "samples", None)
     if sections:
-        # An edited edge can have hundreds of samples between the transfer
-        # marker and the first knot. None of those samples is a destination.
-        return [sections[0][-1][1]] + [
+        # Join the first curve without revisiting the pad or cutting the
+        # bend. Never project beyond the first explicit waypoint.
+        first = sections[0]
+        start = len(first) - 1
+        if origin is not None and len(first) > 2:
+            nearest = min(range(len(first)), key=lambda i: first[i][1].distance(origin))
+            start = min(nearest + 1, len(first) - 1)
+        return [point for _, point in first[start:]] + [
             point for section in sections[1:] for _, point in section[1:]
         ]
     points = route.points

@@ -3,6 +3,7 @@
 import math
 from dataclasses import dataclass
 
+import background
 from model import Spot, alive
 
 CHASE_STOP = 9.0
@@ -37,7 +38,7 @@ def lock_in_reach(frame):
     )
 
 
-def active_attacker(frame, spot=None, *, chest=False):
+def active_attacker(frame, spot=None, *, chest=False, exclude=()):
     """Keep an eligible lock in reach. Pick the nearest combatant on reacquisition."""
     if not frame.scanned or not frame.in_battle:
         return None
@@ -47,7 +48,7 @@ def active_attacker(frame, spot=None, *, chest=False):
     members = {(p.object_id, p.group_id, p.slot): p for p in spot.sites} if spot else {}
     for entity, mob in frame.monsters.items():
         owner = frame.foes.get(entity)
-        if not mob or entity <= 0 or frame.target_hp == (entity, 0):
+        if entity in exclude or not mob or entity <= 0 or frame.target_hp == (entity, 0):
             continue
         engaged = entity in frame.attackers
         member = members.get(owner)
@@ -140,6 +141,7 @@ class Aim:
         self.tilts = 0
         self.pitch_gain = 0.1
         self.last_pitch = None
+        self.feedback = background.CameraFeedback()
 
     def aligned(self, frame, mob, turn, log):
         if self.entity != mob.entity:
@@ -188,6 +190,10 @@ class Aim:
         if abs(error) <= YAW_TOLERANCE:
             log(f"镜头已对准 · 水平偏差 {error:.1f}°")
             return True
+        if self.feedback.recover(frame, log):
+            self.last_seq = frame.seq
+            self.previous = None
+            return False
         if self.previous:
             old, move = self.previous
             measured = math.remainder(old - error, 360) / move

@@ -328,14 +328,15 @@ class Shape:
                 e.rebuild()
 
     def delete(self):
-        if self.active and self.active.vertex and len(self.selection) <= 1:
-            self.checkpoint()
-            for e in self.edges:
-                if self.active in e.knots:
-                    e.knots.remove(self.active)
-                    e.rebuild()
-                    break
-            self.select([])
+        selected = {k for k in self.selection if k.vertex}
+        if not selected:
+            return
+        self.checkpoint()
+        for edge in self.edges:
+            if not selected.isdisjoint(edge.knots[1:-1]):
+                edge.knots = [k for k in edge.knots if k not in selected]
+                edge.rebuild()
+        self.select([])
 
     def edits(self, *, current_only=False):
         self.validate()

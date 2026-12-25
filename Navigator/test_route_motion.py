@@ -226,6 +226,11 @@ class MotionTests(TestCase):
         self.assertEqual(path.nearest_flat(XYZ(30, -300, -6)), 150)
         self.assertEqual(path.at(150), XYZ(30, 150, 0))
 
+    def test_inserted_capture_rejoins_nearest_unfinished_line(self):
+        path = Path([XYZ(0, 0, 0), XYZ(50, 0, 0), XYZ(50, 0, 30)], preserve=True)
+        self.assertEqual(path.nearest_flat(XYZ(48, 70, 12), minimum=5), 62)
+        self.assertEqual(path.nearest_flat(XYZ(4, 0, 1), minimum=20), 20)
+
     def test_walk_to_line_before_mount_and_keep_next_corner(self):
         start = replace(state(), x=30, y=1, z=-9, in_battle=False, forward=(0, 0, 1))
         near = replace(start, z=-2, y=12)

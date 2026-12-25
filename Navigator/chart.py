@@ -22,10 +22,14 @@ from boss_avoid import RADIUS as BOSS_RADIUS
 from boss_avoid import same_family, zones_for
 from dialog_style import dialog_parent
 from icons import portrait, transfer_icon
-from model import BASE, BOSSES, MAPS, WORLDS
+from model import BASE, BOSSES, MAPS, NODE_LANDINGS, WORLDS, landing_node, waypoints
 from region_bosses import REGION_BOSSES, get_icon
 from route_book import highest
 from route_view import RouteView
+
+
+# Building icons stay on the map pins. Route geometry uses landing nodes.
+_TRANSFER_MARKERS = waypoints()
 
 
 @lru_cache(maxsize=1)
@@ -167,6 +171,15 @@ class Chart(QWidget, RouteView):
     def showing_detours(self):
         return self.avoid_boss and super().showing_detours
 
+    def sync_visit_order(self):
+        """Renumber by traversal without reordering the edges used as save keys."""
+        points = {p.line: p for p in self.route if hasattr(p, "line")}
+        lines = [self.shape.edges[i].knots[-1].line for i in self.shape.visit_indices()]
+        self.route = [points[line] for line in lines]
+        numbers = {line: n for n, line in enumerate(lines, 1)}
+        self.visit_numbers = {i: numbers[s.line] for i, s in enumerate(self.spots) if s.line in numbers}
+        return numbers
+
     def redraw(self):
         self.update()
         if self.expanded:
@@ -215,14 +228,6 @@ class Chart(QWidget, RouteView):
         layout.addLayout(tools)
         views = QButtonGroup(dlg)
         def switch_view(mode):
-            if mode and self.editing and (getattr(self.shape, "wires", None) or getattr(self.shape, "cuts", None)):
-                try:
-                    self.shape.apply_lines()
-                except ValueError as exc:
-                    self.shape.notice = str(exc)
-                    views.button(0).setChecked(True)
-                    self.expanded.edit_changed()
-                    return
             self.expanded.set_profile(mode)
         views.idClicked.connect(switch_view)
         for text, mode in (("俯视图", False), ("高度图", True)):
@@ -232,6 +237,12 @@ class Chart(QWidget, RouteView):
             views.addButton(btn, int(mode))
             tools.addWidget(btn)
         tools.addStretch()
+        if hasattr(self, "point_button"):
+            source = self.point_button
+            button = self.expanded.point_button = QPushButton(source.text())
+            button.setVisible(not source.isHidden())
+            button.clicked.connect(source.click)
+            tools.addWidget(button)
         if self.editing:
             if hasattr(self.shape, "drawing"):
                 modes = QButtonGroup(dlg)
@@ -248,7 +259,7 @@ class Chart(QWidget, RouteView):
                     tool.setChecked(index == int(self.shape.drawing))
                     modes.addButton(tool, index)
                     tools.addWidget(tool)
-            tools.addWidget(QLabel("拖动顶点或手柄 · Ctrl+Z 撤销"))
+            tools.addWidget(QLabel("框选后按退格键删顶点 · Ctrl+Z 撤销"))
             finish = QPushButton("返回编辑")
             finish.clicked.connect(dlg.accept)
             tools.addWidget(finish)
@@ -339,7 +350,7 @@ class Chart(QWidget, RouteView):
                 return
             if event.key() == Qt.Key_Z and event.modifiers() & Qt.ControlModifier:
                 self.shape.undo()
-            elif event.key() in (Qt.Key_Delete, Qt.Key_Backspace):
+            elif event.key() == Qt.Key_Backspace:
                 self.shape.delete()
             else:
                 return super().keyPressEvent(event)
@@ -376,6 +387,10 @@ class Chart(QWidget, RouteView):
         for point, node in self.landing_hits:
             delta = pos - point
             if hypot(delta.x(), delta.y()) <= 8:
+                if node.id in NODE_LANDINGS:
+                    marker = _TRANSFER_MARKERS[self.world][node.id]
+                    distance = hypot(marker.x - node.x, marker.z - node.z)
+                    return f"{marker.name} · 传送落点\n距建筑 {distance:.1f} 米"
                 boss = REGION_BOSSES[node.id]
                 return f"{boss.name} · 传送落点\n距首领 {boss.dist(node):.1f} 米"
         boss = self.boss_at(pos)
@@ -436,14 +451,8 @@ class Chart(QWidget, RouteView):
 
     def mouseReleaseEvent(self, event):
         if self.drag:
-            if (self.drag[0] == "box" and not self.profile and hasattr(self.shape, "place")
-                    and (event.position() - self.drag[2]).manhattanLength() < 3):
-                box = self.bounds()
-                if box.contains(event.position()):
-                    _, cx, cz, size = MAPS[self.world]
-                    rel = (event.position() - box.center()) / box.width()
-                    self.shape.place(cx + size * rel.x(), cz - size * rel.y())
-                    self.edit_changed()
+            if self.drag[0] == "box" and event.button() == Qt.LeftButton:
+                self.finish_box(event)
             self.drag = None
             self.marquee = None
             self.update()
@@ -600,12 +609,7 @@ class Chart(QWidget, RouteView):
             p.restore()
         if self.overview is not None:
             for path, transfer, inserted in self.overview:
-                if inserted:
-                    for color, width in [("#412052", 5), ("#ff98f1", 2.8)]:
-                        p.setPen(QPen(QColor(color), width, Qt.DashLine if transfer else Qt.SolidLine))
-                        p.drawPolyline(QPolygonF([xy(v) for v in path]))
-                else:
-                    self.paint_leg(p, xy, path, transfer)
+                self.paint_leg(p, xy, path, transfer, mixed=inserted)
         elif detours:
             self.segments = []
             self.hit_items = []
@@ -645,10 +649,13 @@ class Chart(QWidget, RouteView):
                     pen(color, width)
                     p.drawLine(xy(previous), xy(point))
             previous = point
-        for n in self.nodes.values():
-            if n.id in BOSSES:
+        markers = _TRANSFER_MARKERS[self.world]
+        pins = {n.id: n for n in self.nodes.values()}
+        pins.update((n.id, n) for n in self.transfers.values())
+        for n in pins.values():
+            if n.id in BOSSES or (n.id in NODE_LANDINGS and n.id not in markers):
                 continue
-            q = xy(n)
+            q = xy(markers.get(n.id, n))
             size = (37 if side >= 600 else 25) + (5 if n.id in transfer_ids else 0)
             icon = transfer_icon("简易" in n.name)
             center = q - QPointF(0, size * 0.29)
@@ -763,10 +770,10 @@ class Chart(QWidget, RouteView):
                     Qt.AlignCenter,
                     str(order[spot.line]),
                 )
-        landings = {n.id: n for n in self.nodes.values() if n.id in BOSSES}
-        landings.update({n.id: n for n in self.transfers.values() if n.id in BOSSES})
-        for node in landings.values():
-            if BOSSES[node.id].world != self.world:
+        for node in pins.values():
+            if node.id in markers and node.id in NODE_LANDINGS:
+                node = landing_node(node)
+            elif node.id not in BOSSES or BOSSES[node.id].world != self.world:
                 continue
             q = xy(node)
             self.landing_hits.append((q, node))

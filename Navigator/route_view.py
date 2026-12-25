@@ -13,6 +13,9 @@ from model import MAPS
 from system_path import Knot
 
 
+MIXED_COLOR = "#ff98f1"
+
+
 def display_legs(edge, transfer, original=None):
     """Only the first curve leaves the landing. Later knots are normal flight."""
     points = edge.points if original is None else original
@@ -95,9 +98,9 @@ class RouteView:
             if on
             else "单线模式 · 点线删除，连接两端，不允许分支。"
             if self.wiring() and self.shape.single
-            else "点线删除，Shift 点线接出分支，或选中端点后点线连接。"
+            else "点线删除，依次点击两个端点连线，点空白取消。"
             if self.wiring()
-            else "左键框选或拖动，点线加点，右键或中键拖动平移。手柄 Ctrl 单侧，Shift 对称，右键单击删顶点。"
+            else "拖动空白框选，单击加点，退格键删选中顶点，右键或中键拖动平移。手柄 Ctrl 单侧，Shift 对称，右键单击删顶点。"
             if self.editing
             else self.help_text
         )
@@ -132,9 +135,14 @@ class RouteView:
                 yield line, points
 
     @staticmethod
-    def paint_leg(p, xy, points, transfer):
+    def paint_leg(p, xy, points, transfer, *, mixed=False):
         path = QPolygonF([xy(v) for v in points])
         style = Qt.DashLine if transfer else Qt.SolidLine
+        if mixed:
+            for color, width in (("#412052", 5), (MIXED_COLOR, 2.8)):
+                p.setPen(QPen(QColor(color), width, style))
+                p.drawPolyline(path)
+            return
         p.setPen(QPen(QColor("#173d47"), 4))
         p.drawPolyline(path)
         p.setPen(QPen(QColor("#86fff1" if transfer else "#ffe483"), 2.4, style))
@@ -146,9 +154,12 @@ class RouteView:
     def paint_curves(self, p, xy):
         self.segments = []
         if self.editing and hasattr(self.shape, "lines"):
+            mixed = self.shape.mixed_knots()
             for a, b, edge, i in self.shape.lines():
                 part = edge.samples[i] if edge else self.shape.wire_curve(i).samples[0]
-                if edge:
+                if a in mixed or b in mixed:
+                    self.paint_leg(p, xy, [v for _, v in part], a.warp or b.warp, mixed=True)
+                elif edge:
                     points = [v for _, v in part]
                     active = getattr(self.shape,"active_paths",None)
                     if (active is not None and not self.shape.changed(edge)
@@ -200,7 +211,7 @@ class RouteView:
         for edge in self.shape.edges:
             if self.editing and self.shape.movable_stops:
                 end = edge.knots[-1]
-                if not end.warp:
+                if end.line is not None:
                     self.hit_items.append((xy(end), end, "vertex"))
             for k in edge.knots[1:-1]:
                 pos = xy(k)
@@ -264,32 +275,24 @@ class RouteView:
                     break
         if self.wiring() and event.button() in (Qt.LeftButton, Qt.RightButton):
             shape = self.shape
+            # A task station can also be selected for its point action when
+            # its two connections are full. Do not intercept a second endpoint.
+            select_station = (event.button() == Qt.LeftButton and item and item[1].line
+                              and hasattr(self, "point_button") and shape.pending is None)
             if event.button() == Qt.RightButton:
-                if item and item[1].vertex:
-                    shape.select([item[1]])
-                    shape.delete()
-                else:
-                    shape.clear_pick()
+                shape.clear_pick()
             elif item:
                 shape.connect(item[1])
             elif found := nearest_line(pos, self.segments):
-                if shape.pending or event.modifiers() & Qt.ShiftModifier:
-                    shape.branch_at(*found)
-                else:
-                    shape.cut(*found[:2])
+                shape.cut(*found[:2])
             else:
-                box = self.bounds()
-                if box.contains(pos):
-                    _, cx, cz, size = MAPS[self.world]
-                    rel = (pos - box.center()) / box.width()
-                    k = shape.place(cx + size * rel.x(), cz - size * rel.y())
-                    if shape.pending:
-                        shape.connect(k)
+                shape.clear_pick()
+                self.drag = ("box", None, pos, False)
             self.edit_changed()
+            if select_station:
+                self.select_line(item[1].line)
             return True
         if self.editing and event.button() == Qt.RightButton and item:
-            if len(self.shape.selection) > 1:
-                return True
             self.shape.select([item[1]])
             self.shape.delete()
             self.edit_changed()
@@ -338,6 +341,21 @@ class RouteView:
             return True
         return False
 
+    def finish_box(self, event):
+        _, _, pos, moved = self.drag
+        if moved or (event.position() - pos).manhattanLength() >= 5:
+            self.route_move(event)
+            return
+        if self.profile or self.wiring():
+            return
+        if hasattr(self.shape, "place"):
+            box = self.bounds()
+            if box.contains(pos):
+                _, cx, cz, size = MAPS[self.world]
+                rel = (pos - box.center()) / box.width()
+                self.shape.place(cx + size * rel.x(), cz - size * rel.y())
+                self.edit_changed()
+
     def select_line(self, line):
         for i, s in enumerate(self.spots):
             if s.line == line:
@@ -352,6 +370,10 @@ class RouteView:
             self.scroll_profile(offset - event.position().x())
             return True
         if side == "box":
+            if not started:
+                if (event.position() - offset).manhattanLength() < 5:
+                    return True
+                self.drag = (side, k, offset, True)
             self.marquee = QRectF(offset, event.position()).normalized()
             self.shape.select(
                 [
@@ -561,6 +583,7 @@ class RouteView:
             for i, v in enumerate((s for s in self.route if hasattr(s, "line")), 1)
         }
         order.update(getattr(self, "chest_numbers", {}))
+        mixed = self.shape.mixed_knots() if hasattr(self.shape, "mixed_knots") else set()
         for part in sections:
             poly = QPolygonF()
             for d, y, k in part:
@@ -572,7 +595,8 @@ class RouteView:
                 if k and box.left() - 4 <= pt.x() <= box.right() + 4:
                     markers.append((pt, k))
             if len(poly) > 1:
-                p.setPen(QPen(QColor("#68e2c1"), 2.2))
+                color = MIXED_COLOR if part[-1][2] in mixed else "#68e2c1"
+                p.setPen(QPen(QColor(color), 2.2))
                 p.drawPolyline(poly)
         labels = []
         for pt, k in markers:
