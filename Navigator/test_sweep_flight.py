@@ -30,6 +30,23 @@ class SweepFlightTests(TestCase):
         self.travel.keys = keys
         self.travel.next = Mock()
 
+    def test_combat_arrival_ignores_height_only_at_the_final_station(self):
+        t = self.travel
+        t.strict = True
+        near = replace(self.air, z=13, y=165)
+        self.assertFalse(t.at_combat_station(near, self.spot))
+        t.combat_radius = 7
+        self.assertFalse(t.at_combat_station(replace(near, x=1), self.spot))
+        self.assertFalse(t.at_combat_station(near, XYZ(0, 165, 13)))
+        self.assertIs(t.approach(near, self.spot, keep_mount=True), near)
+        low = replace(near, y=40)
+        route = safe_route.Flight([low, self.spot], False)
+        self.assertIs(t.replay(route, low), low)
+        t.next.assert_not_called()
+        detour = Path([near, XYZ(20, 165, 20), self.spot], preserve=True)
+        self.assertFalse(t.at_combat_station(near, detour.end, detour, 0))
+        self.assertTrue(t.at_combat_station(near, detour.end, detour, detour.length))
+
     def test_ground_shift_requires_held_w_and_verified_forward_progress(self):
         t = self.travel
         f = replace(self.air, mount=0, current=101)

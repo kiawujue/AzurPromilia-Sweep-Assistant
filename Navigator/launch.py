@@ -74,6 +74,7 @@ def start(
     mixed=None,
     system=False,
     scheduled=False,
+    next_sweep=False,
     precise=None,
     task_started=None,
     test_path=False,
@@ -84,6 +85,8 @@ def start(
     avoid_boss=False,
     include_boss=True,
     from_menu=False,
+    idle_pause=False,
+    idle_home=False,
     pause_only=False,
     resume_only=False,
     defense_test=False,
@@ -111,6 +114,8 @@ def start(
         args.append("--system-path")
     if scheduled:
         args.append("--scheduled")
+        if sweep and next_sweep:
+            args.append("--next-sweep")
         if precise is not None:
             args.append("--precise" if precise else "--normal-navigation")
     if task_started is not None:
@@ -142,7 +147,11 @@ def start(
         args.extend(["--transfers", json.dumps(transfers, separators=(",", ":"))])
     if sweep:
         args.extend(["--sweep", ",".join(str(int(i)) for i in sweep)])
-    if pause_only:
+    if idle_pause:
+        args.append("--idle-pause")
+    elif idle_home:
+        args.append("--idle-home")
+    elif pause_only:
         args.append("--pause")
     elif resume_only:
         args.append("--resume")

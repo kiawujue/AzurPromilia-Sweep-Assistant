@@ -26,6 +26,7 @@ SKILL_UNCATCHABLE = 5
 SYNC_TIMEOUT = 2.0  # Allow a normal 12-poll group refresh after landing.
 SCAN_RANGE = 45  # Matches the live actor filter in catch_reader.lua.
 CATCH_RANGE = 12.0
+CAPTURE_TIMEOUT = 60
 MATCH_RANGE = 7.0
 RETURN_RANGE = 9.0
 RETURN_STOP = 6.0
@@ -47,6 +48,10 @@ class MissingCaptureSample(RuntimeError):
 
 class CapturePending(Exception):
     """A new protected monster appeared during a normal battle."""
+
+
+class CaptureTimeout(RuntimeError):
+    """Skip without reporting a catch or falling through to normal attacks."""
 
 
 class RainbowEmpty(RuntimeError):
@@ -1507,21 +1512,30 @@ class Catcher:
         target_id = 0
         rage_capture_hold = None
         waiting_bar = None
+        damage_check = None
         last_wait = self.boss_wait
         best_range = math.inf
         progress = time.monotonic()
+        deadline = progress + CAPTURE_TIMEOUT
         combat_since_progress = False
         last_update = progress
         rejection = None
-        waiting_since = None
+
+        def check_deadline(now):
+            if now >= deadline:
+                self.stop_walk()
+                detail = "，BOSS 总血量或血条状态未确认" if waiting_bar else ""
+                raise CaptureTimeout(f"捕捉 {CAPTURE_TIMEOUT} 秒未确认成功{detail}")
+
         while True:
             time.sleep(0.012)
             f, s = self.sample()
             now = time.monotonic()
             if self.boss_wait != last_wait:
+                deadline += self.boss_wait - last_wait
                 last_wait = self.boss_wait
                 last_update = now
-                stable = rejection = waiting_since = empty = None
+                stable = rejection = empty = None
                 progress = now
                 best_range = math.inf
             if self.riding and not f.mounted:
@@ -1529,6 +1543,7 @@ class Catcher:
             if (not self.riding and f.mount != 0) or not rotation.active(f) or rotation.active(f).hp <= 0:
                 raise RuntimeError("角色当前无法捕捉")
             if s.ms == last_ms:
+                check_deadline(now)
                 if now - last_update >= 0.15:
                     self.stop_walk()
                 if now - last_update > model.RECOVERY_SECONDS:
@@ -1537,6 +1552,7 @@ class Catcher:
             last_update = now
             # Only coalesce rejection messages from consecutive reticle samples.
             previous_rejection, rejection = rejection, None
+            prior_check, damage_check = damage_check, None
             if last_ms is not None and not 0 < s.ms - last_ms <= 150:
                 previous_rejection = None
             last_ms = s.ms
@@ -1550,9 +1566,13 @@ class Catcher:
                 if candidates:
                     self.receipts.append(candidates)
                 continue
+            completed_before = len(self.completed)
             if self.reconcile(f, s, now, previous_stock):
                 progress = now
                 combat_since_progress = False
+            if len(self.completed) > completed_before:
+                deadline = now + CAPTURE_TIMEOUT
+            check_deadline(now)
             previous_stock = s.stock
             combat_since_progress |= bool(f.in_battle)
             if self.guard_attack(f, now):
@@ -1578,8 +1598,6 @@ class Catcher:
                     progress = now
                 stable = None
                 continue
-            if waiting_since is not None and now - waiting_since > 90:
-                raise RuntimeError("目标长时间处于禁捕状态，已停止以保护目标")
             deferred = {e: until for e, until in deferred.items() if now < until}
             m, card = self.select(f, s, target_id, deferred)
             reason = s.wait_reason(m, card) if m and card else ""
@@ -1615,7 +1633,8 @@ class Catcher:
                     progress = time.monotonic()
                     continue
                 else:
-                    raise RuntimeError("长时间无法确认捕捉目标或星结卡，已停止以保护目标")
+                    # Recheck availability without resetting the 60 s budget.
+                    progress = now
             if self.riding and m and m.boss(s.world):
                 raise RetrySegment("骑乘捕捉中发现首领，重新核对点位")
             if m and target_id != m.entity:
@@ -1629,7 +1648,7 @@ class Catcher:
                 best_range = math.inf
                 wrong_since = None
                 stable = None
-                rejection = waiting_since = None
+                rejection = None
                 exempt = m.pet if m.boss(f.world) else None
                 if (m.obj, m.group, m.slot) in self.siblings:
                     self.log(f"同站分散成员 · #{m.entity} 优先捕捉")
@@ -1733,7 +1752,7 @@ class Catcher:
                 waiting_bar = None
                 if self.rage_defense(f, m, now):
                     self.stop_walk()
-                    stable = rejection = waiting_since = None
+                    stable = rejection = None
                     progress = now
                     if s.active and not s.held and now >= self.next_mode:
                         self.close_mode()
@@ -1745,7 +1764,7 @@ class Catcher:
                     if rage_capture_hold != m.entity:
                         self.log(f"BOSS #{m.entity} 已达捕捉线，狂暴期间暂缓投卡")
                     rage_capture_hold = m.entity
-                    stable = rejection = waiting_since = None
+                    stable = rejection = None
                     progress = now
                     if s.active and not s.held and now >= self.next_mode:
                         self.close_mode()
@@ -1763,12 +1782,27 @@ class Catcher:
                 if self.pending_throws:
                     continue
                 if s.active:
+                    # While already aiming, a transient capture-line change
+                    # must not immediately send the player back into combat.
+                    key = (m.entity, s.hero, s.card, s.aimed, m.catch_limit)
+                    if s.reject == 4:
+                        if s.aimed != m.entity or s.card != card or not s.ready or card not in s.available:
+                            continue
+                        since = now
+                        if prior_check and prior_check[0] == key and 0 < s.ms - prior_check[1] <= 150:
+                            since = prior_check[2]
+                        damage_check = key, s.ms, since
+                        if now - since < 0.5:
+                            continue
                     self.close_mode()
                     self.next_mode = now + 0.32
                     continue
                 if plan is None:
                     raise RuntimeError("缺少 BOSS 捕捉战斗方案，已暂停")
+                damage_start = time.monotonic()
                 self.weaken(f, m, plan)
+                deadline += time.monotonic() - damage_start
+                last_wait = self.boss_wait
                 # Reacquire immediately on a fresh scan. A hero's ability to
                 # jump or move is not a prerequisite for attacking or defending.
                 progress = time.monotonic()
@@ -1875,8 +1909,6 @@ class Catcher:
                         self.log(f"游戏暂不允许捕捉 · 原因 {s.reject} · 暂停投卡")
                 if s.reject == SKILL_UNCATCHABLE:
                     deferred[m.entity] = now + 1.5
-                    if waiting_since is None:
-                        waiting_since = now
                     progress = now
                 continue
             if not s.aligned(m, card, require_ready=False):
@@ -1899,7 +1931,6 @@ class Catcher:
             self.driver.guard()
             self.throw()
             released_at = time.monotonic()
-            waiting_since = None
             error = f" · 中心偏差 {m.screen_offset:.2%} 屏高" if m.screen_offset is not None else ""
             if not centered:
                 error += " · 持续吸附确认"

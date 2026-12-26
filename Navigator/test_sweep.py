@@ -177,7 +177,9 @@ class SweepTests(TestCase):
         ):
             travel.return_value.run.side_effect = lambda route=None: events.append("arrival")
             battle.return_value.run.side_effect = fight
-            tracker.Driver.run_sweep(d, [s.line for s in self.spots], 500001)
+            with patch("home_idle.checkpoint", return_value=None) as home:
+                tracker.Driver.run_sweep(d, [s.line for s in self.spots], 500001)
+            self.assertEqual(home.call_count,len(self.spots))
         # Finish the current continuous leg, then omit the three newly empty legs.
         self.assertEqual(events, ["arrival", "battle", "arrival"])
         self.assertEqual([c.args[2] for c in d.transfer.call_args_list], [1000012])
@@ -249,6 +251,67 @@ class SweepTests(TestCase):
             + ["move", "clear"]
             + ["transfer", "move", "clear", "followup"],
         )
+
+    def test_collateral_aggro_skips_empty_tail_and_switches_only_after_transfer(self):
+        targets = self.spots[:3]
+        lines = [s.line for s in targets]
+        self.f.in_battle = False
+        self.f.forward = (0, 0, 1)
+        d = Mock()
+        d.wait.return_value = self.f
+        events = []
+
+        def transfer(goal, frame, node):
+            events.append((node, frame.in_battle))
+            frame.in_battle = False
+            return frame
+
+        def prepare(plan, frame, **kwargs):
+            self.assertFalse(frame.in_battle)
+            events.append("opener")
+            return frame
+
+        def fight(*args, **kwargs):
+            if d.spot.line == lines[0]:
+                for spot in targets[:2]:
+                    self.f.groups[spot.object_id] = (spot.group_id, "0" * spot.capacity, "L")
+                self.f.in_battle = True
+                self.f.locked = 76543
+                self.f.foes[76543] = (98765, 123, 0)
+                events.append("clear")
+            return True
+
+        d.transfer.side_effect = transfer
+        d.prepare_opener.side_effect = prepare
+        with (patch.object(tracker, "log"), patch.object(tracker, "Travel") as move,
+              patch.object(tracker, "fight_site", side_effect=fight),
+              patch("home_idle.checkpoint", return_value=None) as home):
+            tracker.Driver.run_sweep(d, lines, 500001, lines, 1000004, [1000004, None, 1000015])
+            move.return_value.finish_battle.assert_not_called()
+            self.assertEqual(move.return_value.run.call_count, 2)
+            home.assert_called_once_with(d, "奇波扫荡第 3 站结束")
+        start = events.index("clear")
+        self.assertEqual(events[start:start + 3], ["clear", (1000015, True), "opener"])
+
+    def test_scheduled_route_hands_off_unrelated_combat_to_next_sweep(self):
+        d = Mock()
+        self.f.in_battle = False
+        d.wait.return_value = self.f
+        d.prepare_opener.return_value = self.f
+        spot = self.spots[0]
+
+        def clear(*args, **kwargs):
+            self.f.in_battle = True
+            self.f.groups[spot.object_id] = (spot.group_id, "0" * spot.capacity, "L")
+            return True
+
+        with (patch.object(tracker, "log"), patch.object(tracker, "Travel") as move,
+              patch.object(tracker, "fight_site", side_effect=clear),
+              patch("home_idle.checkpoint") as home):
+            tracker.Driver.run_sweep(d, [spot.line], 500001, scheduled=True, next_sweep=True)
+            move.return_value.finish_battle.assert_not_called()
+            home.assert_not_called()
+            d.prepare_opener.assert_called_once()
 
     def test_blocked_departure_pauses_once_and_aborts_sweep(self):
         d = Mock()

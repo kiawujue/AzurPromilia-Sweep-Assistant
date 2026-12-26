@@ -928,6 +928,7 @@ class Collector:
         pending_node = None
         arrival_node = landed
         opener_pending = True
+        from home_idle import checkpoint
         for i, step in enumerate(pending, 1):
             driver.deadline = time.monotonic() + 180
             if i > 1:
@@ -937,6 +938,7 @@ class Collector:
             ident = step.spot.line
             box = stops[ident]
             if sample.active.get(ident) != box or (world, ident) in self.daily.read():
+                checkpoint(driver, f"野生宝箱 #{ident} 跳过")
                 continue
             number = numbers.get(ident, ident)
             node, pending_node = pending_node, None
@@ -1074,6 +1076,7 @@ class Collector:
                 finally:
                     mover.navigation.select("-")
                     mover.keys()
+            checkpoint(driver, f"野生宝箱 #{number} 结束")
         self.log(
             f"{WORLDS[world]} · 已确认领取 {done}/{len(stops)} 个 · 未确认或跳过 {len(stops) - done} 个"
         )

@@ -33,6 +33,7 @@ from dialog_style import dialog_parent
 from mixed_sweep import Stop, sections
 from model import DATA, WORLDS, Spot, located, target, transfer_nodes
 from system_path import Shape
+from theme import LOG_PAGE
 
 
 @dataclass
@@ -716,7 +717,7 @@ class Overview(QFrame):
                 t.radius.valueChanged.connect(lambda: t.edit_task() if not t.loading else None)
             self.mixing.setEnabled(not t.active)
         self.mixing.setVisible(page == 2 and not self.chart.editing)
-        visible = page == 2 or (page == 5 and self.enabled)
+        visible = page == 2 or (page == LOG_PAGE and self.enabled)
         button = host.run_log.map_toggle
         with QSignalBlocker(button):
             button.setChecked(self.enabled)
@@ -760,11 +761,11 @@ class Overview(QFrame):
 
     def queue(self):
         self.game_cache.clear()
-        if self.page == 2 or (self.enabled and self.page == 5):
+        if self.page == 2 or (self.enabled and self.page == LOG_PAGE):
             self.delay.start()
 
     def observe(self, frame):
-        if self.page not in (2, 5) or (self.isHidden() and not self.preview_check.isChecked()):
+        if self.page not in (2, LOG_PAGE) or (self.isHidden() and not self.preview_check.isChecked()):
             return
         self.chart.hero = frame if frame and frame.world == self.chart.world else None
         self.chart.update()
@@ -798,7 +799,7 @@ class Overview(QFrame):
                 self.queue()
 
     def refresh(self):
-        if self.chart.editing or self.isHidden() or self.page not in (2, 5):
+        if self.chart.editing or self.isHidden() or self.page not in (2, LOG_PAGE):
             return
         host, chart = self.host, self.chart
         # Multiple task families share this map, so no single family is exempt.

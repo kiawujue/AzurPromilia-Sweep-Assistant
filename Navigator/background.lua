@@ -3,9 +3,9 @@ do
     local folder=__PROFILE__
     local name='KiboBackground'
     local b=rawget(_G,name)
-    if b and (b.folder~=folder or not b.cameraReset) then b.dispose(); b=nil end
+    if b and (b.folder~=folder or not b.homeQuantity) then b.dispose(); b=nil end
     if not b then
-        b={folder=folder,physical={},cameraReset=true}
+        b={folder=folder,physical={},cameraReset=true,homeQuantity=true}
         local file=S.IO.File
         local cmd,ack=folder..'bg.cmd',folder..'bg.ack'
         local input,keyboard,mouse,submitKeyboard,submitMouse
@@ -192,6 +192,20 @@ do
         end
         local function apply(op,list,x,y,w,h)
             local kb,ms=prepare()
+            if op=='quantity' then
+                -- Virtual key states do not provide TMP with text input.
+                -- Only replace digits in the focused home quantity editor.
+                local group=S.Enum.GetValues(typeof(CS.Azur.Gameplay.EUIGroup))[0]
+                local page=C_UIMgr.GetTopPage(group)
+                local name=page and (page.pageName or page.name)
+                if list~='-' or not x or x<1 or x>999999 or
+                    not ((y==1 and name=='pageHomeCropBox') or (y==2 and name=='pageProduct')) then return end
+                local field=page.gameObject:GetComponentInChildren(typeof(CS.TMPro.TMP_InputField))
+                if not field or not field.isFocused or tonumber(field.text)~=w then return end
+                field.text=tostring(x)
+                field:DeactivateInputField()
+                return
+            end
             if op=='probe' then
                 release()
                 b.pos=nil

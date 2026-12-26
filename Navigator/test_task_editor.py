@@ -38,6 +38,8 @@ class TaskEditorTests(TestCase):
         )
         host = self.host = QWidget()
         host.world, host.mode, host.pet = 100, book.NAME, 500001
+        host.frame = model.Frame(1, 100, 0, 0, 0, 1920, 1080, "play", top_page="pageMainMenu", in_battle=False)
+        host.home_active = False
         host.pools = {w: model.transfer_nodes(w) for w in model.WORLDS}
         host.book = {}
         for w, pets in ((100, (500001, 500206)), (101, (500516, 500518))):
@@ -113,6 +115,143 @@ class TaskEditorTests(TestCase):
             with patch("tasks.date") as day:
                 day.today.return_value.isoformat.return_value = "2099-01-01"
                 self.assertFalse(t.done_today(t.items[1]))
+
+    def test_idle_editor_and_run(self):
+        t = self.t
+        t.name.setText("挂机测试")
+        for permanent in (False, True):
+            t.open_picker(None)
+            t.step_type.setCurrentIndex(t.step_type.findData(tasks.IDLE))
+            t.idle_fields[1].setValue(0)
+            self.assertFalse(t.apply_button.isEnabled())
+            t.idle_fields[2].setValue(5)
+            t.idle_mode.setCurrentIndex(int(permanent))
+            t.append()
+        expected = [[0, tasks.IDLE, 0, 5], [0, tasks.IDLE, 0, 0]]
+        self.assertEqual(t.items, expected)
+        doc = tasks.task_document(self.host, t.draft())
+        self.assertEqual(tasks.unpack_task(self.host, doc, [])[0]["items"], expected)
+        self.assertFalse(tasks.valid_step([0, tasks.IDLE, 0, -1]))
+        signals = QSignalSpy(t.home_interval)
+        with patch("tasks.monotonic", return_value=1) as clock, patch("tasks.background.stop_pressed", return_value=False):
+            t.run()
+            self.assertEqual(t.phase, "idling")
+            self.assertEqual(t.due, 6)
+            clock.return_value = 6
+            t.tick()
+            self.assertEqual(t.pos, 1)
+            self.assertIsNone(t.due)
+            clock.return_value = 66
+            t.tick()
+            t.tick()
+            self.assertEqual(signals.count(), 1)
+            self.assertTrue(t.active)
+            t.stop()
+            self.assertFalse(t.active)
+            tasks.start.assert_not_called()
+
+    def test_idle_restores_game_once_and_never_in_background(self):
+        t = self.t
+        self.host.game_pid = 88
+        t.name.setText("挂机前台测试")
+        t.items = [[0, tasks.IDLE, 0, 0]]
+        with (
+            patch("tasks.background.enabled", False),
+            patch("tasks.background.stop_pressed", return_value=False),
+            patch("tasks.game_window", return_value=42) as window,
+            patch("tasks.win32process.GetWindowThreadProcessId", return_value=(1, 88)),
+            patch("tasks.win32gui") as gui,
+        ):
+            gui.IsIconic.return_value = True
+            gui.GetForegroundWindow.side_effect = [1, 42]
+            t.run()
+            t.next_home_check = 0
+            t.tick()
+            t.stop()
+            with patch("tasks.background.enabled", True):
+                t.run()
+                t.stop()
+            window.assert_called_once_with(88)
+            gui.ShowWindow.assert_called_once_with(42, tasks.win32con.SW_RESTORE)
+            gui.SetForegroundWindow.assert_called_once_with(42)
+
+    def test_idle_pauses_before_countdown_then_runs_home(self):
+        t = self.t
+        t.name.setText("挂机暂停测试")
+        t.items = [[0, tasks.IDLE, 0, 120]]
+        self.host.frame.top_page = "pageMainCity"
+        self.host.home_active = True
+        from unittest.mock import MagicMock
+        self.host.home_page = MagicMock()
+        self.host.home_page.cfg = {"master": True, "idle_seconds": 5}
+        with (patch("tasks.start") as start, patch("tasks.finished",return_value=True),
+              patch("tasks.win32process.GetExitCodeProcess",return_value=0),
+              patch("tasks.background.stop_pressed",return_value=False),
+              patch("tasks.monotonic",return_value=1) as clock):
+            t.run()
+            self.assertEqual(t.phase,"idle_pause")
+            self.assertTrue(start.call_args.kwargs["idle_pause"])
+            clock.return_value=6
+            self.host.frame.top_page="pageMainMenu"
+            t.tick()
+            self.assertEqual(t.due,126)
+            self.assertEqual(t.phase,"idle_home")
+            self.assertTrue(start.call_args.kwargs["idle_home"])
+            t.tick()
+            self.assertEqual(t.phase,"idling")
+            self.assertEqual(start.call_count,2)
+            clock.return_value = 10
+            t.tick()
+            self.assertEqual(start.call_count, 2)
+            clock.return_value = 11
+            t.tick()
+            self.assertEqual(start.call_count,3)
+            t.tick()
+            t.stop()
+
+    def test_home_check_returns_to_round_wait_without_resetting_due_time(self):
+        from unittest.mock import MagicMock
+        t = self.t
+        self.host.home_active = True
+        self.host.home_page = MagicMock()
+        self.host.home_page.cfg = {"master": True, "idle_seconds": 5}
+        t.active, t.stopping, t.worker = True, False, None
+        t.round, t.task_started = 2, 0
+        t.interval.setValue(90)
+        with (patch("tasks.start") as start, patch("tasks.finished",return_value=True),
+              patch("tasks.win32process.GetExitCodeProcess",return_value=0),
+              patch("tasks.background.stop_pressed",return_value=False),
+              patch("tasks.monotonic",return_value=1) as clock):
+            t.begin_interval()
+            clock.return_value=5
+            t.tick()
+            start.assert_not_called()
+            clock.return_value=6
+            t.tick()
+            self.assertEqual(t.phase,"idle_home")
+            self.assertTrue(start.call_args.kwargs["idle_home"])
+            t.tick()
+            self.assertEqual(t.phase,"waiting")
+            self.assertEqual(t.due,91)
+            self.assertEqual(t.next_home_check,11)
+            t.active=False
+
+    def test_idle_interval(self):
+        t = self.t
+        t.name.setText("挂机循环")
+        t.items = [[0, tasks.IDLE, 0, 10]]
+        t.kind.setCurrentIndex(1)
+        t.rounds.setValue(2)
+        t.interval.setValue(90)
+        signals = QSignalSpy(t.home_interval)
+        with patch("tasks.monotonic", return_value=0) as clock, patch("tasks.background.stop_pressed", return_value=False):
+            t.run()
+            for sec in [10, 70, 71, 100, 101, 111]:
+                clock.return_value = sec
+                t.tick()
+            self.assertFalse(t.active)
+            self.assertEqual([signals.at(i)[0] for i in range(signals.count())], ["轮次等待", "轮次到期"])
+            tasks.start.assert_not_called()
 
     def test_round_limit_counts_complete_passes_and_survives_export(self):
         t = self.t

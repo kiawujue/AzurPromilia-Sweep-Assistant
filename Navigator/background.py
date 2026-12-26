@@ -78,7 +78,15 @@ class RunIsolation:
             return
         from route_preview import write
 
-        write(self.marker, f"{self.pid} {time.time_ns() // 1_000_000}")
+        for attempt in range(3):
+            try:
+                write(self.marker, f"{self.pid} {time.time_ns() // 1_000_000}")
+                break
+            except PermissionError:
+                # The game may briefly hold the heartbeat file open on Windows.
+                if attempt == 2:
+                    raise
+                time.sleep(0.01)
         self.updated = now
 
     def close(self):

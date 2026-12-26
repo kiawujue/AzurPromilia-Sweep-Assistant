@@ -23,8 +23,11 @@ depends={READER_ID}
         self.file = ROOT / "state/kibo.maplabels" / (uuid4().hex + ".txt")
         self.source = None
 
-    def start(self):
-        code = (BASE / "map_labels.lua").read_text("utf8")
+    def start(self, script="map_labels.lua"):
+        code = (BASE / script).read_text("utf8")
+        self.start_source(code)
+
+    def start_source(self, code):
         bridge = (
             (BASE / "skill_bridge.lua")
             .read_text("utf8")

@@ -9,6 +9,10 @@ from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QComboBox
 
 
+HOME_PAGE = 5
+LOG_PAGE = 6
+
+
 class ComboBox(QComboBox):
     """Keep the field in the scaled page but open its list in screen coordinates."""
 
@@ -25,6 +29,12 @@ def sync_scroll_widgets(view):
 
 
 PATHS = {
+    "home": "M2 11 12 3l10 8M5 10v11h5v-7h4v7h5V10",
+    "egg": "M20 14a8 8 0 1 1-16 0C4 9 8 2 12 2s8 7 8 12M8 14q0-2 1-3",
+    "leaf": "M4 19Q0 5 20 3Q23 22 6 19M3 22 15 10",
+    "pot": "M4 10h16l-2 10H6zM2 10h20M5 7h14M10 4h4",
+    "fire": "M12 2q9 8 8 13a8 8 0 0 1-16 0q0-3 4-7l1 5q4-5 3-11z",
+    "tools": "m3 20 11-11 2 2L5 22zM9 6l4-4 8 8-4 4z",
     "search": "M17 10.5a6.5 6.5 0 1 1-13 0 6.5 6.5 0 0 1 13 0M15.6 15.6 21 21",
     "plus": "M5 12h14M12 5v14",
     "edit": "M4 16 16 4q1.8-1.8 3.5 0l.5.5q1.8 1.8 0 3.5L8 20l-5 1zM14 6l4 4M12 21h9",

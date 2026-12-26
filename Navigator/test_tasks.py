@@ -86,6 +86,7 @@ class TaskTests(TestCase):
             patch("app.BOSS_SETTING", Path(tmp) / "boss.json"),
             patch("app.spawn_groups", return_value=catalog),
             patch("app.Session"),
+            patch("app.Loading.run_task", lambda _, work: work(lambda *args: None)),
             patch.object(book, "CACHE", Path(tmp) / "plans"),
             patch.object(rotation, "load", return_value=rotation.DEFAULT),
             patch("app.game_pid", return_value=1),

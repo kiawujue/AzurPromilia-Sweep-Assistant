@@ -134,8 +134,6 @@ class BackgroundTests(TestCase):
 
     def test_interval_resume_retries_timeout_and_expiry_before_one_escape(self):
         driver = self.background_driver()
-        driver.current_page = Mock(return_value="pageMainMenu")
-        driver.wait = Mock()
         self.reply = " old"
 
         def after_wait(delay):
@@ -145,8 +143,15 @@ class BackgroundTests(TestCase):
                 self.reply = " OK"
 
         driver.pause.side_effect = after_wait
-        with patch("world_map.MapLabels") as labels:
-            labels.return_value.wait_page.side_effect = [False, True, True]
+        # Resume runs inside Driver.wait. Exercise the real menu confirmation
+        # and the subsequent fresh group scan, mocking only the game frames.
+        world = next(iter(tracker.WORLDS))
+        frames = [
+            SimpleNamespace(seq=seq, top_page="pageMainMenu" if seq < 3 else "pageMainCity",
+                            mode="play", world=world, scene=world, groups_ready=True, groups={1: ()})
+            for seq in (1, 2, 3, 13)
+        ]
+        with patch.object(tracker, "read", side_effect=frames) as reader:
             tracker.resume_interval(driver)
         self.assertEqual([r[3] for r in self.rows], ["probe"] * 3 + ["buttons"] * 2)
         self.assertEqual([r[4] for r in self.rows], ["-", "-", "-", "Escape", "-"])
@@ -155,7 +160,7 @@ class BackgroundTests(TestCase):
         self.assertEqual(len({r[2] for r in self.rows[:3]}), 3)
         self.assertFalse(self.channel.failed)
         self.assertFalse(self.channel.held)
-        driver.wait.assert_called_once()
+        self.assertEqual(reader.call_count, 4)
 
     def test_probe_retry_exhaustion_disables_channel_without_escape(self):
         driver = self.background_driver()

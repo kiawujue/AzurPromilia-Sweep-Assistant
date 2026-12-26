@@ -268,6 +268,13 @@ class ChaseTests(TestCase):
         self.f.z = self.mob.z - 4
         plan = replace(rot.DEFAULT, steps=(rot.Step(rot.XIAOYU, "heavy"),))
         hits = []
+        intended = []
+        original = combat.Battle.tap
+
+        def tap(battle, key, *args, **kwargs):
+            if key == "left":
+                intended.append(battle.enemy)
+            return original(battle, key, *args, **kwargs)
 
         def change(key):
             self.assertLess(self.sim.t, 10)
@@ -295,12 +302,13 @@ class ChaseTests(TestCase):
         with (
             patch("tracker.log"),
             patch("tracker.remaining", return_value=1) as check,
+            patch.object(combat.Battle, "tap", tap),
             patch.object(combat.Battle, "observe", return_value=self.f),
             patch.object(combat, "Inputs", return_value=self.sim),
         ):
             self.assertTrue(tracker.fight_site(self.b.driver, plan))
-        self.assertEqual(hits, [94401, 94401, 92824, 94401])
-        self.assertEqual(self.sim.down.count("middle"), 2)
+        self.assertEqual(intended, [94401, 94401, 92824, 94401])
+        self.assertEqual(hits, [94401, 94401, 0, 0])
         check.assert_called_once()
         self.assertIs(self.b.driver.spot, self.spot)
         self.assertFalse(self.sim.held)
@@ -670,7 +678,7 @@ class ChaseTests(TestCase):
         self.assertFalse(self.b.need_approach)
         self.assertFalse(self.sim.held)
 
-    def test_flying_enemy_pitch_and_progressive_lock_before_attacking(self):
+    def test_nearby_flying_enemy_pitch_then_attack_before_optional_lock(self):
         self.advance()
         self.f.z = self.mob.z - 6.8
         self.f.locked = 0
@@ -686,20 +694,17 @@ class ChaseTests(TestCase):
 
         def lock(key):
             if key == "middle":
-                self.assertEqual(self.sim.held, {"middle"})
-                events.append(self.mob.z - self.f.z)
-                if len(events) < 4:
-                    self.f.locked = 0
+                events.append("middle")
+                self.f.locked = 0
+            if key == "left":
+                events.append("attack")
 
         self.sim.turn = turn
         self.sim.on_press = lock
-        self.b.acquire()
-        self.assertEqual(events[0], "up")
-        self.assertEqual(len(events), 4)
-        for dist, expected in zip(events[1:], (7, 5, 3)):
-            self.assertLessEqual(dist, expected)
-            self.assertGreater(dist, expected - 0.3)
+        self.b.engage()
         self.b.confirm_opening()
+        self.b.action(rot.Step(rot.XIAOYU, "heavy", hold=0.5, delay=0))
+        self.assertEqual(events, ["up", "attack", "middle"])
         self.assertEqual(self.b.enemy, 94401)
         self.assertFalse(self.sim.held)
 
@@ -731,7 +736,7 @@ class ChaseTests(TestCase):
                 self.f.scanned = False
             if key == ord("E"):
                 self.assertEqual(self.f.locked, 0)
-                self.assertLessEqual(self.mob.z - self.f.z, 3)
+                self.assertLessEqual(self.mob.z - self.f.z, combat.OPENING_RANGE)
                 self.f.in_battle = True
             if key == "left":
                 self.f.groups[4500229] = (5260, "000", "L")
@@ -744,13 +749,14 @@ class ChaseTests(TestCase):
         self.assertTrue(self.b.cleared)
         self.assertFalse(self.sim.held)
 
-    def test_failed_lock_approaches_then_plays_one_opening_if_idle(self):
+    def test_engage_continues_without_lock_until_fifteen_seconds(self):
         self.failed_locks()
-        with self.assertRaisesRegex(combat.RetrySegment, "仍未进入战斗"):
+        with self.assertRaisesRegex(combat.OpeningFailed, "15 秒仍未进入战斗"):
             self.b.run()
-        self.assertEqual(self.sim.down.count("middle"), 1)
-        self.assertEqual(self.sim.down[-3:], [ord("E"), "left", "left"])
-        self.assertLessEqual(self.mob.z - self.f.z, 3)
+        self.assertAlmostEqual(self.sim.t, 15, delta=0.05)
+        self.assertLess(self.sim.down.index(ord("E")), self.sim.down.index("middle"))
+        self.assertGreater(self.sim.down.count("left"), 2)
+        self.assertLessEqual(self.mob.z - self.f.z, combat.OPENING_RANGE)
         self.assertFalse(self.sim.held)
 
     def test_unlocked_hit_continues_battle_until_actual_clear(self):
@@ -791,7 +797,7 @@ class ChaseTests(TestCase):
         self.b.run()
         self.assertTrue(self.b.entered)
         self.assertFalse(self.b.unlocked)
-        self.assertEqual(self.sim.down.count("middle"), 1)
+        self.assertNotIn("middle", self.sim.down)
         self.assertFalse(self.sim.held)
 
     def test_no_unlocked_actions_against_replaced_target(self):
@@ -799,7 +805,7 @@ class ChaseTests(TestCase):
 
         def replace_owner(key):
             self.f.locked = 0
-            if self.sim.down.count("middle") == 1:
+            if key == W:
                 self.f.foes[94401] = (4500999, 5260, 0)
 
         self.sim.on_press = replace_owner
@@ -967,7 +973,7 @@ class ChaseTests(TestCase):
         self.sim.on_press = lambda k: events.append(k) if k == "middle" else None
         self.b.cycle = attack
         self.b.run()
-        self.assertEqual(events, ["stop", "turn", "middle", "attack"])
+        self.assertEqual(events, ["stop", "turn", "attack"])
         self.assertFalse(self.sim.held)
 
     def test_nearby_relock_step_does_not_jump_during_delayed_ack(self):
@@ -1099,7 +1105,7 @@ class ChaseTests(TestCase):
         self.assertEqual(self.sim.down, [W, "middle"])
         self.assertEqual(self.b.enemy, self.mob.entity)
 
-    def test_missed_lock_near_ledge_walks_forward_then_reaims_after_landing(self):
+    def test_near_ledge_finishes_landing_before_attack_and_optional_lock(self):
         self.advance()
         self.f.locked = 0
         self.f.grounded = True
@@ -1111,11 +1117,9 @@ class ChaseTests(TestCase):
         sleep = self.sim.sleep
 
         def press(key):
-            if key == "middle":
+            if key in ("middle", "left"):
                 self.assertTrue(self.f.grounded)
-                clicks.append(self.f.z)
-                if len(clicks) == 1:
-                    self.f.locked = 0
+                clicks.append(key)
             if key == W:
                 self.f.grounded = False
                 landing.append(self.sim.t + 0.5)
@@ -1128,9 +1132,11 @@ class ChaseTests(TestCase):
 
         self.sim.sleep = fall
         self.sim.on_press = press
-        self.b.acquire()
-        self.assertEqual(self.sim.down, ["middle", W, "middle"])
-        self.assertGreater(clicks[1] - clicks[0], 0.4)
+        self.b.engage()
+        self.b.confirm_opening()
+        self.b.action(rot.Step(rot.XIAOYU, "heavy", hold=0.5, delay=0))
+        self.assertEqual(clicks, ["left", "middle"])
+        self.assertGreaterEqual(self.sim.t, 1)
         self.assertFalse(self.sim.held)
 
     def test_automatic_lock_facing_away_attacks_without_camera_input(self):
@@ -1141,19 +1147,28 @@ class ChaseTests(TestCase):
         self.b.cast("e")
         self.assertEqual(self.sim.down, [W, ord("E")])
 
-    def test_target_runs_away_during_lock(self):
+    def test_unlocked_target_runs_away_after_first_hit(self):
+        self.advance()
         self.f.z = self.mob.z - 3
         self.f.locked = 0
+        self.b.plan = replace(rot.DEFAULT, steps=(rot.Step(rot.XIAOYU, "attack", count=2),))
+        hits = []
 
         def flee(key):
-            if key == "middle":
+            self.f.locked = 0
+            if key != "left":
+                return
+            hits.append(self.f.monsters[94401].z - self.f.z)
+            if len(hits) == 1:
                 self.f.monsters[94401] = replace(self.mob, z=self.mob.z + 13)
+            else:
+                self.f.in_battle = False
 
         self.sim.on_press = flee
-        self.b.cycle = Mock(side_effect=AssertionError("out of range"))
-        with self.assertRaisesRegex(combat.RetrySegment, "位移不足"):
-            self.b.run()
-        self.assertEqual(self.sim.down, ["middle", W, SPACE, SPACE])
+        self.b.run()
+        self.assertEqual(len(hits), 2)
+        self.assertLessEqual(hits[1], combat.CHASE_STOP)
+        self.assertIn(W, self.sim.down[self.sim.down.index("left")+1:])
         self.assertFalse(self.sim.held)
 
     def test_combat_relock_waits_for_range_and_alignment(self):
@@ -1203,6 +1218,7 @@ class ChaseTests(TestCase):
 
     def test_priority_defense(self):
         self.b.acquire()
+        directions = combat.toward(self.f, self.spot)
         self.b.watch = Mock()
         self.b.watch.sample.side_effect = lambda now: (
             "dodge" if now > 0.03 and vk.VK_LSHIFT not in self.sim.down else None
@@ -1210,12 +1226,14 @@ class ChaseTests(TestCase):
 
         def dodge(key):
             if key == vk.VK_LSHIFT:
-                self.assertEqual(self.sim.held, {key})
+                self.assertEqual(self.sim.held, {key, *directions})
                 self.f.z = self.mob.z - 2
 
         self.sim.on_press = dodge
         self.b.pursue(self.b.poll())
-        self.assertEqual(self.sim.down, [W, vk.VK_LSHIFT, "left"])
+        self.assertEqual(self.sim.down[0], W)
+        self.assertCountEqual(self.sim.down[1:-2], directions)
+        self.assertEqual(self.sim.down[-2:], [vk.VK_LSHIFT, "left"])
         self.assertFalse(self.sim.held)
 
     def test_stop_interrupt_and_exit(self):

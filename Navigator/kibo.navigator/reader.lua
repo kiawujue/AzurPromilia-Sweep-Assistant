@@ -553,6 +553,11 @@ if mode=='play' then
                     if unit and group and group.WorldID==world then
                         emit('FOE',id,unit.ObjID,group.GroupID,unit.ObjIndex)
                         if fighting then
+                            -- The current lock can disappear while a skill still hits.
+                            pcall(function()
+                                local hp=math.floor(d.aliveProperty.TotalHp)
+                                if hp>=0 and hp<math.huge then emit('FOEHP',id,hp) end
+                            end)
                             pcall(function()
                                 local rage=d.controlProperty.isRage
                                 if rage~=nil then emit('RAGE',id,rage and 1 or 0) end

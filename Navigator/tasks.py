@@ -11,6 +11,7 @@ from time import monotonic, strftime, time
 import pywintypes
 import win32api
 import win32con
+import win32gui
 import win32process
 from PySide6.QtCore import QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
@@ -40,6 +41,7 @@ import sweep
 import task_paths
 from boss_settings import Policy
 from dialog_style import dialog_parent
+from game_connection import game_window
 from launch import CANCEL, LOG, finished, last_message, reset_log, start
 from model import DATA, WORLDS, located, nearest, same_site, target
 from path_library import Library
@@ -54,15 +56,26 @@ from tracker import EMPTY_SWEEP, SweepGroups, scan_nodes, scanned_nodes
 CHESTS = "chests"
 SPECIAL = "special"
 SCAN = "scan_maps"
+IDLE = "idle"
 FREQUENCY = {"follow": "跟随任务类型", "daily": "每日一次"}
-TITLES = {CHESTS: "野生宝箱扫荡", SPECIAL: "特殊奇波捕捉", SCAN: "一键扫图"}
-STEP_ICONS = {CHESTS: "chest", SPECIAL: "star", SCAN: "map"}
+TITLES = {CHESTS: "野生宝箱扫荡", SPECIAL: "特殊奇波捕捉", SCAN: "一键扫图", IDLE: "挂机"}
+STEP_ICONS = {CHESTS: "chest", SPECIAL: "star", SCAN: "map", IDLE: "clock"}
+
+
+def idle_text(seconds):
+    if not seconds:
+        return "永久挂机"
+    hours, rest = divmod(seconds, 3600)
+    minutes, seconds = divmod(rest, 60)
+    return f"{hours:02}:{minutes:02}:{seconds:02}"
 
 
 def valid_step(item):
     if not isinstance(item, list) or len(item) != 4:
         return False
     world, mode, pet, arg = item
+    if mode == IDLE:
+        return world == pet == 0 and type(arg) is int and 0 <= arg <= 2147483647
     if mode == SCAN:
         return world == pet == 0 and isinstance(arg, str) and arg in FREQUENCY
     if mode == CHESTS:
@@ -93,7 +106,7 @@ def normalize_steps(items):
     seen, result = set(), []
     for item in items:
         key = step_key(item)
-        if key in seen:
+        if key != IDLE and key in seen:
             continue
         seen.add(key)
         if item[1] == SPECIAL:
@@ -548,6 +561,8 @@ def route_choices(obj, target, key):
 
 
 class Tasks(QWidget):
+    idle_home_seconds = 60
+    home_interval = Signal(str)
     run_started = Signal(str)
     run_message = Signal(str, str)
     worker_started = Signal()
@@ -832,6 +847,25 @@ class Tasks(QWidget):
             self.frequency.addItem(title, value)
         self.frequency.setMinimumWidth(200)
         info.addWidget(self.frequency, 0, Qt.AlignCenter)
+        self.idle_controls = QFrame()
+        controls = QHBoxLayout(self.idle_controls)
+        self.idle_mode = Choice()
+        self.idle_mode.setAccessibleName("挂机模式")
+        self.idle_mode.addItem("指定时间", False)
+        self.idle_mode.addItem("永久", True)
+        controls.addWidget(self.idle_mode)
+        self.idle_fields = []
+        for unit, maximum in (("小时", 596523), ("分", 59), ("秒", 59)):
+            field = QSpinBox()
+            field.setAccessibleName("挂机" + unit)
+            field.setRange(0, maximum)
+            field.setSuffix(" " + unit)
+            field.setMinimumWidth(110 if unit == "小时" else 80)
+            field.valueChanged.connect(self.describe)
+            controls.addWidget(field)
+            self.idle_fields.append(field)
+        self.idle_mode.currentIndexChanged.connect(self.describe)
+        info.addWidget(self.idle_controls, 0, Qt.AlignCenter)
         info.addStretch()
         self.cards_area = QFrame()
         self.cards_layout = column(self.cards_area, 0)
@@ -881,7 +915,8 @@ class Tasks(QWidget):
             widget.setVisible(sweep_step)
         self.find_target.setEnabled(sweep_step)
         self.world.setVisible(sweep_step)
-        self.other.setVisible(kind in (CHESTS, SCAN))
+        self.other.setVisible(kind in (CHESTS, SCAN, IDLE))
+        self.idle_controls.setVisible(kind == IDLE)
         self.frequency.setVisible(kind == SCAN)
         self.cards_area.setVisible(kind == SPECIAL)
         if sweep_step:
@@ -889,7 +924,11 @@ class Tasks(QWidget):
             return
         self.pet.hide()
         self.no_match.hide()
-        if kind == SCAN:
+        if kind == IDLE:
+            self.other_icon.setPixmap(icon("clock", "#2462ce", 32).pixmap(32, 32))
+            self.other_title.setText("挂机时间")
+            self.other_note.setText("确认游戏暂停后开始计时。开启家园自动化后，按家园中枢设置的间隔收获。")
+        elif kind == SCAN:
             self.other_icon.setPixmap(icon("map", "#2462ce", 32).pixmap(32, 32))
             self.other_title.setText(TITLES[kind])
             self.other_note.setText(
@@ -944,7 +983,8 @@ class Tasks(QWidget):
         name = self.name.text().strip()
         if not name or not self.items:
             return "请填写名称并添加任务内容。"
-        if len({step_key(item) for item in self.items}) != len(self.items):
+        keys = [step_key(item) for item in self.items if item[1] != IDLE]
+        if len(set(keys)) != len(keys):
             return "任务中有重复项，请移除后再保存。"
         if any(i != self.index and t["name"] == name for i, t in enumerate(self.data)):
             return "任务名称重复"
@@ -1119,11 +1159,12 @@ class Tasks(QWidget):
         titlebox.addWidget(caption)
         line = row(titlebox, 4)
         line.addWidget(mark("pin", size=14))
-        line.addWidget(label("全部地图" if m == SPECIAL else "两张地图" if m in (CHESTS, SCAN) else WORLDS.get(w, "未知区域")))
+        line.addWidget(label("当前位置" if m == IDLE else "全部地图" if m == SPECIAL else "两张地图" if m in (CHESTS, SCAN) else WORLDS.get(w, "未知区域")))
         line.addStretch()
         layout.addLayout(titlebox, 4)
         if m in TITLES:
             detail = label(
+                idle_text(key) if m == IDLE else
                 FREQUENCY[key] if m == SCAN else
                 card_summary(key) if m == SPECIAL else "全局路径 · 只领取今日宝箱"
             )
@@ -1144,6 +1185,7 @@ class Tasks(QWidget):
         precise.setToolTip("只对本项生效，不改变全局导航设置")
         precise.toggled.connect(lambda enabled: self.set_precise(item, enabled))
         layout.addWidget(precise)
+        precise.setVisible(m != IDLE)
         button(layout, "编辑", lambda: self.edit(i), None, "taskCompact")
         up = button(layout, "", lambda: self.reorder(i, i - 1), "up", "taskIcon", "上移")
         down = button(layout, "", lambda: self.reorder(i, i + 1), "down", "taskIcon", "下移")
@@ -1177,6 +1219,7 @@ class Tasks(QWidget):
 
     def refresh_types(self):
         self.taken = {step_key(item) for i, item in enumerate(self.items) if i != self.editing}
+        self.taken.discard(IDLE)
         for kind in TITLES:
             option = self.step_type.model().item(self.step_type.findData(kind))
             option.setEnabled(kind not in self.taken)
@@ -1198,6 +1241,12 @@ class Tasks(QWidget):
         self.apply_button.setText("完成编辑" if editing else "添加任务")
         with QSignalBlocker(self.frequency):
             self.frequency.setCurrentIndex(self.frequency.findData(key if mode == SCAN else "follow"))
+        seconds = key if mode == IDLE else 300
+        with QSignalBlocker(self.idle_mode):
+            self.idle_mode.setCurrentIndex(int(seconds == 0))
+        for field, value in zip(self.idle_fields, (seconds // 3600, seconds // 60 % 60, seconds % 60)):
+            with QSignalBlocker(field):
+                field.setValue(value)
         self.card_config = key if mode == SPECIAL else catch_rules.task_cards()
         with QSignalBlocker(self.step_type):
             self.step_type.setCurrentIndex(max(0, self.step_type.findData(mode)))
@@ -1284,6 +1333,11 @@ class Tasks(QWidget):
         self.route_error = route_choices(self.route, target, self.selected_routes.get(target))
         self.describe()
 
+    def idle_seconds(self):
+        if self.idle_mode.currentData():
+            return 0
+        return sum(field.value() * factor for field, factor in zip(self.idle_fields, (3600, 60, 1)))
+
     def describe(self):
         kind = self.step_type.currentData()
         key = kind if kind in TITLES else (self.world.currentData(), self.pet.currentData())
@@ -1292,6 +1346,18 @@ class Tasks(QWidget):
             self.notice.setStyleSheet("color:#b04c38")
             self.apply_button.setEnabled(False)
             self.more.setEnabled(False)
+            return
+        if kind == IDLE:
+            permanent = self.idle_mode.currentData()
+            for field in self.idle_fields:
+                field.setVisible(not permanent)
+            seconds = self.idle_seconds()
+            valid = permanent or 0 < seconds <= 2147483647
+            self.notice.setText("永久挂机直至手动停止，后续任务不会执行。" if permanent else
+                                f"挂机 {idle_text(seconds)} 后继续下一项" if valid else "请填写有效的挂机时长，最少 1 秒")
+            self.notice.setStyleSheet("color:#58728e" if valid else "color:#b04c38")
+            self.apply_button.setEnabled(valid)
+            self.more.setEnabled(valid)
             return
         if kind in TITLES:
             if kind == SCAN:
@@ -1336,7 +1402,9 @@ class Tasks(QWidget):
         if not self.apply_button.isEnabled():
             return
         kind = self.step_type.currentData()
-        if kind == SCAN:
+        if kind == IDLE:
+            item = [0, IDLE, 0, self.idle_seconds()]
+        elif kind == SCAN:
             item = [0, SCAN, 0, self.frequency.currentData()]
         elif kind == CHESTS:
             item = [0, kind, 0, None]
@@ -1344,7 +1412,7 @@ class Tasks(QWidget):
             item = [0, kind, 0, self.card_config]
         else:
             item = [self.world.currentData(), book.FAMILY, self.pet.currentData(), self.route.currentData()]
-        if any(step_key(old) == step_key(item) for i, old in enumerate(self.items) if i != self.editing):
+        if kind != IDLE and any(step_key(old) == step_key(item) for i, old in enumerate(self.items) if i != self.editing):
             self.notice.setText("本任务已添加该项，请在列表中编辑。")
             return
         if self.editing is None:
@@ -1614,6 +1682,26 @@ class Tasks(QWidget):
         win32api.GetAsyncKeyState(win32con.VK_F5 if background.enabled else win32con.VK_ESCAPE)
         self.tick()
 
+    def focus_idle_game(self):
+        # Idle tasks have no input worker to restore the game on entry.
+        if background.enabled:
+            return
+        pid = getattr(self.host, "game_pid", None)
+        if not pid:
+            return
+        try:
+            hwnd = game_window(pid)
+            if hwnd and win32process.GetWindowThreadProcessId(hwnd)[1] == pid:
+                if win32gui.IsIconic(hwnd):
+                    win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+                if win32gui.GetForegroundWindow() != hwnd:
+                    win32gui.SetForegroundWindow(hwnd)
+                if win32gui.GetForegroundWindow() == hwnd:
+                    return
+        except (pywintypes.error, OSError, RuntimeError):
+            pass
+        self.run_message.emit("提醒", "挂机已启动，未能切到游戏前台，请手动切换到游戏窗口")
+
     def show_running(self, on):
         self.run_button.setText(f"停止任务 · {background.shortcut()}" if on else "启动任务")
         self.run_button.setIcon(icon("stop" if on else "play", "#ffffff", 16))
@@ -1626,6 +1714,9 @@ class Tasks(QWidget):
         if not self.active or self.stopping:
             return
         self.stopping = True
+        if self.phase in ("idling", "waiting") and self.worker is None and all(item[1] == IDLE for item in self.items) and self.items:
+            self.finish("已停止挂机")
+            return
         if self.worker is not None or self.launching:
             CANCEL.touch()
         else:
@@ -1660,6 +1751,39 @@ class Tasks(QWidget):
             self.advance()
         finally:
             self.dispatching = False
+
+    def idle_worker(self, phase):
+        self.phase = phase
+        self.status.setText("正在确认游戏暂停…" if phase == "idle_pause" else "挂机 · 正在处理家园…")
+        self.launching = True
+        try:
+            self.worker = start(None, scheduled=True, task_started=self.task_started,
+                                idle_pause=phase=="idle_pause", idle_home=phase=="idle_home")
+            self.worker_started.emit()
+            if self.stopping:
+                CANCEL.touch()
+        except (RuntimeError, OSError, ValueError, pywintypes.error) as exc:
+            self.finish(f"挂机操作未启动 · {exc}")
+        finally:
+            self.launching = False
+
+    def check_idle_home(self):
+        self.home_return_phase = self.phase
+        if getattr(self.host, "home_active", False) and self.host.home_page.cfg["master"]:
+            self.idle_home_seconds = self.host.home_page.cfg.get("idle_seconds", 60)
+            self.host.home_page.stop_reader()
+            self.idle_worker("idle_home")
+        self.next_home_check = monotonic() + self.idle_home_seconds
+
+    def begin_idle(self):
+        seconds = self.items[self.pos][3]
+        self.phase = "idling"
+        self.due = monotonic() + seconds if seconds else None
+        message = f"第 {self.round} 轮 · {self.pos + 1}/{len(self.items)} · 已暂停游戏 · {idle_text(seconds)}"
+        self.status.setText(message)
+        self.record_event(message)
+        self.run_message.emit("任务", message)
+        self.check_idle_home()
 
     def menu_worker(self, phase):
         self.phase = phase
@@ -1737,6 +1861,8 @@ class Tasks(QWidget):
             world, mode, pet, config = item
             if self.done_today(item):
                 continue
+            if mode == IDLE:
+                break
             if mode in (SPECIAL,CHESTS,SCAN):
                 kind = {SPECIAL:"特殊奇波捕捉", CHESTS:"野生宝箱", SCAN:"一键扫图"}[mode]
                 plan["precision"][kind] = self.precise(item)
@@ -1786,7 +1912,22 @@ class Tasks(QWidget):
             return
         self.pos = self.skipped = 0
         self.round += 1
-        self.menu_worker("pausing")
+        if all(item[1] == IDLE for item in self.items):
+            self.begin_interval()
+        else:
+            self.menu_worker("pausing")
+
+    def begin_interval(self):
+        self.phase = "waiting"
+        now = monotonic()
+        if getattr(self.host, "home_active", False):
+            self.idle_home_seconds = self.host.home_page.cfg.get("idle_seconds", 60)
+        self.next_home_check = now + self.idle_home_seconds
+        self.due = now + self.interval.value()
+        message = f"等待 {self.interval.value()} 秒后开始第 {self.round} 轮"
+        self.record_event(message)
+        self.run_message.emit("任务", message)
+        self.status.setText(message)
 
     def advance(self):
         if not self.active:
@@ -1811,15 +1952,19 @@ class Tasks(QWidget):
                 reason = last_message().split("  ·  ", 1)[-1] or "扫荡未完成"
                 self.finish(("已停止任务 · " if self.stopping else "任务中止 · ") + reason)
                 return
+            if self.phase == "idle_pause":
+                self.begin_idle()
+                return
+            if self.phase == "idle_home":
+                self.phase = self.home_return_phase
+                self.next_home_check = monotonic() + self.idle_home_seconds
+                return
             if self.phase == "finishing":
                 self.finish(self.completion_text + " · 游戏已暂停")
                 return
             if self.phase == "pausing":
-                self.phase = "waiting"
-                self.due = monotonic() + self.interval.value()
-                message = f"等待 {self.interval.value()} 秒后开始第 {self.round} 轮"
-                self.record_event(message)
-                self.run_message.emit("任务", message)
+                self.begin_interval()
+                return
             elif self.phase == "resuming":
                 # The parent read its frame before noticing that the worker
                 # finished. Check the next UI poll, never the paused snapshot.
@@ -1830,8 +1975,30 @@ class Tasks(QWidget):
                 self.next_item(empty=empty)
                 if not self.active or self.worker is not None:
                     return
+        if self.phase == "idling":
+            now = monotonic()
+            if self.due is None or now < self.due:
+                if now >= self.next_home_check:
+                    self.home_interval.emit("挂机")
+                    self.check_idle_home()
+                    if self.worker is not None or not self.active:
+                        return
+                remaining = "永久挂机" if self.due is None else "挂机剩余 " + idle_text(ceil(self.due - now))
+                self.status.setText(f"{remaining} · {background.shortcut()} 停止")
+                return
+            self.phase = "sweep"
+            self.next_item()
+            if not self.active or self.worker is not None or self.phase == "waiting":
+                return
         if self.phase == "waiting":
-            left = self.due - monotonic()
+            now = monotonic()
+            left = self.due - now
+            if left <= 0 or now >= self.next_home_check:
+                self.home_interval.emit("轮次到期" if left <= 0 else "轮次等待")
+            if left > 0 and now >= self.next_home_check:
+                self.check_idle_home()
+                if self.worker is not None or not self.active:
+                    return
             if left <= 0:
                 try:
                     if all(self.done_today(item) for item in self.items):
@@ -1841,9 +2008,12 @@ class Tasks(QWidget):
                 except (OSError, ValueError, KeyError, TypeError) as exc:
                     self.finish(f"无法读取每日任务记录 · {exc}")
                     return
-                self.menu_worker("resuming")
+                if all(item[1] == IDLE for item in self.items):
+                    self.phase = "sweep"
+                else:
+                    self.menu_worker("resuming")
             else:
-                self.status.setText(f"游戏已暂停 · 距第 {self.round} 轮还有 {ceil(left)} 秒 · {background.shortcut()} 停止")
+                self.status.setText(f"轮次等待 · 距第 {self.round} 轮还有 {ceil(left)} 秒 · {background.shortcut()} 停止")
             return
         if self.phase == "refresh":
             f = self.host.frame
@@ -1877,6 +2047,14 @@ class Tasks(QWidget):
                 self.next_item(empty=True)
                 if not self.active or self.worker is not None:
                     return
+            if item[1] == IDLE:
+                self.focus_idle_game()
+                frame = getattr(self.host, "frame", None)
+                if frame and frame.in_battle is False and frame.top_page == "pageMainMenu":
+                    self.begin_idle()
+                else:
+                    self.idle_worker("idle_pause")
+                return
             if self.host.frame and self.host.frame.top_page == "pageMainMenu":
                 self.menu_worker("resuming")
                 return
@@ -1907,6 +2085,9 @@ class Tasks(QWidget):
             if self.precision:
                 args["precise"] = self.precise(item)
             first = None if mode in TITLES else args["sweep"][0]
+            if (first is not None and self.pos + 1 < len(self.items)
+                    and self.items[self.pos + 1][1] not in TITLES):
+                args["next_sweep"] = True
             self.launching = True
             try:
                 message = f"第 {self.round} 轮 · {self.pos + 1}/{len(self.items)} · {step_name(item)}"

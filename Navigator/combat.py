@@ -54,7 +54,8 @@ RELOCK_DELAY = 0.10
 LOCK_TAP = 0.045
 SWITCH_RETRY = 1.1
 SWITCH_TIMEOUT = 10
-NO_DAMAGE_TIMEOUT = 60
+ENGAGE_TIMEOUT = 15
+NO_DAMAGE_TIMEOUT = 30
 MOVE_KEYS = (ord("W"), ord("A"), ord("S"), ord("D"), vk.VK_SHIFT)
 DEFENSE_HOLD = {"right": 0.045, vk.VK_LSHIFT: 0.045}
 DODGE_DIRECTION_LEAD = 0.035
@@ -76,7 +77,7 @@ class NewCombatant(Exception):
 
 
 class OpeningFailed(RetrySegment):
-    """The opening rotation completed without entering combat."""
+    """Leave this station without marking it cleared or replaying its route."""
 
 
 class NoTarget(Exception):
@@ -126,11 +127,32 @@ class RotationProgress:
     lowest_hp: dict[int, int] = field(default_factory=dict)
     damage_events: int = 0
     rage_locks: RageLocks = field(default_factory=RageLocks)
+    engage_since: float | None = None
+    last_damage_at: float | None = None
+    timed_out: bool = False
+    paused_at: float | None = None
+
+    def pause_clock(self):
+        if self.paused_at is None:
+            self.paused_at = time.monotonic()
+
+    def resume_clock(self):
+        if self.paused_at is not None:
+            self.exclude_time(time.monotonic() - self.paused_at)
+            self.paused_at = None
+
+    def exclude_time(self, seconds):
+        if self.engage_since is not None:
+            self.engage_since += seconds
+        if self.last_damage_at is not None:
+            self.last_damage_at += seconds
 
     def observe_damage(self, f):
         if not f.target_hp or f.target_hp[0] != f.locked:
             return
-        entity, hp = f.target_hp
+        self.observe_hp(*f.target_hp)
+
+    def observe_hp(self, entity, hp):
         if entity not in self.lowest_hp:
             self.lowest_hp[entity] = hp
         elif hp < self.lowest_hp[entity]:
@@ -427,12 +449,15 @@ class Battle:
         self.lock_attempt = 0
         self.on_lock_request = None
         self.unlocked = False
+        self.strike_sent = False
+        self.defer_lock = False
+        self.avoid_relock = 0
+        self.knockup = None
         self.opening_pass = False
         self.lock_failed = False
         self.lock_out_of_reach = False
         self.entered = False
         self.lua_paused = 0.0
-        self.last_damage_at = None
         self.cleared = False
         self.missing = False
         self.next_relock_at = None
@@ -444,6 +469,8 @@ class Battle:
         self.synergy_sample = None
         self.attacking = False
         self.countering = False
+        self.missed_parries = 0
+        self.missed_stance = None
         self.restart_after_pause = False
         self.interruption = getattr(driver, "interrupted", 0)
         self.inputs = inputs or Inputs(driver)
@@ -517,6 +544,8 @@ class Battle:
                 self.driver.guard()
                 elapsed = time.monotonic() - paused
                 self.lua_paused += elapsed
+                if self.progress.paused_at is None:
+                    self.progress.exclude_time(elapsed)
                 self.log(f"Lua 已恢复 · 暂停 {elapsed:.2f} 秒 · 重新核对战斗状态")
                 if self.attacking:
                     self.restart_after_pause = True
@@ -533,6 +562,40 @@ class Battle:
         # An aggressor is a live entity, independent of the cleared station mask.
         return not self.attacker and model.site_count(self.spot, f) == 0
 
+    def check_timeout(self, f):
+        if self.boss_station or self.capture_target or self.report or self.spot is None:
+            return
+        if f.capture_active or f.top_page == "pageGetPet":
+            self.progress.pause_clock()
+            return
+        self.progress.resume_clock()
+        if f.in_battle is None and not self.entered and self.progress.engage_since is None:
+            return
+        now = time.monotonic()
+        progress = self.progress
+        if f.in_battle is not True and not self.entered:
+            progress.last_damage_at = None
+            if progress.engage_since is None:
+                progress.engage_since = now
+            if now - progress.engage_since >= ENGAGE_TIMEOUT:
+                progress.timed_out = True
+                raise OpeningFailed(f"接敌 {ENGAGE_TIMEOUT:g} 秒仍未进入战斗")
+            return
+        progress.engage_since = None
+        damage_before = progress.damage_events
+        if f.locked and matches(self.spot, f):
+            progress.observe_damage(f)
+        # Full scans also include HP for unlocked enemies. Ignore unrelated
+        # attackers, even when an area attack hits them at the same time.
+        for entity, hp in f.enemy_hp.items():
+            if belongs_to(self.spot, f, entity):
+                progress.observe_hp(entity, hp)
+        if progress.last_damage_at is None or progress.damage_events > damage_before:
+            progress.last_damage_at = now
+        elif now - progress.last_damage_at >= NO_DAMAGE_TIMEOUT:
+            progress.timed_out = True
+            raise OpeningFailed(f"普通战斗 {NO_DAMAGE_TIMEOUT:g} 秒未确认目标掉血 · 目标 #{self.enemy}")
+
     def check_battle(self, f):
         # An opening attack can precede Lua's first positive combat sample.
         if self.spot is not None and self.site_empty(f):
@@ -548,24 +611,19 @@ class Battle:
         if self.spot is not None:
             if f.locked and not matches(self.spot, f):
                 raise WrongLock()
-            damage_before = self.progress.damage_events
+            self.check_timeout(f)
             if f.locked:
                 if self.unlocked:
                     self.unlocked = False
                     self.enemy = f.locked
                     self.log("游戏已锁定本站目标，恢复锁定战斗")
-                self.progress.observe_damage(f)
-            if self.entered and not self.boss_station and not self.capture_target:
-                # Incoming hits, relocks and fresh Lua frames are not attack progress.
-                now = time.monotonic() - self.lua_paused
-                if self.last_damage_at is None or self.progress.damage_events > damage_before:
-                    self.last_damage_at = now
-                elif now - self.last_damage_at >= NO_DAMAGE_TIMEOUT:
-                    hp = f.target_hp[1] if f.target_hp and f.target_hp[0] == f.locked else "未知"
-                    raise RetrySegment(
-                        f"普通战斗 {NO_DAMAGE_TIMEOUT} 秒未确认目标掉血 · "
-                        f"目标 #{self.enemy} · 锁定 #{f.locked} · 目标血量 {hp}"
-                    )
+                if self.boss_station:
+                    self.progress.observe_damage(f)
+            elif self.free_aim() and self.pursuit_verified and self.live_target(f):
+                if not self.unlocked:
+                    self.reorient = True
+                self.unlocked = True
+                self.enemy = self.pursuit_target.entity
             if (
                 not f.locked
                 and not self.unlocked
@@ -574,13 +632,20 @@ class Battle:
             ):
                 raise NoTarget("补锁超时，复核本站目标")
 
+    def free_aim(self):
+        # Chest mimics lack a station identity and still need a confirmed lock.
+        return self.sweep_station is not None and not (self.boss_station or self.capture_target or self.report)
+
     def update_lock(self, f):
         # Keep the middle click independent of attack holds and switch delays.
         now = time.monotonic()
         if self.middle_release_at is not None and now >= self.middle_release_at:
             self.inputs.release("middle")
             self.middle_release_at = None
-        if f.locked or f.in_battle is not True:
+        optional = self.free_aim() and self.unlocked
+        if optional and (self.enemy == self.avoid_relock or self.defer_lock or f.grounded is False):
+            return
+        if f.locked or (f.in_battle is not True and not (optional and self.strike_sent and not self.entered)):
             self.relock_pending = False
             if self.next_relock_at is not None:
                 self.aim.reset()
@@ -593,25 +658,34 @@ class Battle:
             )
         elif now >= self.next_relock_at:
             mob = self.live_target(f)
-            if self.needs_air_chase(f, mob):
+            if not optional and self.needs_air_chase(f, mob):
                 # Leave the attack loop so acquisition can move with all skill keys released.
                 raise WrongLock()
-            if self.spot is not None and (not mob or not self.in_range(f, mob)):
+            if self.spot is not None and (not mob or not (
+                self.in_range(f, mob) or (optional and self.can_open_unlocked(f, mob))
+            )):
                 return
             if self.spot is not None and not self.capture_target:
-                if self.relock_pending:
+                if self.relock_pending and not optional:
                     raise WrongLock()
                 if math.hypot(mob.x - f.x, mob.z - f.z) > LOCK_APPROACH:
                     return
-            if mob and not self.aim.aligned(f, mob, self.inputs.turn, self.log):
+            if optional:
+                if not self.pursuit_verified:
+                    return
+                if abs(yaw_error(f, mob)) > YAW_TOLERANCE:
+                    if not self.inputs.held.intersection(MOVE_KEYS):
+                        self.aim.align_point(f, mob, self.inputs.turn, self.log)
+                    return
+            if not optional and mob and not self.aim.aligned(f, mob, self.inputs.turn, self.log):
                 return
             self.aim.reset()
-            self.relock_pending = self.spot is not None and not self.capture_target
+            self.relock_pending = not optional and self.spot is not None and not self.capture_target
             self.inputs.press("middle")
             self.record_lock_request(mob)
             self.middle_release_at = now + LOCK_TAP
             self.next_relock_at = now + 1.0
-            self.log("战斗中未锁定敌人，已按中键，等待确认")
+            self.log("已尝试中键锁定，继续出招" if optional else "战斗中未锁定敌人，已按中键，等待确认")
 
     def can_end_loop(self):
         return (
@@ -811,7 +885,7 @@ class Battle:
         self.driver.guard()
         if self.interruption != getattr(self.driver, "interrupted", 0):
             self.interruption = self.driver.interrupted
-            self.last_damage_at = None
+            self.progress.last_damage_at = self.progress.engage_since = None
             self.middle_release_at = self.next_relock_at = self.pursuit_target = None
             self.synergy_sample = self.version = None
             self.restart_after_pause = self.attacking
@@ -860,6 +934,13 @@ class Battle:
         if guard_only and not self.report and not self.countering and self.can_break(f):
             self.trigger_break()
             return self.poll(False)
+        # A collateral aggressor must not take over a finished task fight.
+        station = self.station or (self.spot if not self.attacker else None)
+        if station and self.free_aim() and model.site_count(station, f) == 0:
+            self.cleared = True
+            raise NoTarget("本站目标已清空")
+        if not self.enemy and (self.progress.engage_since is not None or self.progress.last_damage_at is not None):
+            self.check_timeout(f)
         self.prioritize_combatant(f)
         if self.attacker:
             if f.in_battle is not True:
@@ -927,7 +1008,7 @@ class Battle:
             if self.attacking:
                 self.restart_after_pause = False
                 raise RestartAttack("角色已校正")
-        if self.enemy and not self.unlocked:
+        if self.enemy and (not self.unlocked or self.free_aim()):
             self.update_lock(f)
         if self.restart_after_pause and not self.countering and not self.confirming_role:
             self.restart_after_pause = False
@@ -993,6 +1074,10 @@ class Battle:
                     else candidate(f, self.spot, getattr(self.driver, "pet", None))
                 )
         previous = self.pursuit_target
+        if (mob and previous and f.locked == mob.entity == previous.entity
+                and now < self.pursuit_until and abs(previous.y - f.y) <= 1
+                and mob.y - previous.y > LOCK_HEIGHT):
+            self.knockup = mob.entity, now + 0.45
         if (mob and previous and previous.entity == mob.entity and not f.locked
                 and now < self.pursuit_until and mob.y > previous.y + 0.05):
             self.rising_scans += 1
@@ -1347,6 +1432,13 @@ class Battle:
                 if isinstance(self.skill_sample, Sample):
                     stamp = max(stamp, self.skill_sample.ms)
                 self.counter_window = CounterWindow(hero, key, before.seq, stamp)
+                self.missed_stance = None
+                sample = self.skill_sample
+                guard_skill = (
+                    sample.parry_id if isinstance(sample, Sample)
+                    and sample.hero == before.current and sample.parry_id > 0
+                    else hero.role * 100 + 27
+                )
                 with defense_input(self.inputs, key, before, self.dodge_anchor):
                     if self.report:
                         self.report.pressed(key)
@@ -1394,10 +1486,13 @@ class Battle:
                     defense=False,
                     until=interrupted,
                 )
+                if not cue and not self.counter_window.confirmed:
+                    if key == "right":
+                        self.missed_parries += 1
+                        self.missed_stance = before.current, guard_skill
+                    self.log("未检测到反击动作，跳过剩余等待，继续战斗方案")
+                    return True
                 if not cue and time.monotonic() < end:
-                    if not self.counter_window.confirmed:
-                        self.log("未检测到反击动作，跳过剩余等待，继续战斗方案")
-                        return True
                     after = self.wait(
                         max(0, end - time.monotonic()), defense=False, until=interrupted
                     )
@@ -1484,6 +1579,9 @@ class Battle:
             and key in ("left", ord("Q"), ord("E"), ord("R"))
         ):
             raise NoTarget("压血前锁定已变化，停止攻击")
+        if key in ("left", ord("Q"), ord("E"), ord("R")):
+            self.strike_sent = True
+            self.defer_lock = False
         self.hold_key(key, duration, defense=defense)
         return before
 
@@ -1747,10 +1845,13 @@ class Battle:
         if self.spot is None or not self.enemy:
             return self.pursue(f, opening=opening)
         if self.unlocked:
-            f = self.face_target(f)
-            if self.unlocked and not self.within_unlocked_reach(f, opening):
-                f = self.pursue(f, opening=True, lock_radius=self.reach(opening))
+            mob = self.live_target(f)
+            if opening and mob and self.chase_above(f, mob):
                 f = self.face_target(f)
+            if not self.within_unlocked_reach(f, opening):
+                f = self.pursue(f, opening=True, lock_radius=self.reach(opening))
+                if self.unlocked and not self.within_unlocked_reach(f, opening):
+                    f = self.face_target(f)
             if self.unlocked:
                 if not self.within_unlocked_reach(f, opening):
                     raise NoTarget("无锁定目标已离开攻击范围")
@@ -1764,6 +1865,10 @@ class Battle:
                     self.facing = (f.current, self.enemy, heading)
                     self.reorient = False
                     f = self.poll(False)
+                    if f.grounded is False:
+                        f = self.wait(0.75, defense=False, until=lambda v: v.grounded is True)
+                        if f.grounded is False:
+                            raise NoTarget("靠近目标后仍在下落，落地后重新核对")
                 if self.unlocked:
                     if not self.within_unlocked_reach(f, opening):
                         raise NoTarget("无锁定转身后目标已变化")
@@ -1776,9 +1881,19 @@ class Battle:
             if self.relock_pending and self.live_target(f):
                 raise WrongLock()
             raise NoTarget("出招前已失去锁定")
-        if not self.within_reach(f, opening) and self.nearby_strike(f, opening):
-            return f
+        # Follow the selected enemy first. A nearby pack member is a fallback
+        # only if pursuing the original actor could not get us into range.
         f = self.pursue(f, opening=opening)
+        # Only a sudden rise of the same grounded enemy is a knock-up.
+        # A hovering enemy or a station with a different Y needs no delay.
+        if self.knockup and self.knockup[0] == f.locked:
+            entity, until = self.knockup
+            self.knockup = None
+            if until > time.monotonic():
+                f = self.wait(until - time.monotonic(), defense=not opening,
+                              until=lambda v: v.locked != entity or (
+                                  entity in v.monsters and v.monsters[entity].y - v.y <= LOCK_HEIGHT
+                              ))
         # Once locked, the game owns the camera. Only wait for a short
         # knock-up to end, never for the camera to face the target.
         if not self.within_reach(f, opening):
@@ -1837,9 +1952,10 @@ class Battle:
             and math.hypot(mob.x - f.x, mob.z - f.z) <= self.reach(opening)
         )
 
-    def start_unlocked(self):
+    def start_unlocked(self, f=None):
         # Do not attack a stale location, a replacement spawn or a wrong lock.
-        f = self.wait(0.6, defense=False, until=lambda v: v.locked or v.scanned)
+        if f is None:
+            f = self.wait(0.6, defense=False, until=lambda v: v.locked or v.scanned)
         if f.locked:
             if not matches(self.spot, f):
                 raise WrongLock()
@@ -1902,11 +2018,43 @@ class Battle:
             raise NoTarget("靠近前无法确认本站原目标")
         self.lock_attempt = mob.entity
         self.log(f"未锁定本站目标 · 直接靠近 #{mob.entity} 尝试开战")
-        if math.hypot(mob.x - f.x, mob.z - f.z) > LOCK_STEPS[-1]:
-            f = self.pursue(f, opening=True, lock_radius=LOCK_STEPS[-1], downhill=f.y - mob.y >= 1.2)
+        if math.hypot(mob.x - f.x, mob.z - f.z) > OPENING_RANGE:
+            f = self.pursue(f, opening=True, lock_radius=OPENING_RANGE, downhill=f.y - mob.y >= 1.2)
         # start_unlocked verifies identity, height and reach again. The normal
         # strike preparation checks facing and accepts a late automatic lock.
         return self.start_unlocked()
+
+    def engage(self):
+        """Start on a verified live enemy. Explicit acquisition is the fallback."""
+        if not self.free_aim():
+            return self.acquire()
+        self.progress.resume_clock()
+        if self.progress.engage_since is None and self.progress.last_damage_at is None:
+            self.progress.engage_since = time.monotonic()
+        f = self.poll(False)
+        if self.avoid_relock and f.locked and not matches(self.spot, f):
+            f = self.verify_new_lock(f)
+            if f.locked and not matches(self.spot, f):
+                f = self.drop_wrong_lock(f)
+        if not f.locked and not f.scanned:
+            f = self.wait(0.25, defense=False, until=lambda v: v.scanned or v.locked)
+        mob = self.live_target(f)
+        if not f.locked and mob and self.pursuit_verified and f.scanned:
+            if math.hypot(mob.x - f.x, mob.z - f.z) > OPENING_RANGE:
+                f = self.pursue(f, opening=True, lock_radius=OPENING_RANGE)
+                # A fresh scan after releasing movement accounts for coasting
+                # and targets that changed direction while we closed the gap.
+                f = self.wait(0.25, defense=False, until=lambda v, seq=f.seq: (
+                    v.locked or (v.seq != seq and v.scanned)
+                ))
+                mob = self.live_target(f)
+            if (not f.locked and mob and self.can_open_unlocked(f, mob)
+                    and math.hypot(mob.x - f.x, mob.z - f.z) <= OPENING_RANGE):
+                self.lock_attempt = mob.entity
+                self.defer_lock = True
+                self.strike_sent = False
+                return self.start_unlocked(f if f.scanned else None)
+        return self.acquire()
 
     def acquire(self):
         f = self.verify_new_lock(self.poll(False))
@@ -2150,9 +2298,13 @@ class Battle:
         if self.role != s.role:
             self.switch(s.role, s.switch_delay, s.entry_only)
         if s.action in ("q", "e", "r"):
+            misses = self.missed_parries
             if not self.cast(s.action):
                 return
-            self.wait(s.delay)
+            # A missed parry can interrupt the cast confirmation or a long
+            # recovery delay. Don't return to the old timer after defending.
+            if self.missed_parries == misses:
+                self.wait(s.delay, until=lambda _: self.missed_parries != misses)
             return
         while True:
             self.attacking = True
@@ -2184,7 +2336,8 @@ class Battle:
             finally:
                 self.attacking = False
         if not interrupted:
-            self.wait(s.delay)
+            misses = self.missed_parries
+            self.wait(s.delay, until=lambda _: self.missed_parries != misses)
 
     def attack_series(self, s):
         for i in range(s.count):
@@ -2210,6 +2363,9 @@ class Battle:
     def finish_loop_skill(self, frame):
         """A released key can precede the actual end of a skill, especially Q."""
         first = rot.active(frame)
+        if not first.q_active and self.missed_stance == (frame.current, first.skill):
+            self.log("格挡未触发反击，跳过格挡姿态等待，复核切人")
+            return frame
         if first.skill <= 0 and not first.q_active:
             return frame
         last_frame = first.skill_frame
@@ -2236,13 +2392,11 @@ class Battle:
         progress.counter_interruptions = 0
 
     def finish_opening_pass(self):
-        if self.opening_pass:
+        if self.opening_pass and self.boss_station:
             # Allow the last hit to register, including ranged/projectile attacks.
             self.wait(0.8, until=lambda v: v.in_battle is True)
             if self.opening_pass:
-                if self.boss_station:
-                    raise NoTarget("BOSS 暂未进入战斗，留在场内重新核对")
-                raise OpeningFailed("无锁定战斗方案已执行一轮，仍未进入战斗")
+                raise NoTarget("BOSS 暂未进入战斗，留在场内重新核对")
 
     def cycle(self):
         progress = self.progress
@@ -2266,6 +2420,9 @@ class Battle:
             self.action(s)
             progress.step += 1
         role = self.plan.loop[0].role
+        if not steps and self.role != role and rot.cooling_segment(self.poll(), self.plan.loop):
+            self.wait(0.1)
+            return
         # A cooldown-only pass is not a handoff. Stay in the loop and let
         # its timer or confirmed synergy condition decide when to leave.
         self.switch(role, self.plan.loop[0].switch_delay, self.plan.loop[0].entry_only)
@@ -2326,7 +2483,7 @@ class Battle:
             wrong_locks = 0
             while wrong_locks < 4:
                 try:
-                    self.acquire()
+                    self.engage()
                     self.confirm_opening()
                     while True:
                         self.cycle()
@@ -2334,6 +2491,10 @@ class Battle:
                             self.wait(0.12)
                 except (WrongLock, NewCombatant) as exc:
                     self.inputs.clear()
+                    if isinstance(exc, WrongLock) and self.unlocked and self.free_aim():
+                        # Repeating a bad camera lock on the same target can
+                        # otherwise interrupt every subsequent attack.
+                        self.avoid_relock = self.enemy
                     self.enemy = 0
                     self.unlocked = self.opening_pass = False
                     self.need_approach = isinstance(exc, WrongLock)
@@ -2346,6 +2507,9 @@ class Battle:
             self.lock_failed = not self.enemy and self.pursuit_target is not None
             self.log(f"{exc or '未锁定目标'}，结束战斗")
         finally:
+            # CapturePending hands control to the catcher, including throw
+            # animations and result pages. Only count active combat time.
+            self.progress.pause_clock()
             self.inputs.clear()
             if owns_watch and self.watch:
                 self.watch.close()

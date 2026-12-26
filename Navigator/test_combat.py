@@ -50,6 +50,7 @@ def state(order=(rot.XIAOYU, rot.METSA, rot.MAPLE)):
 class Sim:
     def __init__(self, f):
         self.f = f
+        self.driver = Mock(pause=lambda seconds: self.sleep(seconds))
         self.t = 0
         self.down = []
         self.held = set()
@@ -112,11 +113,25 @@ class CombatTests(TestCase):
         fake.start()
         self.addCleanup(fake.stop)
 
+    def assert_defense_inputs(self, *buttons):
+        # Directional dodges hold the approach keys before Shift. The order
+        # within a diagonal doesn't matter, but both keys must precede Shift.
+        directions = combat.toward(self.sim.f, self.spot)
+        actual = list(self.sim.down)
+        for key in buttons:
+            if key == combat.vk.VK_LSHIFT:
+                self.assertCountEqual(actual[:len(directions)], directions)
+                del actual[:len(directions)]
+            self.assertEqual(actual.pop(0), key)
+        self.assertFalse(actual)
+        self.assertFalse(self.sim.held)
+
     def test_lua_message(self):
         f = model.parse(
             "1\nP\t100\t0\t0\t0\t1920\t1080\tplay\n"
             "FOE\t94401\t4500229\t5260\t0\n"
             "TARGETHP\t94401\t4200\n"
+            "FOEHP\t94402\t3100\n"
             "HERO\t1\t101010\t94351\t10807\t1\t1\t1\t0\t10101027\t23\t0\t1\t1\n"
             "HERO\t2\t107002\t94353\t11577\t1\t1\t1\t1\t-1\t0\t0\t1\t1\n"
             "HERO\t3\t199008\t94355\t10308\t1\t1\t1\t1\t-1\t0\t0\t1\t1\n"
@@ -127,6 +142,7 @@ class CombatTests(TestCase):
         self.assertTrue(f.in_battle)
         self.assertTrue(combat.matches(self.spot, f))
         self.assertEqual(f.target_hp, (94401, 4200))
+        self.assertEqual(f.enemy_hp, {94402: 3100})
         progress = combat.RotationProgress()
         for hp in (4200, 4050, 4050, 4100, 4050, 3900):
             progress.observe_damage(replace(f, target_hp=(94401, hp)))
@@ -558,8 +574,8 @@ class CombatTests(TestCase):
         self.sim.f.locked = 0
         self.b.action(rot.Step(rot.XIAOYU, "heavy", hold=1.25, delay=0))
         self.assertGreater(events[0], 0)
-        self.assertEqual(events[1:], ["middle", "left"])
-        self.assertGreaterEqual(self.sim.t, 1.25 + combat.RELOCK_DELAY)
+        self.assertEqual(events[1:], [ord("W"), "left", "middle"])
+        self.assertGreaterEqual(self.sim.t, 1.25)
         self.assertLess(self.sim.t, 1.45)
         self.assertFalse(self.sim.held)
 
@@ -582,7 +598,8 @@ class CombatTests(TestCase):
         self.sim.f.in_battle = True
         self.b.run()
         self.assertGreater(self.sim.down.count("middle"), 1)
-        self.assertEqual(set(self.sim.down), {"middle"})
+        # The opener is allowed before the first lock, never after misidentification.
+        self.assertEqual(set(self.sim.down[self.sim.down.index("middle"):]), {"middle"})
         self.assertFalse(self.sim.held)
 
     def test_wrong_lock_without_a_live_candidate_only_unlocks(self):
@@ -694,6 +711,7 @@ class CombatTests(TestCase):
             with (
                 patch("editor.TEST_PLAN", draft),
                 patch("editor.launch.start", return_value=Mock()) as start,
+                patch("editor.win32process.GetExitCodeProcess", return_value=0),
                 patch("editor.launch.finished", return_value=True),
                 patch("editor.launch.LOG", Path(folder) / "log"),
                 patch("editor.win32api.GetAsyncKeyState", return_value=0),
@@ -726,6 +744,7 @@ class CombatTests(TestCase):
             with (
                 patch("editor.TEST_PLAN", root / "draft.json"),
                 patch("editor.launch.start", return_value=handle) as start,
+                patch("editor.win32process.GetExitCodeProcess", return_value=0),
                 patch("editor.launch.CANCEL", root / "stop"),
                 patch("editor.launch.finished", return_value=True),
                 patch("editor.launch.LOG", root / "log"),
@@ -788,7 +807,7 @@ class CombatTests(TestCase):
                 b.run_defense_test()
             watcher.assert_called_once_with(log, feedback=True)
             watch.close.assert_called_once()
-        self.assertEqual(self.sim.down, ["right", "left", combat.vk.VK_LSHIFT, "left"])
+        self.assertEqual(self.sim.down, ["right", "left", ord("W"), combat.vk.VK_LSHIFT, "left"])
         self.assertFalse(self.sim.held)
 
     def test_one_dodge_cast_cannot_confirm_two_rapid_inputs(self):
@@ -826,7 +845,7 @@ class CombatTests(TestCase):
             watch.sample.side_effect = lambda now: "dodge" if not self.sim.down else None
             with self.assertRaisesRegex(RuntimeError, "Esc.*反击 0.*破防 1"):
                 self.b.run_defense_test()
-        self.assertEqual(self.sim.down, [combat.vk.VK_LSHIFT, ord("F")])
+        self.assert_defense_inputs(combat.vk.VK_LSHIFT, ord("F"))
         self.assertFalse(self.sim.held)
 
     def test_defense_stop_while_holding_key(self):
@@ -842,12 +861,13 @@ class CombatTests(TestCase):
             with self.assertRaisesRegex(RuntimeError, "Esc"):
                 self.b.run_defense_test()
             watch.close.assert_called_once()
-        self.assertEqual(self.sim.down, [combat.vk.VK_LSHIFT])
+        self.assert_defense_inputs(combat.vk.VK_LSHIFT)
         self.assertFalse(self.sim.held)
 
     def test_defense_mode_skips_rotation_and_works_with_current_character(self):
         driver = object.__new__(tracker.Driver)
         driver.spot = None
+        driver.begin_pause = Mock(return_value="pageMainMenu")
         driver.guard = Mock()
         driver.focus_game = Mock()
         frame = replace(self.sim.f, team=(replace(self.sim.f.team[0], role=123456),))
@@ -1055,13 +1075,15 @@ class CombatTests(TestCase):
 
     def test_missing_lock(self):
         self.sim.f.locked = 0
+        self.sim.f.in_battle = True
         self.sim.on_press = lambda _: setattr(self.sim.f, "locked", 0)
         with patch.object(combat, "Travel") as travel:
-            travel.return_value.jump_obstacle.side_effect = combat.RetrySegment("骑乘后仍受阻")
-            with self.assertRaises(combat.RetrySegment):
+            with self.assertRaisesRegex(combat.OpeningFailed, "30 秒未确认目标掉血"):
                 self.b.run()
-            travel.return_value.jump_obstacle.assert_called_once()
-        self.assertEqual(self.sim.down, ["middle", ord("W"), combat.vk.VK_SPACE, combat.vk.VK_SPACE])
+            travel.return_value.jump_obstacle.assert_not_called()
+        self.assertAlmostEqual(self.sim.t, 30, delta=0.05)
+        self.assertLess(self.sim.down.index(ord("Q")), self.sim.down.index("middle"))
+        self.assertGreater(self.sim.down.count("left"), 1)
         self.assertFalse(self.sim.held)
 
     def switch_scenario(
@@ -1237,6 +1259,68 @@ class CombatTests(TestCase):
         self.b.acquire()
         self.sim.sleep(combat.NO_DAMAGE_TIMEOUT + 5)
         self.b.check_battle(self.sim.f)
+
+    def test_boss_exempt_from_opening_timeout(self):
+        self.b.boss_station = True
+        self.sim.f.in_battle = False
+        self.b.engage()
+        self.sim.sleep(601)
+        self.b.check_battle(self.sim.f)
+        self.assertFalse(self.b.progress.timed_out)
+
+    def test_capture_and_result_pause_both_combat_clocks(self):
+        for active, limit in ((False, 15), (True, 30)):
+            with self.subTest(in_battle=active):
+                b = combat.Battle(self.driver, Mock(), rot.DEFAULT, inputs=self.sim)
+                f = replace(self.sim.f, in_battle=active)
+                b.observe = lambda f=f: f
+                b.check_timeout(f)
+                self.sim.sleep(limit - 1)
+                b.check_timeout(replace(f, capture_active=True))
+                self.sim.sleep(50)
+                b.check_timeout(replace(f, top_page="pageGetPet"))
+                self.sim.sleep(5)
+                b.check_timeout(f)
+                self.sim.sleep(1)
+                with self.assertRaises(combat.OpeningFailed):
+                    b.check_timeout(f)
+
+    def test_capture_pending_excludes_time_between_battles(self):
+        self.sim.f.in_battle = True
+        self.b.acquire()
+        self.sim.sleep(25)
+        self.b.protect = Mock(side_effect=tracker.CapturePending)
+        with self.assertRaises(tracker.CapturePending):
+            self.b.run()
+        self.sim.sleep(50)
+        other = combat.Battle(self.driver, Mock(), rot.DEFAULT, inputs=self.sim)
+        other.progress = self.b.progress
+        other.observe = lambda: self.sim.f
+        other.engage()
+        self.sim.sleep(5)
+        with self.assertRaisesRegex(combat.OpeningFailed, "30 秒"):
+            other.check_battle(self.sim.f)
+
+    def test_unlocked_damage_only_counts_matching_actors_across_reacquisition(self):
+        f = self.sim.f
+        f.in_battle = True
+        f.locked = 0
+        f.enemy_hp = {94401: 5000, 12345: 5000}
+        self.b.engage()
+        self.sim.sleep(2)
+        f.enemy_hp[94401] = 4500
+        self.b.check_battle(f)
+        self.sim.sleep(29)
+        f.enemy_hp[12345] = 2500
+        self.b.check_battle(f)
+        other = combat.Battle(self.driver, Mock(), self.b.plan, inputs=self.sim)
+        other.progress = self.b.progress
+        other.observe = lambda: f
+        other.engage()
+        self.sim.sleep(1)
+        with self.assertRaisesRegex(combat.OpeningFailed, "30 秒未确认目标掉血"):
+            other.check_battle(f)
+        self.assertTrue(other.progress.timed_out)
 
     def test_maple_switch_retries_missed_press_before_first_skill(self):
         def missed(key):
@@ -1508,7 +1592,7 @@ class CombatTests(TestCase):
         self.assertEqual(self.sim.down, [ord("W"), "left", "middle", "left"])
         self.assertAlmostEqual(self.sim.released[2][1], combat.FACE_TAP + 0.65)
 
-    def test_relock_hands_off_to_closer_approach_then_resets(self):
+    def test_relock_retries_independently_then_resets(self):
         self.sim.f.in_battle = True
         self.b.acquire()
         self.sim.f.locked = 0
@@ -1519,19 +1603,18 @@ class CombatTests(TestCase):
         self.assertEqual(self.sim.down, ["middle"])
         self.b.wait(0.99)
         self.assertEqual(self.sim.down, ["middle"])
-        with self.assertRaises(combat.WrongLock):
-            self.b.wait(1.15)
-        self.assertTrue(self.b.relock_pending)
-        self.assertEqual(self.sim.down, ["middle"])
+        self.b.wait(1.15)
+        self.assertFalse(self.b.relock_pending)
+        self.assertEqual(self.sim.down, ["middle"] * 3)
         self.assertFalse(self.sim.held)
         self.sim.f.foes[94402] = (4500229, 5260, 1)
         self.sim.f.locked = 94402
         self.b.wait(2)
         self.assertFalse(self.b.relock_pending)
-        self.assertEqual(self.sim.down, ["middle"])
+        self.assertEqual(self.sim.down, ["middle"] * 3)
         self.sim.f.locked = 0
         self.b.wait(0.55)
-        self.assertEqual(self.sim.down, ["middle"] * 2)
+        self.assertEqual(self.sim.down, ["middle"] * 4)
         self.assertFalse(self.sim.held)
 
     def test_relock_retry_cancelled_on_exit(self):
@@ -1567,11 +1650,7 @@ class CombatTests(TestCase):
         self.b.respond("parry", h)
         self.b.respond("dodge", h)
         self.b.respond("parry", replace(h, counter=0))
-        self.assertEqual(
-            self.sim.down,
-            ["right", "left", combat.vk.VK_LSHIFT, "left", combat.vk.VK_LSHIFT, "left"],
-        )
-        self.assertFalse(self.sim.held)
+        self.assert_defense_inputs("right", "left", combat.vk.VK_LSHIFT, "left", combat.vk.VK_LSHIFT, "left")
 
     def test_break_button_requires_explicit_prompt_and_rearms_only_when_hidden(self):
         def frame(value):
@@ -1683,7 +1762,7 @@ class CombatTests(TestCase):
             hits.pop(0)[1] if hits and now - start >= hits[0][0] else None
         )
         self.b.poll()
-        self.assertEqual(self.sim.down, ["right", combat.vk.VK_LSHIFT, "left"])
+        self.assert_defense_inputs("right", combat.vk.VK_LSHIFT, "left")
 
     def test_second_hit_interrupts_counter_wait(self):
         self.interrupt_once(0)
@@ -1694,7 +1773,7 @@ class CombatTests(TestCase):
             hits.pop(0)[1] if hits and now - start >= hits[0][0] else None
         )
         self.b.poll()
-        self.assertEqual(self.sim.down, ["right", "left", combat.vk.VK_LSHIFT, "left"])
+        self.assert_defense_inputs("right", "left", combat.vk.VK_LSHIFT, "left")
         self.assertLess(self.sim.released[2][1] - start, 0.85)
         self.assertFalse(self.sim.held)
 
@@ -1712,6 +1791,33 @@ class CombatTests(TestCase):
             base, hero=f.current, world=f.world, ms=int(now * 1000),
             own_skill=10101049 if "right" in self.sim.down and now >= at + 0.20 else -1,
         )
+
+    def test_missed_parry_ends_interrupted_skill_delay(self):
+        self.sim.f.in_battle = True
+        self.interrupt_once(0.12)
+        self.b.plan = replace(self.b.plan, counter_time=10)
+        self.b.watch.observe.side_effect = None
+        self.b.watch.observe.return_value = None
+        self.b.action(rot.Step(rot.XIAOYU, "r", delay=4))
+        self.b.action(rot.Step(rot.XIAOYU, "e", delay=0))
+        self.assertLess(self.sim.t, 1)
+        self.assertEqual(self.sim.down, [ord("R"), "right", "left", ord("E")])
+        self.assertFalse(self.sim.held)
+
+    def test_missed_parry_does_not_block_loop_handoff(self):
+        self.sim.f.in_battle = True
+        self.interrupt_once(0)
+        self.b.watch.observe.side_effect = None
+        self.b.watch.observe.return_value = None
+        f = self.sim.f
+        self.b.observe = lambda: replace(f, team=(
+            replace(f.team[0], skill=10101027, skill_frame=int(self.sim.t * 60)), *f.team[1:]
+        ))
+        self.b.poll()
+        start = self.sim.t
+        self.b.finish_loop_skill(self.b.observe())
+        self.assertEqual(self.sim.t, start)
+        self.assertFalse(self.sim.held)
 
     def test_guard_stance_and_normal_attack_do_not_confirm_counter(self):
         self.sim.f.in_battle = True
@@ -1760,7 +1866,7 @@ class CombatTests(TestCase):
         self.b.action(rot.Step(rot.XIAOYU, "attack", count=3, interval=0.5, delay=0))
         self.assertEqual(self.sim.down, ["left", "right", "left", "left", "left", "left"])
         times = [t for key, t in self.sim.released]
-        self.assertAlmostEqual(times[3] - 0.075 - (times[1] - 0.07), 0.6)
+        self.assertAlmostEqual(times[3] - 0.075 - (times[1] - combat.DEFENSE_HOLD["right"]), 0.6)
         self.assertAlmostEqual(times[5] - times[3], 1.0)
         self.assertFalse(self.sim.held)
 

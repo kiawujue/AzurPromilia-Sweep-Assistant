@@ -147,6 +147,7 @@ class Frame:
     cards: dict[int, int] = field(default_factory=dict)
     map_icons: list[tuple[int, int]] = field(default_factory=list)
     target_hp: tuple[int, int] | None = None
+    enemy_hp: dict[int, int] = field(default_factory=dict)
     local_rarities: dict[int, int] = field(default_factory=dict)
     attackers: set[int] = field(default_factory=set)
     rage: dict[int, bool] = field(default_factory=dict)
@@ -657,6 +658,10 @@ def parse(text):
         elif tag == "FOE":
             entity, obj, gid, slot = map(int, v)
             f.foes[entity] = (obj, gid, slot)
+        elif tag == "FOEHP":
+            entity, hp = map(int, v)
+            if entity > 0 and hp >= 0:
+                f.enemy_hp[entity] = hp
         elif tag == "ATTACKER" and len(v) == 1:
             f.attackers.add(int(v[0]))
         elif tag == "RAGE" and len(v) == 2 and v[1] in ("0", "1"):

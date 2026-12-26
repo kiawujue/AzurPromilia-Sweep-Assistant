@@ -5,7 +5,7 @@ from collections import deque
 from html import escape
 from time import strftime
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QFrame, QHBoxLayout, QLabel, QPushButton, QTextEdit, QVBoxLayout,
 )
@@ -99,6 +99,8 @@ def important(text):
 
 
 class RunLog(QFrame):
+    home_stop = Signal(str)
+
     def __init__(self, parent):
         super().__init__(parent)
         self.setObjectName("card")
@@ -177,8 +179,11 @@ class RunLog(QFrame):
             data = data[:data.rfind(b"\n") + 1]
         self.offset += len(data)
         for row in data.decode("utf8", errors="replace").splitlines():
-            self.recent.append(row)
             prefix, _, text = row.partition("  ·  ")
+            if text.startswith("@home-stop ") and text[11:].isdigit():
+                self.home_stop.emit(text[11:])
+                continue
+            self.recent.append(row)
             if prefix.endswith("定时任务"):
                 # The scheduler already emitted this event directly to the UI.
                 continue

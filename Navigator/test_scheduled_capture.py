@@ -94,9 +94,10 @@ class ScheduledCaptureTests(TestCase):
                     frame.groups[999] = self.b.group_id, "1", "L"
                     frame.rarities[999] = code
                 driver.run_sweep.side_effect = arrive
-                with patch.object(tracker, "capture_station") as capture:
+                with patch.object(tracker, "capture_station") as capture, patch("home_idle.checkpoint",return_value=None) as home:
                     result = tracker.capture_world(driver, 100, [self.plan], self.catalog,
                                                    rules.StationRules(rules.task_cards()), hints={999: None})
+                home.assert_called_once()
                 self.assertEqual(result, (1, 0))
                 self.assertEqual(driver.run_sweep.call_args.kwargs["capture_stop"], 1)
                 self.assertEqual(capture.call_count, int(code != "0"))

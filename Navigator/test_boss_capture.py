@@ -20,6 +20,12 @@ SKILLS = tuple(rotation.Step(rotation.XIAOYU, k, delay=0.05) for k in ("e", "r",
 PLAN = rotation.Plan(SKILLS, SKILLS, rotation.End("timer", 3), True)
 
 
+def live_boss(hp, limit=3000):
+    """Single-bar reading with the current reader's explicit capture line."""
+    return replace(BOSS, total_hp=hp, bar_index=0, bar_count=1, bar_hp=hp,
+                   bar_max=10000, catch_limit=limit, rage=0, side=0, up=0)
+
+
 class LiveBarTests(TestCase):
     def test_protection_uses_final_bar_but_capture_uses_total_hp(self):
         mob = replace(BOSS, catch_limit=1200, bar_index=1, bar_count=2,
@@ -88,7 +94,8 @@ class BossCaptureTests(TestCase):
         self.runner.aim = Mock()
         self.runner.scroll = Mock()
         self.runner.throw = Mock(side_effect=self.catch_success)
-        self.mob = BOSS
+        self.mob = live_boss(4000)
+        self.runner.boss_protection = 40
         self.runner.feed = Mock()
         self.runner.feed.read.side_effect = lambda f: self.snapshot()
         self.runner.sample = lambda: (self.f, self.snapshot())
@@ -121,9 +128,9 @@ class BossCaptureTests(TestCase):
 
     def replay_delayed_exit(self, refund):
         self.active = True
-        self.mob = replace(BOSS, total_hp=3000)
+        self.mob = live_boss(3000)
         self.runner.damage_progress[BOSS.entity] = (3000, 0)
-        self.runner.confirmed_limits[BOSS.entity] = 0.30
+        self.runner.boss_rotations[BOSS.entity] = (PLAN, combat.RotationProgress())
         launched = None
         visible_after_busy = 0
 
@@ -161,7 +168,7 @@ class BossCaptureTests(TestCase):
         self.assertGreaterEqual(self.sim.t - launched, 4.6)
         self.assertFalse(self.runner.tracked)
         self.assertFalse(self.runner.damage_progress)
-        self.assertFalse(self.runner.confirmed_limits)
+        self.assertFalse(self.runner.boss_rotations)
         self.assertFalse(self.sim.down)
 
     def test_busy_clears_before_actor_and_spawn_slot(self):
@@ -172,7 +179,7 @@ class BossCaptureTests(TestCase):
 
     def test_disappearance_with_no_hit_or_spend_does_not_confirm_success(self):
         self.active = True
-        self.mob = replace(BOSS, total_hp=3000)
+        self.mob = live_boss(3000)
         self.runner.sample = lambda: (self.f, replace(self.snapshot(), stock=STOCK))
         with self.assertRaisesRegex(RuntimeError, "尚未确认"):
             self.runner.capture_all(PLAN)
@@ -182,13 +189,13 @@ class BossCaptureTests(TestCase):
 
     def test_enraged_boss_waits_past_ordinary_timeout_and_only_defends(self):
         self.active = True
+        self.f.locked = 0
         self.f.break_ready = True
-        self.mob = replace(BOSS, total_hp=2800, catch_limit=2100)
-        self.runner.confirmed_limits[BOSS.entity] = 0.21
+        self.mob = live_boss(2100, 2100)
         attacks = [(4.5, "parry"), (23.4, "dodge")]
 
         def sample():
-            self.reject = 5 if self.sim.t < 25 else 0
+            self.reject = 5 if self.sim.t < 35 else 0
             return self.f, self.snapshot()
 
         def incoming(now):
@@ -196,6 +203,8 @@ class BossCaptureTests(TestCase):
                 return attacks.pop(0)[1]
 
         def defend(key):
+            if key == ord("W"):
+                return
             self.assertIn(key, ("right", vk.VK_LSHIFT))
             self.assertTrue(self.active)
             self.assertEqual(self.reject, 5)
@@ -205,16 +214,16 @@ class BossCaptureTests(TestCase):
         self.runner.sample = sample
         self.sim.on_press = defend
         self.runner.capture_all(PLAN)
-        self.assertEqual(self.sim.down, ["right", vk.VK_LSHIFT])
+        self.assertEqual(self.sim.down, ["right", ord("W"), vk.VK_LSHIFT])
         self.assertFalse(self.sim.held)
         self.assertEqual(self.driver.key.call_count, 2)
         self.runner.throw.assert_called_once()
-        self.assertGreaterEqual(self.sim.t, 25)
+        self.assertGreaterEqual(self.sim.t, 35)
 
     def test_sustained_hp_refusal_allows_only_normals_until_lower_limit(self):
         self.active = True
         self.f.break_ready = True
-        self.mob = replace(BOSS, total_hp=2800, catch_limit=2100)
+        self.mob = live_boss(2800, 2100)
 
         def sample():
             self.reject = 4 if self.mob.total_hp > 2100 else 0
@@ -227,11 +236,15 @@ class BossCaptureTests(TestCase):
         def press(key):
             self.assertFalse(self.active)
             self.assertEqual(self.f.locked, BOSS.entity)
+            if key == "middle":
+                self.assertLessEqual(self.mob.total_hp, 2100)
+                self.f.locked = 0
+                return
             self.assertIn(key, (ord("W"), "left"))
             if key == "left":
-                self.assertEqual(self.runner.confirmed_limits, {BOSS.entity: 0.21})
+                self.assertEqual(self.mob.capture_line, 0.21)
                 self.assertGreater(self.mob.total_hp, 2100)
-                self.mob = replace(self.mob, total_hp=self.mob.total_hp - 350)
+                self.mob = live_boss(self.mob.total_hp - 350, 2100)
 
         def mode(key):
             if self.active:
@@ -242,15 +255,16 @@ class BossCaptureTests(TestCase):
         self.runner.sample = sample
         self.sim.on_press = press
         self.runner.capture_all(PLAN)
-        self.assertEqual(self.sim.down, [ord("W"), "left", "left"])
+        self.assertEqual(self.sim.down, [ord("W"), "left", "left", "middle"])
         self.assertEqual(self.mob.total_hp, 2100)
-        self.assertFalse(self.runner.confirmed_limits)
+        self.assertFalse(self.runner.boss_rotations)
         self.assertFalse(self.sim.held)
         self.runner.throw.assert_called_once()
 
     def test_short_or_unusable_hp_refusal_never_restarts_damage(self):
         self.active = True
-        self.mob = replace(BOSS, total_hp=2700, catch_limit=2100)
+        self.f.locked = 0
+        self.mob = live_boss(2700, 2700)
 
         def sample():
             now = self.sim.t
@@ -260,14 +274,16 @@ class BossCaptureTests(TestCase):
             return self.f, self.snapshot()
 
         self.runner.sample = sample
-        self.runner.capture_all(PLAN)
+        with self.assertRaisesRegex(RuntimeError, "捕捉线"):
+            self.runner.capture_all(PLAN)
         self.assertFalse(self.sim.down)
         self.driver.key.assert_not_called()
-        self.runner.throw.assert_called_once()
+        self.runner.throw.assert_not_called()
 
     def test_parry_and_reopening_g_restart_hp_refusal_clock(self):
         self.active = True
-        self.mob = replace(BOSS, total_hp=2700, catch_limit=2100)
+        self.f.locked = 0
+        self.mob = live_boss(2700, 2700)
 
         def sample():
             # Neither the 240 ms before the parry nor the 250 ms after G has
@@ -288,11 +304,13 @@ class BossCaptureTests(TestCase):
         self.assertEqual(self.sim.down, ["right"])
         self.driver.key.assert_called_once_with(ord("G"))
         self.runner.throw.assert_called_once()
-        self.assertFalse(self.runner.confirmed_limits)
+        self.assertFalse(self.runner.boss_rotations)
 
     def test_only_contiguous_ready_samples_of_same_aim_card_and_hero_count(self):
         self.active = True
-        self.mob = replace(BOSS, total_hp=2700, catch_limit=2100)
+        self.f.locked = 0
+        self.sim.turn = Mock()
+        self.mob = live_boss(2700, 2700)
         self.runner.weaken = Mock(side_effect=AssertionError("禁捕样本不连续，禁止攻击"))
 
         def sample():
@@ -331,18 +349,17 @@ class BossCaptureTests(TestCase):
         other = 95555
         self.f.foes[other] = self.f.foes[BOSS.entity]
         self.f.monsters[other] = replace(self.f.monsters[BOSS.entity], entity=other)
-        self.f.break_ready = True
-        self.runner.confirmed_limits[BOSS.entity] = 0.21
-
         def switch_lock(key):
             self.assertIn(key, (ord("W"), "middle"))
             self.f.locked = other
+            self.f.break_ready = True
 
         self.sim.on_press = switch_lock
         for hp in (2800, 4500):
             with self.subTest(hp=hp):
-                self.mob = replace(BOSS, total_hp=hp, catch_limit=2100)
+                self.mob = live_boss(hp, 2100)
                 self.f.locked = BOSS.entity
+                self.f.break_ready = False
                 self.runner.weaken(self.f, self.mob, PLAN)
                 self.assertEqual(self.f.locked, other)
                 self.assertFalse(self.sim.held)
@@ -360,12 +377,27 @@ class BossCaptureTests(TestCase):
                 f"{k}={v}" for k, v in STOCK.items()
             )
             s = catching.decode(
-                row + f"|94401,500231,0,200507,102,0,0,0,0,3,1,-.4,5,{hp},10000,2100"
+                row + f"|94401,500231,0,200507,102,0,0,0,0,3,1,-.4,5,{hp},10000,3000,0,1,{hp},10000,0"
             )
             self.assertEqual(s.reject, reason)
             self.assertEqual(s.aligned(s.targets[94401], COMMON), ok)
         with self.assertRaises(ValueError):
             catching.decode(row.replace("94401,1,0,0,", "94401,1,0,"))
+
+    def test_boss_damage_time_does_not_consume_capture_budget(self):
+        self.mob = replace(BOSS, bar_index=0, bar_count=1, bar_hp=4000, bar_max=10000,
+                           catch_limit=3000, rage=0, side=0, up=0)
+        self.f.locked = 0
+
+        def weaken(*args):
+            self.sim.sleep(75)
+            self.mob = replace(self.mob, total_hp=2900, bar_hp=2900)
+
+        self.runner.weaken = Mock(side_effect=weaken)
+        self.runner.capture_all(PLAN)
+        self.runner.weaken.assert_called_once()
+        self.runner.throw.assert_called_once()
+        self.assertGreaterEqual(self.sim.t, 75)
 
     def test_complete_capture_stops_skills_then_damage_then_throws(self):
         self.f.break_ready = False
@@ -407,10 +439,10 @@ class BossCaptureTests(TestCase):
         self.assertFalse(self.sim.held)
 
     def test_low_health_never_uses_skill_or_break_even_on_skill_only_plan(self):
-        self.mob = replace(BOSS, total_hp=3001)
+        self.mob = live_boss(3001)
         self.f.break_ready = True
         self.sim.on_press = lambda key: (
-            setattr(self, "mob", replace(BOSS, total_hp=2999)) if key == "left" else None
+            setattr(self, "mob", live_boss(2999)) if key == "left" else None
         )
         self.runner.weaken(self.f, self.mob, PLAN)
         self.assertEqual(self.sim.down, [ord("W"), "left"])
@@ -420,8 +452,8 @@ class BossCaptureTests(TestCase):
         for step in SKILLS:
             with self.subTest(step=step.action):
                 self.sim.down.clear()
-                self.mob = BOSS
-                self.sim.on_press = lambda key: setattr(self, "mob", replace(BOSS, total_hp=3999))
+                self.mob = live_boss(4000)
+                self.sim.on_press = lambda key: setattr(self, "mob", live_boss(3999))
                 self.runner.weaken(self.f, self.mob, replace(PLAN, steps=(step,)))
                 self.assertEqual(self.sim.down, [ord("W")])
                 self.assertFalse(self.sim.held)
@@ -432,7 +464,7 @@ class BossCaptureTests(TestCase):
         def press(key):
             if key == ord("Q"):
                 self.f.in_battle = True
-                self.mob = replace(BOSS, total_hp=3999)
+                self.mob = live_boss(3999)
 
         self.sim.on_press = press
         self.runner.weaken(self.f, self.mob, replace(PLAN, steps=(SKILLS[-1],)))
@@ -442,7 +474,7 @@ class BossCaptureTests(TestCase):
     def test_partial_heavy_released_on_jump_below_twenty(self):
         def attack(key):
             if key == "left":
-                self.mob = replace(BOSS, total_hp=1900)
+                self.mob = live_boss(1900)
 
         self.sim.on_press = attack
         step = rotation.Step(rotation.XIAOYU, "heavy", hold=2)
@@ -455,18 +487,19 @@ class BossCaptureTests(TestCase):
         self.runner.watch = Mock()
         self.runner.watch.sample.side_effect = ["parry", None]
         self.sim.on_press = lambda key: (
-            setattr(self, "mob", replace(BOSS, total_hp=1700)) if key == "right" else None
+            setattr(self, "mob", live_boss(1700)) if key == "right" else None
         )
-        self.runner.weaken(self.f, BOSS, PLAN)
-        self.assertEqual(self.sim.down, [ord("W"), "right"])
+        self.runner.weaken(self.f, self.mob, PLAN)
+        self.assertEqual(self.sim.down, ["right"])
         self.runner.watch.close.assert_not_called()
 
     def test_already_catchable_never_attacks_on_reject(self):
         self.active = True
+        self.f.locked = 0
         self.reject = 4
-        self.mob = replace(BOSS, total_hp=1900)
+        self.mob = live_boss(1900)
         self.runner.throw = Mock()
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(catching.CaptureTimeout, "60 秒"):
             self.runner.capture_all(PLAN)
         self.runner.throw.assert_not_called()
         self.assertFalse(self.sim.down)
@@ -475,9 +508,9 @@ class BossCaptureTests(TestCase):
         self.mob = replace(BOSS, max_hp=-1)
         with self.assertRaisesRegex(RuntimeError, "总血量"):
             self.runner.capture_all(PLAN)
-        self.mob = replace(BOSS, entity=95555)
-        with self.assertRaisesRegex(RuntimeError, "同步"):
-            self.runner.weaken(self.f, BOSS, PLAN)
+        self.mob = replace(live_boss(4000), entity=95555)
+        self.runner.weaken(self.f, live_boss(4000), PLAN)
+        self.runner.throw.assert_not_called()
         self.assertEqual(self.sim.down, [])
 
     def test_same_species_elsewhere_or_nearby_boss(self):

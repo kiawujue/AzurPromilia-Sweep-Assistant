@@ -59,9 +59,10 @@ class ChestTests(TestCase):
             self.collector.after_pickup = Mock()
             driver = Mock(mixed=None)
             driver.prepare_opener.return_value = frame
-            with patch("chests.ChestTravel") as travel:
+            with patch("chests.ChestTravel") as travel, patch("home_idle.checkpoint") as home:
                 travel.return_value.fly.return_value = frame
                 self.assertEqual(self.collector.run(driver,world,stops),len(stops))
+                self.assertEqual(home.call_count, len(stops))
             picked = [c.args[2].id for c in self.collector.collect.call_args_list]
             self.assertEqual(picked,[leg.spot.line for leg in route])
             self.assertEqual([c.args[2] for c in driver.transfer.call_args_list],
@@ -87,9 +88,10 @@ class ChestTests(TestCase):
             return current
         driver.wait.side_effect = wait
         driver.transfer.side_effect = transfer
-        with patch("tracker.log"):
+        with patch("tracker.log"), patch("home_idle.checkpoint", return_value=None) as home:
             tracker.scan_maps(driver, progress=self.tmp / "progress.json")
         nodes = [c.args[2] for c in driver.transfer.call_args_list]
+        self.assertEqual(home.call_count, len(nodes))
         self.assertCountEqual(nodes, [k for w in (101, 100) for k in model.transfer_nodes(w)])
         for world in (101, 100):
             pins = model.transfer_nodes(world)

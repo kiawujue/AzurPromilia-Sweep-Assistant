@@ -102,6 +102,8 @@ from system_path import Shape
 from tasks import Tasks, route_empty
 from theme import (
     ASSETS,
+    HOME_PAGE,
+    LOG_PAGE,
     STYLE,
     ComboBox,
     icon,
@@ -214,6 +216,15 @@ def group_avatar(forms):
 
 
 class App(QWidget):
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        compact = event.size().width() < 1200
+        if hasattr(self, "pages") and getattr(self, "_compact_nav", None) != compact:
+            self._compact_nav = compact
+            for tab in self.pages.buttons():
+                tab.setIconSize(QSize(0, 0) if compact else QSize(20, 20))
+                tab.setStyleSheet("QPushButton#navTab {font-size:13px;padding:8px 3px;}" if compact else "")
+
     def paintEvent(self, event):
         paint_sky(self)
 
@@ -272,8 +283,8 @@ class App(QWidget):
         self.pages = QButtonGroup(self)
         for index, (title, glyph) in enumerate(
             zip(
-                ("奇波扫荡", "战斗方案", "定时任务", "自动捕捉", "野生宝箱", "运行日志"),
-                ("compass", "swords", "clock", "target", "chest", "list"),
+                ("奇波扫荡", "战斗方案", "定时任务", "自动捕捉", "野生宝箱", "家园中枢", "运行日志"),
+                ("compass", "swords", "clock", "target", "chest", "home", "list"),
             )
         ):
             tab = QPushButton(nav_icon(glyph), title)
@@ -290,6 +301,7 @@ class App(QWidget):
         self.tasks = None
         self.catch_page = None
         self.chest_page = None
+        self.home_page = None
         self.refresh_deadline = None
         self.stack = QStackedWidget()
         outer.addWidget(self.stack, 1)
@@ -299,8 +311,12 @@ class App(QWidget):
             layout = QVBoxLayout(page)
             layout.setContentsMargins(0, 0, 0, 0)
             layout.setSpacing(10)
-        self.run_log = RunLog(self.stack.widget(5))
-        self.stack.widget(5).layout().addWidget(self.run_log)
+        self.run_log = RunLog(self.stack.widget(LOG_PAGE))
+        self.home_active = False
+        self.home_pending = []
+        self.home_reading = []
+        self.run_log.home_stop.connect(lambda n: self.queue_home(f"第 {n} 站结束"))
+        self.stack.widget(LOG_PAGE).layout().addWidget(self.run_log)
         self.run_log.stop.clicked.connect(self.stop_from_log)
         from route_overview import Overview
 
@@ -1724,6 +1740,50 @@ class App(QWidget):
         )
         self.active_plan.setToolTip(text)
 
+    def ensure_home(self):
+        if self.home_page is None:
+            from home_page import HomePage
+
+            self.home_page = HomePage(session=self.session)
+            self.stack.widget(HOME_PAGE).layout().addWidget(self.home_page)
+        return self.home_page
+
+    def queue_home(self, reason):
+        if self.home_active:
+            self.home_pending.append(reason)
+
+    def poll_home(self):
+        if not self.home_active:
+            return
+        page, f = self.home_page, self.frame
+        # The scheduled idle worker owns both the game UI and its stock reader.
+        if self.tasks and self.tasks.active and self.tasks.phase in ("idle_pause", "idle_home", "idling"):
+            self.home_pending.clear()
+            self.home_reading.clear()
+            if page.reader:
+                page.stop_reader()
+            return
+        if not page.cfg["master"]:
+            self.home_pending.clear()
+            self.home_active = False
+            page.stop_reader()
+            return
+        if not page.reader:
+            self.home_reading.clear()
+        if not (f and f.mode == "play" and f.in_battle is False
+                and f.top_page in ("", "pageMainCity", "pageMainMenu")):
+            if page.reader:
+                self.home_pending[:0] = self.home_reading
+                self.home_reading = []
+                page.stop_reader()
+            return
+        if self.home_pending and not page.reader:
+            reasons, self.home_pending = self.home_pending, []
+            self.home_reading = reasons
+            page.refresh_inventory()
+            for reason in reasons:
+                self.run_log.add("任务", f"家园检测 · {reason}" if page.reader else page.feedback.text())
+
     def begin_run(self, owner, title):
         self.overview.owner = owner
         self.overview.close_feed()
@@ -1734,8 +1794,14 @@ class App(QWidget):
             except (OSError, ValueError, pywintypes.error) as exc:
                 self.run_log.add("提醒", f"后台输入隔离未完全启用 · {exc}")
         for tab in self.pages.buttons():
-            tab.setEnabled(self.pages.id(tab) in (owner, 5))
-        self.switch_page(5)
+            tab.setEnabled(self.pages.id(tab) in (owner, LOG_PAGE))
+        self.switch_page(LOG_PAGE)
+        self.home_pending.clear()
+        self.home_active = False
+        eligible = owner == 2 or (owner == 0 and not title.startswith("测试路径"))
+        if eligible and (self.home_page is not None or (DATA / "home_preview.json").exists()):
+            self.home_active = self.ensure_home().cfg["master"]
+            self.queue_home("启动")
 
     def recover_sites(self):
         f = self.kibo.current
@@ -1772,6 +1838,12 @@ class App(QWidget):
     def end_run(self, message=None, failed=False):
         self.isolation.close()
         self.sync_invalid_sites()
+        if self.home_active and self.home_page.reader and (failed or self.home_pending):
+            self.home_page.stop_reader()
+        if not failed:
+            self.poll_home()
+        self.home_active = False
+        self.home_pending.clear()
         self.run_log.finish(message, failed)
         for tab in self.pages.buttons():
             tab.setEnabled(True)
@@ -1793,7 +1865,7 @@ class App(QWidget):
             self.pages.button(4).setChecked(True)
             self.chest_page.status.setText("请先保存或取消宝箱路径")
             return
-        if self.editor and self.editor.test_handle is not None and index not in (1, 5):
+        if self.editor and self.editor.test_handle is not None and index not in (1, LOG_PAGE):
             self.pages.button(1).setChecked(True)
             self.editor.info.setText("请先停止测试")
             return
@@ -1810,6 +1882,7 @@ class App(QWidget):
         if index == 2:
             if not self.tasks:
                 self.tasks = Tasks(self)
+                self.tasks.home_interval.connect(self.queue_home)
                 self.tasks.run_started.connect(lambda title: self.begin_run(2, title))
                 self.tasks.run_message.connect(self.run_log.add)
                 self.tasks.worker_started.connect(self.run_log.attach)
@@ -1834,6 +1907,8 @@ class App(QWidget):
             self.chest_page.refresh()
         elif self.chest_page and not self.chest_page.running:
             self.chest_page.disconnect_feed()
+        if index == HOME_PAGE:
+            self.ensure_home()
         self.stack.setCurrentIndex(index)
         self.overview.attach(index)
         self.pages.button(index).setChecked(True)
@@ -2211,7 +2286,7 @@ class App(QWidget):
             ) else None
             page = self.stack.currentIndex()
             if scheduled or (self.tasks and worker is None and (
-                page == 2 or (page == 5 and self.overview.owner == 2)
+                page == 2 or (page == LOG_PAGE and self.overview.owner == 2)
             )):
                 world = self.frame.world if self.frame else self.overview.chart.world
                 data = self.overview.game_preview(world) if world in self.pools else ("", {})
@@ -2278,6 +2353,7 @@ class App(QWidget):
                 self.connect.setEnabled(False)
                 self.connect.setText("重载中…")
                 self.state.setText("●  Lua 超时，正在恢复读取")
+        self.poll_home()
         if self.capture:
             try:
                 self.capture.observe(self.frame)
@@ -2399,6 +2475,8 @@ class App(QWidget):
                 return
             self.chest_page.poll.stop()
         self.isolation.close()
+        if self.home_page:
+            self.home_page.stop_reader()
         self.hotkey.stop()
         self.timer.stop()
         self.preview_timer.stop()

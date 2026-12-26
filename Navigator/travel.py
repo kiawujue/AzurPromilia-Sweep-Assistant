@@ -475,6 +475,17 @@ def recovery_node(nodes, f, goal, zones):
 class Travel:
     navigation = None
     zones = ()
+    combat_radius = 0.0
+
+    def at_combat_station(self, f, goal, path=None, s=0):
+        """Only relax the final approach to a combat station, in the XZ plane."""
+        radius = self.combat_radius
+        if not self.transit or not radius or self.spot.dist(goal) > 0.1 or self.spot.dist(f) > radius:
+            return False
+        # A route can pass the station before swinging around an obstacle.
+        return path is None or all(
+            self.spot.dist(p) <= radius for p in path.points[path.segment(s) + 1:]
+        )
 
     def __init__(self, driver, log, *, transit=False, after_battle=False):
         self.rejoin_route = after_battle
@@ -1669,6 +1680,9 @@ class Travel:
                 next_report = s + 25
             previous = s
             s = path.locate(f, s)
+            if self.at_combat_station(f, path.end, path, s):
+                self.keys()
+                return f
             if f.mounted and path.climbs:
                 for base, end in path.climbs:
                     if path.marks[base] > s + 1.5:
@@ -2001,6 +2015,9 @@ class Travel:
             self.report(self.approach(f, self.spot, keep_mount=self.transit))
 
     def approach(self, f, goal, keep_mount=False):
+        if self.at_combat_station(f, goal):
+            self.keys()
+            return f
         pools = water.active(self.d)
         if pools and keep_mount and (path := pools.path([f, goal], self.zones)):
             import safe_route
@@ -2054,6 +2071,9 @@ class Travel:
                 raise RetrySegment("移动超时")
             dx, dz = goal.x - f.x, goal.z - f.z
             dist = math.hypot(dx, dz)
+            if self.at_combat_station(f, goal):
+                self.keys()
+                return f
             dy = goal.y - f.y
             flying = f.mounted
             if flying and floor_limited(f, goal.y):

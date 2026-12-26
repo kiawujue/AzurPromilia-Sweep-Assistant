@@ -65,6 +65,26 @@ class CaptureTests(TestCase):
         self.runner = c.Catcher(self.driver, self.options, Mock())
         self.runner.inputs = Mock()
 
+    def test_continuous_capture_times_out_even_during_repeated_defense(self):
+        sim = Sim(self.f)
+        self.runner.pending = Mock(return_value=True)
+        self.runner.guard_attack = Mock(return_value=True)
+        self.runner.throw = Mock()
+
+        def sample():
+            sim.sleep(4)
+            self.assertLess(sim.t, 65)
+            return self.f, scan(FIRST, ms=int(sim.t * 1000))
+
+        self.runner.sample = sample
+        with (patch.object(c, "time", sim), patch.object(c, "Watch"),
+              self.assertRaisesRegex(c.CaptureTimeout, "60 秒")):
+            self.runner.run(None)
+        self.assertGreaterEqual(sim.t, 60)
+        self.runner.throw.assert_not_called()
+        self.runner.inputs.clear.assert_called()
+        self.assertFalse(self.runner.completed)
+
     def test_fifth_miss_repositions_by_height_and_distance(self):
         frame = replace(self.f, mount=6, forward=(0, 0, 1))
         for z, y, expected in [

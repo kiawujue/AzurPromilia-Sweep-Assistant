@@ -19,6 +19,33 @@ from test_combat import state
 
 
 class WindowTests(TestCase):
+    def test_home_checks(self):
+        u = self.u
+        page = u.ensure_home()
+        page.cfg["master"] = True
+        u.switch_page(2)
+        u.begin_run(2, "定时任务")
+        u.frame = state()
+        u.frame.in_battle = True
+        with patch.object(page, "refresh_inventory") as refresh:
+            u.poll_home()
+            refresh.assert_not_called()
+            u.frame.in_battle = False
+            u.frame.mode, u.frame.top_page = "play", "pageMainCity"
+            u.poll_home()
+            u.poll_home()
+            self.assertEqual(refresh.call_count, 1)
+            u.tasks.home_interval.emit("挂机")
+            u.poll_home()
+            u.run_log.home_stop.emit("2")
+            u.poll_home()
+            self.assertEqual(refresh.call_count, 3)
+            u.end_run()
+            u.begin_run(0, "测试路径")
+            u.poll_home()
+            self.assertEqual(refresh.call_count, 3)
+            u.end_run()
+
     def setUp(self):
         self.qt = QApplication.instance() or QApplication([])
         folder = Path(self.enterContext(TemporaryDirectory()))
@@ -37,6 +64,8 @@ class WindowTests(TestCase):
             if v.object_id in (4500229, 4500030, 6100086)
         }
         self.enterContext(patch.object(app, "spawn_groups", return_value=catalog))
+        # The route progress dialog is a separate top-level window during construction.
+        self.enterContext(patch.object(app.Loading, "run_task", lambda _, work: work(lambda *args: None)))
         self.u = app.App(folder / "history.json")
         self.u.timer.stop()
         self.u.setAttribute(Qt.WA_DontShowOnScreen, self.qt.platformName() != "offscreen")
@@ -270,7 +299,7 @@ class WindowTests(TestCase):
         t.items = [[100, route_book.FAMILY, pet, None], [0, tasks.SCAN, 0, "follow"]]
         t.render()
         self.qt.processEvents()
-        for page in (0, 5, 0):
+        for page in (0, app.LOG_PAGE, 0):
             u.switch_page(page)
             self.qt.processEvents()
             u.switch_page(2)
@@ -431,12 +460,18 @@ class WindowTests(TestCase):
         self.assertEqual({key[:3] for key in t.path_edits}, {"101"})
         t.save()
 
+    def test_home_before_log(self):
+        self.assertEqual(self.u.pages.button(5).text(), "家园中枢")
+        self.assertEqual(self.u.pages.button(6).text(), "运行日志")
+        self.u.switch_page(5)
+        self.assertTrue(self.u.stack.currentWidget().isAncestorOf(self.u.home_page))
+
     def test_script_start_opens_log_and_keeps_owner_available(self):
         for owner in (0, 1, 2, 4):
             self.u.switch_page(0)
             self.u.begin_run(owner, "测试")
-            self.assertEqual(self.u.stack.currentIndex(), 5)
-            self.assertTrue(self.u.pages.button(5).isChecked())
+            self.assertEqual(self.u.stack.currentIndex(), app.LOG_PAGE)
+            self.assertTrue(self.u.pages.button(app.LOG_PAGE).isChecked())
             self.assertTrue(self.u.pages.button(owner).isEnabled())
             self.u.end_run()
 

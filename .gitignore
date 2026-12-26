@@ -11,6 +11,7 @@ __pycache__/
 *.exe
 *.spec
 *.zip
+!/Navigator/assets/home_items.zip
 *.lock
 .env
 /build/
@@ -29,3 +30,7 @@ __pycache__/
 /Navigator/tasks.json
 /Navigator/catch_rules.json
 /Navigator/UserData/
+/Navigator/home_preview.json
+/Navigator/home_farm_daily/
+/Navigator/home_mill_cycle.json
+/Navigator/mixed-*.json

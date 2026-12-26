@@ -1,0 +1,412 @@
+"""Shared home checkpoints for route workers and scheduled pauses."""
+
+import json
+import time
+from contextlib import closing
+from copy import copy
+
+import win32con
+
+from home_inventory import SnapshotReader
+from model import BASE, ROOT, read
+from userdata import DATA
+from world_map import MapLabels
+
+MENU = "pageMainMenu"
+WORLD = "pageMainCity"
+HUB = {"建筑管理", "货品出售"}
+CENTER = "pageHomeCenterNew"
+REWARDS = "PageHomeReapRewards"
+LEVEL_UP = "PageHomeLevelUp"
+SOURCES = {"@building": "建筑及耕作小屋", "@ranch": "牧场"}
+
+
+def pause_game(driver):
+    driver.focus_game()
+    frame = driver.wait(
+        lambda f: f.in_battle is False and f.top_page in (MENU, WORLD),
+        timeout=60,
+        any_world=True,
+        msg="未确认脱战或暂停菜单，未开始挂机",
+    )
+    if frame.top_page == WORLD:
+        driver.key(win32con.VK_ESCAPE)
+        driver.wait(
+            lambda f: f.in_battle is False and f.top_page == MENU,
+            timeout=8,
+            after=frame.seq,
+            any_world=True,
+            msg="未确认暂停，未开始挂机",
+        )
+
+
+def button(rows, key):
+    points = {(x, y) for name, x, y in rows if name == key}
+    if len(points) > 1:
+        raise RuntimeError(f"家园按钮 {key} 不唯一，未点击")
+    return next(iter(points), None)
+
+
+class HomeLabels(MapLabels):
+    def start(self):
+        self.start_source((BASE / "home_labels.lua").read_text("utf8"))
+
+
+class Visit:
+    def __init__(self, driver, labels, log):
+        self.driver = driver
+        self.file = labels.file if labels else None
+        self.log = log
+        self.reader = None
+        self.claimed_slots = set()
+
+    def labels_now(self):
+        """Read one UI sample without waiting through an animation."""
+        try:
+            if abs(time.time() - self.file.stat().st_mtime) > 0.45:
+                return None
+            stamp, top, *items = self.file.read_text("utf-8-sig").strip().split("|")
+            rows = [
+                (label, int(x), int(y)) for label, x, y in (v.split(",") for v in items)
+            ]
+            return stamp, top, rows
+        except (OSError, ValueError):
+            return None
+
+    def dismiss_level_up(self, frame, rows, attempt):
+        # An upgrade can replace the rewards, cover them, or arrive after
+        # returning to the hub. Never replay the original collection click.
+        point = None
+        for key in ("@levelClose", "@levelHint", "@levelBackdrop"):
+            targets = {(x, y) for name, x, y in rows if name == key}
+            if len(targets) == 1:
+                point = targets.pop()
+                break
+        if point and attempt % 2:
+            self.log(f"家园 · 检测到家园升级，点击关闭提示（第 {attempt} 次）")
+            # If the overlay vanished during the mouse move, re-observe
+            # instead of clicking through to the page beneath it.
+            self.driver.click(
+                frame,
+                point,
+                rapid=True,
+                verify=lambda f: (
+                    f.in_battle is False
+                    and f.top_page == LEVEL_UP
+                    and (f.width, f.height) == (frame.width, frame.height)
+                ),
+            )
+        else:
+            self.log(f"家园 · 检测到家园升级，按 Esc 关闭（第 {attempt} 次）")
+            self.driver.key(win32con.VK_ESCAPE)
+        self.driver.pause(0.45)
+
+    def observe(self, accept, timeout=6, *, stable=None, first=False):
+        end = time.monotonic() + timeout
+        last = None
+        top = ""
+        upgrades = 0
+        closing_upgrade = False
+        while time.monotonic() < end:
+            self.driver.pause(0.015 if first else 0.07)
+            sample = self.labels_now()
+            if not sample:
+                continue
+            stamp, top, rows = sample
+            try:
+                frame = read()
+            except (OSError, ValueError):
+                continue
+            if frame.in_battle is not False:
+                raise RuntimeError("家园操作中未能确认脱战，停止输入")
+            if frame.top_page != top:
+                last = None
+                continue
+            if top == LEVEL_UP:
+                if not closing_upgrade:
+                    closing_upgrade = True
+                    end = max(end, time.monotonic() + 6)
+                if not last or last[1] != top or last[0] == stamp or last[2] != rows:
+                    last = (stamp, top, rows)
+                    continue
+                if upgrades >= 8:
+                    raise RuntimeError("家园 · 升级弹窗仍未关闭，停止输入，避免误操作")
+                upgrades += 1
+                self.dismiss_level_up(frame, rows, upgrades)
+                last = None
+                continue
+            if closing_upgrade:
+                self.log(f"家园 · 升级提示已关闭，继续核对页面 {top}")
+                closing_upgrade = False
+                end = time.monotonic() + timeout
+                last = None
+            if not accept(top, rows):
+                last = None
+                continue
+            if first:
+                return frame, rows
+            if (
+                last
+                and last[0] != stamp
+                and last[1] == top
+                and (stable(last[2], rows) if stable else last[2] == rows)
+            ):
+                return frame, rows
+            last = (stamp, top, rows)
+        raise TimeoutError(f"未能确认家园界面，当前页面 {top or '未知'}")
+
+    def click(self, frame, point, *, delay=0.55, rapid=False):
+        if not self.driver.click(
+            frame,
+            point,
+            **({"rapid": True} if rapid else {}),
+            verify=lambda f: (
+                f.in_battle is False
+                and f.top_page == frame.top_page
+                and (f.width, f.height) == (frame.width, frame.height)
+            ),
+        ):
+            raise RuntimeError("家园页面已变化，取消点击")
+        if delay:
+            self.driver.pause(delay)
+
+    def hub(self):
+        return self.observe(
+            lambda top, rows: (
+                top == CENTER and HUB.issubset({name for name, _, _ in rows})
+            )
+        )
+
+    def enter(self):
+        frame, rows = self.observe(
+            lambda top, rows: top == MENU and any(n == "家园中枢" for n, _, _ in rows)
+        )
+        points = {(x, y) for n, x, y in rows if n == "家园中枢"}
+        if len(points) != 1:
+            raise RuntimeError("家园中枢入口不唯一，未点击")
+        self.click(frame, points.pop())
+        self.hub()
+        self.log("家园 · 已确认进入中枢")
+
+    def stock(self, *, confirming=False):
+        if self.reader is None:
+            self.reader = SnapshotReader(ROOT, worker=True)
+        elif not confirming:
+            # Discard any snapshot published before this action finished.
+            self.reader.read()
+        deadline = time.monotonic() + 7
+        while time.monotonic() < deadline:
+            self.driver.pause(0.02 if confirming else 0.07)
+            inv = self.reader.read()
+            if inv is not None:
+                return inv
+        raise TimeoutError("家园库存或空位尚未稳定，停止操作")
+
+    def close(self):
+        if self.reader is not None:
+            self.reader.close()
+            self.reader = None
+
+    def claim(self, frame, point, key):
+        source = SOURCES.get(key, "建筑管理")
+        self.log(f"家园 · 点击{source}收获")
+        self.click(frame, point, delay=0.16)
+        try:
+            self.observe(lambda t, r: t == REWARDS, timeout=2.5, first=True)
+        except TimeoutError:
+            self.observe(lambda t, r: t == frame.top_page)
+            self.log(f"家园 · {source}未出现奖励页，复核库存")
+            return
+        for attempt in range(1, 5):
+            self.driver.key(win32con.VK_ESCAPE)
+            result, _ = self.observe(
+                lambda t, r: t in (frame.top_page, REWARDS),
+                stable=lambda a, b: True,
+            )
+            self.log(f"家园 · {source}收取 Esc 第 {attempt} 次后页面 {result.top_page}")
+            if result.top_page == frame.top_page:
+                return
+        self.observe(lambda t, r: t == frame.top_page, timeout=2)
+
+    def collect(self):
+        inv = self.stock()
+        attempted = False
+        for key in SOURCES:
+            frame, rows = self.hub()
+            point = button(rows, key)
+            if point:
+                attempted = True
+                if key == "@building":
+                    self.claimed_slots.update(inv.completed)
+                self.claim(frame, point, key)
+        if attempted:
+            updated = self.stock()
+            self.log(
+                f"家园 · 收获后复核，生产建筑待收 {len(inv.completed)} → {len(updated.completed)} 格"
+            )
+            return updated
+        return inv
+
+    def leave(self):
+        before, _ = self.hub()
+        self.driver.key(win32con.VK_ESCAPE)
+        frame = self.driver.wait(
+            lambda f: f.in_battle is False and f.top_page in (WORLD, MENU),
+            any_world=True,
+            after=before.seq,
+            timeout=6,
+            msg="离开家园后未确认游戏页面",
+        )
+        if frame.top_page == WORLD:
+            pause_game(self.driver)
+        self.log("家园 · 已回到暂停菜单")
+
+
+def work_reason(cfg, inv, cycle):
+    """Decide without opening the hub. Only the post-claim snapshot authorizes production."""
+    from home_production import (
+        dining,
+        farm,
+        hatch,
+        next_job,
+        orders,
+        runtime_config,
+    )
+
+    if not cfg.get("master"):
+        return ""
+    cfg = runtime_config(cfg)
+    if cfg.get("orders") and orders.action(inv, after_collect=True):
+        return "有可刷新或提交的订单"
+    eggs = hatch.eggs.settings(cfg.get("eggs"))
+    if eggs["order"] and (
+        any(inv.slots.get(n, (0, 0))[1] for n in inv.buildings.get("孵化桩", []))
+        or hatch.eggs.plan(inv, eggs)[2]
+    ):
+        return "孵化桩可领取或补蛋"
+    if 0 in cfg.get("buildings", []) and inv.seed_slots is not None:
+        rotation = farm.Rotation(DATA / "home_farm_daily")
+        if farm.next_seed(lambda: inv, cfg, rotation):
+            return "小屋可补种"
+    rule = cfg["dining"]
+    projected = inv.after_claim()
+    if rule["enabled"] and inv.satiety:
+        level, capacity = inv.satiety
+        if level < dining.target(rule, capacity) and dining.candidates(rule, projected):
+            return "餐桌可补充"
+    # Persist only observed mill activity. A simulated collection must never
+    # release a saved milling batch before the player has actually collected it.
+    cycle.update(cfg, inv)
+    preview = copy(cycle)
+    preview.budget = cycle.budget.copy()
+    preview.checkpoint = None
+    job = next_job(cfg, projected, preview, set(), set())
+    if job:
+        return f"预计收获后 #{job.station} 可制作 {job.name} × {job.count}"
+    return ""
+
+
+class HomeCheck:
+    def __init__(self, driver, log):
+        self.driver = driver
+        self.log = log
+        self.visit = Visit(driver, None, log)
+
+    def close(self):
+        self.visit.close()
+
+    def check(self, reason, *, idle=False):
+        path = DATA / "home_preview.json"
+        if not path.is_file():
+            return
+        driver = self.driver
+        expected = MENU if idle else WORLD
+
+        def safe(frame):
+            return (
+                frame.in_battle is False
+                and frame.top_page == expected
+                and frame.mode == "play"
+                and not frame.capture_active
+            )
+
+        try:
+            raw = path.read_bytes()
+            cfg = json.loads(raw)
+            if not cfg.get("master") or not safe(read()):
+                return
+            if self.visit.reader is None:
+                driver.focus_game()
+            inv = self.visit.stock()
+            from home_mill import Cycle
+
+            cycle = Cycle(DATA / "home_mill_cycle.json")
+            work = work_reason(cfg, inv, cycle)
+            if not work:
+                self.log(f"家园 · {reason} · 收获后仍无可执行任务，跳过中枢")
+                return
+            if not safe(read()) or path.read_bytes() != raw:
+                return
+        except (OSError, ValueError, KeyError, TimeoutError) as exc:
+            self.log(f"家园 · {reason} · 未能复核，跳过本次检查 · {exc}")
+            return
+
+        self.log(f"家园 · {reason} · {work}")
+        return self.execute(cycle, idle=idle)
+
+    def execute(self, cycle, *, idle):
+        driver = self.driver
+        driver.release_inputs()
+        resume, deadline = driver.auto_resume, driver.deadline
+        started = time.monotonic()
+        driver.auto_resume = False
+        driver.deadline = started + 95
+        try:
+            if not idle:
+                frame = read()
+                if (
+                    frame.in_battle is not False
+                    or frame.top_page != WORLD
+                    or frame.mode != "play"
+                    or frame.capture_active
+                ):
+                    return
+                driver.key(win32con.VK_ESCAPE)
+                driver.wait(
+                    lambda f: f.top_page == MENU and f.in_battle is False,
+                    after=frame.seq,
+                    timeout=8,
+                    any_world=True,
+                )
+            with closing(HomeLabels()) as labels:
+                labels.start()
+                self.visit.file = labels.file
+                self.visit.claimed_slots.clear()
+                self.visit.enter()
+                from home_production import produce
+
+                produce(self.visit, self.visit.collect(), cycle=cycle)
+                self.visit.leave()
+            if not idle:
+                return driver.resume_menu(read())
+        finally:
+            driver.release_inputs()
+            driver.deadline = deadline + time.monotonic() - started
+            driver.auto_resume = resume
+
+
+def checkpoint(driver, reason):
+    check = getattr(driver, "home_check", None)
+    if isinstance(check, HomeCheck):
+        return check.check(reason)
+
+
+def run(driver, home, log):
+    try:
+        pause_game(driver)
+        log("挂机 · 已确认游戏暂停")
+        if home:
+            with closing(HomeCheck(driver, log)) as check:
+                check.check("定时检测", idle=True)
+    finally:
+        driver.release_inputs()

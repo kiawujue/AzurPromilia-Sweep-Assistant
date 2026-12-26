@@ -167,6 +167,17 @@ class ScheduledRoutes(TestCase):
         self.assertEqual(self.fight.call_count, 3)
         self.driver.transfer.assert_called_once()
 
+    def test_capture_timeout_skips_station_without_attacking_or_replaying(self):
+        self.spawn(0)
+        self.spawn(1)
+        self.driver.prepare_opener.return_value = self.frame
+        self.fight.side_effect = [tracker.CaptureTimeout("捕捉超时"), True]
+        self.sweep(system=True)
+        self.assertEqual(self.visits, self.lines[:2])
+        self.driver.prepare_segment_retry.assert_not_called()
+        self.travel.finish_battle.assert_not_called()
+        self.assertIn("已清理 1 处", self.driver.finish_summary)
+
     def test_failed_opening_continues_without_transfer_or_clear_credit(self):
         self.spawn(0)
         self.spawn(1)

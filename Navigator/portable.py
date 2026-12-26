@@ -178,7 +178,7 @@ def check():
         window = app.ScaledWindow(content)
         window.show()
         assert window.windowTitle() == "蓝色星原·扫荡助手"
-        for page in (1, 2, 3, 4, 5, 0):
+        for page in (1, 2, 3, 4, 5, 6, 0):
             content.switch_page(page)
             q.processEvents()
             assert content.stack.currentIndex() == page
