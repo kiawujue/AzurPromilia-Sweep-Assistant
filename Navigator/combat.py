@@ -33,6 +33,7 @@ from aiming import (
 from skill_book import Sample
 from travel import (
     JUMP_PRESS,
+    MOVE_DIRECTIONS,
     RetrySegment,
     Travel,
     WalkWatch,
@@ -58,6 +59,7 @@ NO_DAMAGE_TIMEOUT = 30
 MOVE_KEYS = (ord("W"), ord("A"), ord("S"), ord("D"), vk.VK_SHIFT)
 DEFENSE_HOLD = {"right": 0.045, vk.VK_LSHIFT: 0.045}
 DODGE_DIRECTION_LEAD = 0.035
+SPRINT_DIRECTION_LEAD = 0.060
 PARRY_COUNTER_DELAY = 0.28
 COUNTER_CONFIRM = 0.45
 COUNTER_AFTER_CLICK = 0.20
@@ -183,6 +185,9 @@ class Inputs:
 
     def press(self, key):
         self.driver.guard()
+        # A pause or focus recovery inside guard() can release pursuit keys.
+        if key == vk.VK_SHIFT and not MOVE_DIRECTIONS.intersection(self.held):
+            return
         if background.enabled:
             background.channel.key(key, True)
         elif key in BUTTONS:
@@ -1188,6 +1193,7 @@ class Battle:
         forward_actor = None
         direction = frozenset()
         forward_x = forward_z = 0
+        sprint_start = None
         walk = WalkWatch()
         try:
             while True:
@@ -1306,10 +1312,17 @@ class Battle:
                     forward_since = now
                     forward_actor = f.current
                     forward_x, forward_z = f.x, f.z
-                if (desired and f.mount == 0 and f.grounded is not False
-                        and f.walk_enabled is not False and not hero.q_active and hero.skill <= 0
-                        and distance > stop + (0.6 if vk.VK_SHIFT in self.inputs.held else 1.5)
-                        and (not relock or distance - stop > 3)):
+                    sprint_start = None
+                can_sprint = (
+                    bool(desired) and f.mount == 0 and f.grounded is not False and f.walk_enabled is not False
+                    and not hero.q_active and hero.skill <= 0
+                    and distance > stop + (0.6 if vk.VK_SHIFT in self.inputs.held else 1.5)
+                    and (not relock or distance - stop > 3)
+                )
+                if not can_sprint:
+                    sprint_start = None
+                elif (sprint_start is not None and f.seq != sprint_start[0]
+                      and now - sprint_start[1] >= SPRINT_DIRECTION_LEAD):
                     desired.add(vk.VK_SHIFT)
                 for key in reversed(MOVE_KEYS):
                     if key not in desired:
@@ -1317,6 +1330,9 @@ class Battle:
                 for key in MOVE_KEYS:
                     if key in desired and key not in self.inputs.held:
                         self.inputs.press(key)
+                if can_sprint and sprint_start is None:
+                    # Count from the last direction key's acknowledgement, including diagonals.
+                    sprint_start = f.seq, time.monotonic()
                 time.sleep(0.012)
                 f = self.poll(defense=not opening)
                 if forward_since is not None and not direction.issubset(self.inputs.held):

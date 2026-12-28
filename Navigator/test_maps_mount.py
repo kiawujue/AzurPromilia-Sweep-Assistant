@@ -262,9 +262,10 @@ class RemountTests(unittest.TestCase):
                 self.t.mount(self.foot)
             self.assertEqual(keys.call_args_list, [call(), call({vk.VK_SPACE}), call()])
 
-    def test_hold_continues_after_old_deadline(self):
+    def test_airborne_jump_keeps_hold_past_ground_check(self):
+        jump = replace(self.foot, grounded=False, seq=11)
         with (
-            patch.object(self.t, "next", side_effect=[self.foot, self.foot, self.foot, self.air]),
+            patch.object(self.t, "next", side_effect=[self.foot, jump, replace(jump, seq=12), self.air]),
             patch.object(self.t, "keys") as keys,
             patch("travel.time.monotonic", side_effect=[0, 0, 0, 1.6, 2.4]),
         ):
@@ -395,19 +396,71 @@ class RemountTests(unittest.TestCase):
             self.assertNotIn(call({vk.VK_SPACE}), keys.call_args_list)
             end.assert_not_called()
 
-    def test_retry_backs_up_before_second_hold_even_with_route_ahead(self):
-        moved = replace(self.foot, z=6.9)
+    def test_ground_miss_retries_quickly_in_place_in_both_modes(self):
+        for mode, presses in (("hold", 1), ("repeat", 3)):
+            now = 0.0
+            times = []
+            self.t.d.mount_mode = mode
+            self.t.held = {ord("W"), vk.VK_SHIFT}
+
+            def advance(seconds):
+                nonlocal now
+                now += seconds
+
+            def keys(values=()):
+                if values:
+                    self.assertEqual(set(values), {vk.VK_SPACE})
+                    self.assertFalse(self.t.held)
+                    times.append(now)
+                self.t.held = set(values)
+
+            def read(previous):
+                advance(0.05)
+                frame = self.air if len(times) == presses * 2 else self.foot
+                return replace(frame, seq=previous.seq + 1)
+
+            self.t.d.pause.side_effect = advance
+            with (
+                self.subTest(mode=mode),
+                patch.object(self.t, "keys", side_effect=keys),
+                patch.object(self.t, "next", side_effect=read),
+                patch("travel.time.monotonic", side_effect=lambda: now),
+            ):
+                self.assertTrue(self.t.restore_ride(self.foot, self.end, initial=True).mounted)
+            self.assertEqual(len(times), presses * 2)
+            self.assertGreaterEqual(times[presses] - times[presses - 1], 0.9)
+            self.assertLess(times[presses] - times[presses - 1], 1.25)
+            self.assertFalse(self.t.held)
+
+    def test_retry_waits_for_landing_and_control_after_missed_hold(self):
+        ready = replace(self.foot, seq=11)
+        missed = replace(ready, seq=12)
+        down = replace(missed, seq=13, mount_controls=False, walk_enabled=False)
+        falling = replace(down, seq=14, grounded=False)
+        recovered = replace(ready, seq=16)
+        frames = [ready, missed, down, falling, replace(down, seq=15), recovered, self.air]
+        with (
+            patch.object(self.t, "next", side_effect=frames) as read,
+            patch.object(self.t, "keys") as keys,
+            patch("travel.time.monotonic", side_effect=[0, 0, 0, 0, 0.95, 1, 1, 1.1, 1.1]),
+        ):
+            events = []
+            keys.side_effect = lambda values=(): events.append((read.call_count, values)) if values else None
+            self.assertEqual(self.t.restore_ride(self.foot, initial=True), self.air)
+        self.assertEqual(events, [(1, {vk.VK_SPACE}), (6, {vk.VK_SPACE})])
+
+    def test_battle_during_neutral_recheck_cancels_retry(self):
+        hit = replace(self.foot, seq=11, in_battle=True)
         with (
             patch.object(self.t, "keys") as keys,
-            patch.object(self.t, "next", side_effect=[self.foot, self.foot, self.foot, moved, moved, self.air]),
-            patch("travel.time.monotonic", side_effect=[0, 0, 0, 0, 3, 4, 4, 4, 4, 4, 4]),
+            patch.object(self.t, "mount", return_value=self.foot) as mount,
+            patch.object(self.t, "next", side_effect=[hit]),
         ):
-            self.assertEqual(self.t.restore_ride(self.foot, self.end, initial=True), self.air)
-        held = [c.args[0] for c in keys.call_args_list if c.args and c.args[0]]
-        self.assertEqual(held, [{vk.VK_SPACE}, {ord("S")}, {vk.VK_SPACE}])
-        keys.assert_has_calls([call({ord("S")}), call(), call(), call({vk.VK_SPACE}), call()])
+            self.assertIs(self.t.restore_ride(self.foot, self.end, initial=True), hit)
+        mount.assert_called_once()
+        self.assertTrue(all(not c.args for c in keys.call_args_list))
 
-    def test_interrupted_backstep_releases_s_without_forward_or_second_mount(self):
+    def test_interrupted_recheck_stays_still_without_second_mount(self):
         with (
             patch.object(self.t, "keys") as keys,
             patch.object(self.t, "mount", return_value=self.foot) as mount,
@@ -415,10 +468,10 @@ class RemountTests(unittest.TestCase):
             self.assertRaisesRegex(RuntimeError, "Esc"),
         ):
             self.t.restore_ride(self.foot, self.end, initial=True)
-        self.assertEqual(keys.call_args_list[-2:], [call({ord("S")}), call()])
+        self.assertTrue(all(not c.args for c in keys.call_args_list))
         mount.assert_called_once()
 
-    def test_delayed_mount_during_walk(self):
+    def test_delayed_mount_on_second_neutral_frame(self):
         with (
             patch.object(self.t, "keys") as keys,
             patch.object(self.t, "mount", return_value=self.foot) as summon,
@@ -498,34 +551,31 @@ class RemountTests(unittest.TestCase):
 
     def test_single_retry_can_succeed(self):
         with (
-            patch.object(self.t, "keys"),
+            patch.object(self.t, "keys") as keys,
             patch.object(self.t, "next", return_value=self.foot),
             patch.object(self.t, "mount", side_effect=[self.foot, self.air]) as mount,
-            patch.object(self.t, "step_clear", return_value=self.foot),
         ):
             self.assertEqual(self.t.restore_ride(self.foot, self.end, initial=True), self.air)
         self.assertEqual(mount.call_count, 2)
-        self.assertEqual(self.t.d.pause.call_args_list, [call(1.0)])
+        self.t.d.pause.assert_not_called()
+        self.assertTrue(all(not c.args for c in keys.call_args_list))
 
-    def test_late_success_during_retry_delay(self):
+    def test_late_success_on_first_neutral_frame(self):
         with (
             patch.object(self.t, "keys"),
             patch.object(self.t, "next", return_value=self.air),
             patch.object(self.t, "mount", return_value=self.foot) as mount,
-            patch.object(self.t, "step_clear") as walk,
         ):
             self.assertEqual(self.t.restore_ride(self.foot, self.end, initial=True), self.air)
         mount.assert_called_once()
-        walk.assert_not_called()
+        self.t.d.pause.assert_not_called()
 
     def test_failed_mount_is_bounded(self):
         with (
             patch.object(self.t, "next", return_value=self.foot),
             patch.object(self.t, "mount", return_value=self.foot) as mount,
-            patch.object(self.t, "step_clear", return_value=self.foot) as step,
-            self.assertRaises(RuntimeError),
+            self.assertRaisesRegex(MountUnavailable, "原地重试"),
         ):
             self.t.restore_ride(self.foot, self.end)
         self.assertEqual(mount.call_count, 2)
-        self.assertEqual(self.t.d.pause.call_args_list, [call(1.0)] * 2)
-        step.assert_called_once_with(self.foot)
+        self.t.d.pause.assert_not_called()

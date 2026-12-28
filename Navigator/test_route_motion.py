@@ -355,6 +355,27 @@ class MotionTests(TestCase):
                 self.assertTrue(t.rejoin(path, f)[1].mounted)
                 ride.assert_called_once_with(f, initial=True)
 
+    def test_background_ground_rejoin_holds_direction_before_shift(self):
+        f = replace(state(), x=3, z=-10, y=20, in_battle=False, forward=(0, 0, 1), grounded=True)
+        path = Path([XYZ(0, 20, 0), XYZ(10, 20, 0)])
+        t = travel.Travel(Mock(), Mock(), transit=True, after_battle=True)
+        frames = [f, f] + [replace(f, seq=f.seq + i, z=f.z + 0.6 * i) for i in range(1, 13)]
+        with (
+            patch.object(travel.background, "enabled", True),
+            patch.object(travel.background.channel, "last_turn", -10),
+            patch.object(travel.background.channel, "replace_keys") as send,
+            patch.object(t, "next", side_effect=frames),
+            patch.object(travel, "time") as clock,
+        ):
+            clock.monotonic.side_effect = [i / 10 for i in range(20)]
+            t.rejoin(path, f)
+        w = ord("W")
+        states = [c.args[1] for c in send.call_args_list if c.args[1]]
+        self.assertEqual(states[:4], [{w}] * 4)
+        self.assertIn({w, vk.VK_SHIFT}, states)
+        self.assertEqual(states[-1], {w})
+        self.assertFalse(t.held)
+
     def test_blocked_return_double_jumps_without_summoning_off_route(self):
         f = replace(state(), x=3, z=-10, y=20, in_battle=False, forward=(0, 0, 1), grounded=True)
         path = Path([XYZ(0, 90, 0), XYZ(10, 90, 0)])

@@ -13,7 +13,14 @@
 
 > **必需依赖**
 >
-> 游戏需要已加载 **AzurLua**。可[下载 AzurModToolbox v1.0.7（Windows x64）](https://github.com/kiawujue/AzurModToolbox/releases/download/v1.0.7/AzurModToolbox-v1.0.7-win-x64.zip)，按[管理器说明](https://github.com/kiawujue/AzurModToolbox#首次使用)检查启动入口并启用 AzurLua，再启动游戏。管理器无需常驻。
+> 游戏需要已加载 **AzurLua**。可[下载 AzurModToolbox v1.1.0（Windows x64）](https://github.com/kiawujue/AzurModToolbox/releases/download/v1.1.0/AzurModToolbox-v1.1.0-win-x64.zip)，按[管理器说明](https://github.com/kiawujue/AzurModToolbox#首次使用)在「设置 → 游戏与路径」中检查或安装 AzurLua，再启动游戏。管理器无需常驻。
+
+## v1.4.1 更新
+
+- 修复步行冲刺时偶尔向后闪避的问题。赶路和接回路线时，先按住方向键，确认角色朝目标移动后再按 Shift。追敌时，方向键至少按住 60 毫秒并收到新一帧后才冲刺。坐骑加速方式保持不变。
+- 缩短上坐骑失败后的等待。长按空格满 0.9 秒后，如果角色仍在地面且未骑乘，助手会松键复核，确认可以行动后原地重试一次。扫荡和宝箱导航都采用这一规则。
+
+升级前请退出旧版并备份 `UserData`。将新版 EXE 放到原目录即可沿用已有配置。
 
 ## v1.4.0 更新
 
@@ -24,11 +31,9 @@
 - 新增「奇波特技」页面，按图鉴剩余次数安排编队并核对进度。
 - 家园制作支持调整优先级和设置「起做」「低于起做」。磨坊优先处理可加工份数最多的原料，耕作小屋按料理缺口与目标时长补种，并计入返还种子。修复孵化领取卡住的问题。
 
-升级前请退出旧版并备份 `UserData`。将新版 EXE 放到原目录即可沿用已有配置。
-
 ## 第一次扫荡
 
-1. 在 Releases 的 **Assets** 中下载 `AzurPromilia-Sweep-Assistant-v1.4.0.exe`，将它放在可写入的文件夹中。EXE 已含 Python 运行环境，无需另装 Python。
+1. 在 Releases 的 **Assets** 中下载 `AzurPromilia-Sweep-Assistant-v1.4.1.exe`，将它放在可写入的文件夹中。EXE 已含 Python 运行环境，无需另装 Python。
 2. 启用 AzurLua 后进入游戏大世界，关闭游戏内地图。启动助手并允许管理员权限，点击「连接游戏」选择前台或后台模式。点击「已连接」可断开。
 3. 若未识别到游戏，选择对应窗口。若提示找不到 AzurLua，点击「选择运行目录」，选择 AzurLua、游戏或管理器所在文件夹。
 4. 在「战斗方案」中确认编队和动作并保存。返回「奇波扫荡」，选择地图和目标，检查路线后点击「一键扫荡」。前台模式按 **Esc** 停止。后台模式按 **Ctrl+F5** 停止，请勿最小化游戏。后台任务运行时，助手会隔离游戏内的手动键鼠输入，并尝试关闭游戏窗口的任务栏悬停大图预览。任务栏按钮保留。

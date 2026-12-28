@@ -97,14 +97,14 @@ class WalkWatch:
         return False
 
 
-MOUNT_HOLD_SECONDS = 3.0
+MOUNT_GROUND_CHECK = 0.90
+MOUNT_HOLD_SECONDS = 3.0  # Allow an airborne jump or delayed transition to finish.
 TRANSFER_MOUNT_DELAY = 0.85
 WALK_STALL = 0.75
 REJOIN_RADIUS = 3.0
 JUMP_PRESS = 0.035
 JUMP_INTERVAL = 0.09
 OBSTACLE_LIMIT = 12.0
-MOUNT_RETRY_DELAY = 1.0
 MOUNT_RETRIES = 1
 DISMOUNT_RETRIES = 2
 DISMOUNT_ACK = 0.60  # After key-up. T itself takes about 0.1 s.
@@ -927,10 +927,10 @@ class Travel:
 
         def rescue(start):
             self.log("二段跳仍受阻，松开方向键，落地后召唤坐骑")
-            current = self.mount(start)
-            if not current.mounted and not current.in_battle:
-                self.d.pause(MOUNT_RETRY_DELAY)
-                current = self.next(current)
+            try:
+                current = self.restore_ride(start, initial=True)
+            except MountUnavailable as exc:
+                raise RetrySegment("二段跳后原地重试仍未能召唤坐骑") from exc
             require_flight(current)
             if current.in_battle or active_attacker(current, self.spot):
                 return current
@@ -963,19 +963,25 @@ class Travel:
         keys = set(desired)
         if ord("W") in keys:
             self.used_forward = True
-        if not MOVE_DIRECTIONS.intersection(keys):
+        direction = MOVE_DIRECTIONS.intersection(keys)
+        if not direction:
             self.walk_start = None
+        if background.enabled and keys - self.held:
+            self.d.guard()
+        # A new ground Shift must never introduce its own direction.
+        if not direction or (vk.VK_SHIFT not in self.held and not direction.issubset(self.held)):
+            keys.discard(vk.VK_SHIFT)
         if background.enabled:
-            if keys - self.held:
-                self.d.guard()
             background.channel.replace_keys(self.held, keys)
             self.held = keys
             return
-        for code in list(self.held - keys):
+        for code in sorted(self.held - keys, key=lambda k: k != vk.VK_SHIFT):
             win32api.keybd_event(code, win32api.MapVirtualKey(code, 0), vk.KEYEVENTF_KEYUP, 0)
             self.held.discard(code)
         for code in sorted(keys - self.held, key=lambda k: k == vk.VK_SHIFT):
             self.d.guard()
+            if code == vk.VK_SHIFT and not direction.issubset(self.held):
+                continue  # Focus recovery released the direction during guard().
             win32api.keybd_event(code, win32api.MapVirtualKey(code, 0), 0, 0)
             self.held.add(code)
 
@@ -1093,7 +1099,7 @@ class Travel:
     def mount(self, f):
         if f.mount != 0 or self.combat_blocks_mount(f):
             return require_flight(f)
-        # Send a separate neutral input frame, including after a backstep or
+        # Send a separate neutral input frame, including after a failed hold or
         # a handoff from another controller. Never combine WASD with takeoff.
         self.keys()
         self.d.release_inputs()
@@ -1150,8 +1156,9 @@ class Travel:
                 return require_flight(f), False
             if interrupted() or (f.grounded is True and not self.ready_to_mount(f)):
                 return f, True
-        self.log(f"长按空格召唤坐骑 · 最长 {MOUNT_HOLD_SECONDS:g} 秒")
+        self.log(f"长按空格召唤坐骑 · {MOUNT_GROUND_CHECK:g} 秒后复核是否仍在地面")
         self.keys({vk.VK_SPACE})
+        press_seq = f.seq
         start = time.monotonic()
         while True:
             held = vk.VK_SPACE in self.held
@@ -1165,6 +1172,10 @@ class Travel:
             if interrupted() or (held and vk.VK_SPACE not in self.held):
                 return f, True
             elapsed = time.monotonic() - start
+            if (elapsed >= MOUNT_GROUND_CHECK and f.seq != press_seq
+                    and f.mount == 0 and f.grounded is True):
+                self.log(f"长按空格 {elapsed:.2f} 秒仍在地面，松键原地复核")
+                return f, False
             if elapsed >= MOUNT_HOLD_SECONDS:
                 self.log(f"召唤等待 {elapsed:.2f} 秒未确认，松键复核骑乘状态")
                 return f, False
@@ -1224,30 +1235,6 @@ class Travel:
             self.leaving_combat = active_attacker(frame, self.spot, exclude=excluded) is None
             return not self.leaving_combat
         return not self.leaving_combat or active_attacker(frame, self.spot) is not None
-
-    def step_clear(self, f):
-        """Back away from the failed summon without steering toward the route."""
-        from boss_avoid import crosses
-
-        self.log("召唤坐骑失败，按 S 后退再试一次")
-        x, z = f.x, f.z
-        until = time.monotonic() + 0.9
-        try:
-            while time.monotonic() < until and f.mount == 0 and not self.combat_blocks_mount(f):
-                if math.hypot(f.x - x, f.z - z) >= 3:
-                    break
-                if self.zones:
-                    fx, _, fz = f.forward
-                    scale = 1.5 / max(0.1, math.hypot(fx, fz))
-                    behind = XYZ(f.x - fx * scale, f.y, f.z - fz * scale)
-                    if any(crosses(f, behind, zone) for zone in self.zones):
-                        self.log("后方接近 BOSS 绕行区，停止后退")
-                        break
-                self.keys({ord("S")})
-                f = self.next(f)
-        finally:
-            self.keys()
-        return f
 
     def back_climb(self, f, goal, attempt, sign=1):
         """Back out from a ceiling or ledge while maintaining vertical input."""
@@ -1600,22 +1587,19 @@ class Travel:
             self.log("途中解除骑乘，重新召唤")
         for attempt in range(MOUNT_RETRIES + 1):
             if attempt:
-                f = self.step_clear(f)
-                if not needed(f):
-                    return f
-                self.log(f"召唤坐骑重试 {attempt}/{MOUNT_RETRIES}")
+                self.log(f"仍未骑乘，原地重试召唤坐骑 {attempt}/{MOUNT_RETRIES}")
             f = self.mount(f)
             if not needed(f):
                 return f
-            # Allow a delayed mount transition to finish before sending more input.
-            self.d.pause(MOUNT_RETRY_DELAY)
-            f = self.next(f)
-            if f.mounted:
-                require_flight(f)
-                self.log(f"松键后已确认骑乘 · 状态 {f.mount}")
-            if not needed(f):
-                return f
-        raise MountUnavailable("后退重试后仍无法召唤坐骑")
+            # Space is up. Observe the transition without moving or sleeping.
+            # mount() checks landing and controls again before the next press.
+            for _ in range(2):
+                f = self.next(f)
+                if not needed(f):
+                    if f.mounted:
+                        self.log(f"松键后已确认骑乘 · 状态 {f.mount}")
+                    return f
+        raise MountUnavailable("原地重试后仍无法召唤坐骑")
 
     def cancel_auto_flight(self, motion):
         self.keys()
@@ -1659,7 +1643,8 @@ class Travel:
         keys = set(keys) - {vk.VK_SHIFT}
         hero = next((h for h in f.team if h.entity == f.current), None)
         direction = MOVE_DIRECTIONS.intersection(keys)
-        if not direction or f.mount != 0 or f.grounded is False or (hero and hero.switching):
+        if (not direction or f.mount != 0 or f.grounded is False
+                or f.walk_enabled is False or (hero and hero.switching)):
             self.walk_start = None
             self.keys(keys)
             return
@@ -1669,7 +1654,8 @@ class Travel:
             not self.walk_start
             or not direction.intersection(self.held)
             or self.walk_start[1].current != f.current
-            or (not running and self.walk_start[2] != direction)
+            or (not running and (self.walk_start[2] != direction
+                                 or self.held & MOVE_DIRECTIONS != direction))
         ):
             self.walk_start = now, f, direction
             self.keys(keys)
@@ -1693,7 +1679,8 @@ class Travel:
                 self.keys(keys)
                 return
             self.dashes.append(now)
-        elif not background.enabled and dist > 16 and (not self.dashes or (len(self.dashes) < 3 and now - self.dashes[-1] > 0.56)):
+        elif (not background.enabled and dist > 16 and direction.issubset(self.held)
+              and (not self.dashes or (len(self.dashes) < 3 and now - self.dashes[-1] > 0.56))):
             self.keys(keys)
             self.d.pause(0.055)
             self.dashes.append(now)
@@ -2185,10 +2172,9 @@ class Travel:
                 if (direction and distance > REJOIN_RADIUS + 1.5 and f.mount == 0
                         and f.grounded is not False and f.walk_enabled is not False
                         and not f.in_battle):
-                    if not (self.held & MOVE_DIRECTIONS):
-                        self.keys(direction)
-                    direction = {*direction, vk.VK_SHIFT}
-                self.keys(direction)
+                    self.sprint(f, direction, distance, now, brake=REJOIN_RADIUS + 1.5)
+                else:
+                    self.keys(direction)
                 f = self.next(f)
         finally:
             self.clear()

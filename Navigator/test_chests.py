@@ -1172,25 +1172,27 @@ class ChestTests(TestCase):
             chests.run_worlds(driver, self.collector)
         driver.transfer.assert_not_called()
 
-    def test_first_miss_walks_then_retries_after_delayed_ack_check(self):
+    def test_first_miss_retries_in_place_after_delayed_ack_check(self):
         mover = chests.ChestTravel(Mock(spot=self.box.point), Mock(), transit=True)
-        step = replace(self.frame, z=self.frame.z - 3)
-        riding = replace(step, mount=6)
+        first = replace(self.frame, seq=self.frame.seq + 1)
+        second = replace(first, seq=first.seq + 1)
+        riding = replace(second, seq=second.seq + 1, mount=6)
         mover.keys = Mock()
         mover.mount = Mock(side_effect=[self.frame, riding])
-        mover.next = Mock(side_effect=[self.frame, step])
+        mover.next = Mock(side_effect=[first, second])
         self.assertEqual(mover.board(self.frame), riding)
-        mover.keys.assert_any_call({ord("S")})
-        self.assertEqual(mover.mount.call_count, 2)
-        self.assertEqual(mover.mount.call_args.args[0], step)
+        self.assertTrue(all(not c.args for c in mover.keys.call_args_list))
+        self.assertEqual([c.args[0] for c in mover.mount.call_args_list], [self.frame, second])
+        mover.d.pause.assert_not_called()
 
     def test_delayed_mount_ack_does_not_walk(self):
         mover = chests.ChestTravel(Mock(spot=self.box.point), Mock(), transit=True)
         mover.mount = Mock(return_value=self.frame)
         mover.next = Mock(return_value=replace(self.frame, mount=6))
-        mover.step_clear = Mock()
+        mover.keys = Mock()
         self.assertTrue(mover.board(self.frame).mounted)
-        mover.step_clear.assert_not_called()
+        mover.mount.assert_called_once()
+        self.assertTrue(all(not c.args for c in mover.keys.call_args_list))
 
     def test_live_combat_does_not_block_chest_route_selection(self):
         driver = Mock()
@@ -1282,19 +1284,18 @@ class ChestTests(TestCase):
                 "mount",
                 side_effect=[self.frame] * 2,
             ) as mount,
-            patch.object(chests.ChestTravel, "step_clear", return_value=self.frame) as walk,
             patch.object(
                 chests.ChestTravel, "lift_off", return_value=replace(landing, mount=6, y=landing.y + 3)
             ) as lift,
             patch.object(chests.ChestTravel, "next", return_value=self.frame),
             patch.object(chests.ChestTravel, "approach", return_value=landing) as approach,
-            patch.object(chests.ChestTravel, "keys"),
+            patch.object(chests.ChestTravel, "keys") as keys,
         ):
             self.assertEqual(self.collector.run(driver, 101, {5: target}, landed=333), 1)
         self.assertEqual(mount.call_count, 2)
         lift.assert_not_called()
         approach.assert_called_once_with(landing, target.point, keep_mount=True)
-        walk.assert_called_once()
+        self.assertTrue(all(not c.args for c in keys.call_args_list))
         driver.transfer.assert_called_once()
         self.assertEqual(driver.transfer.call_args.args[0], target.point)
         self.assertEqual(self.collector.collect.call_args.args[2], target)

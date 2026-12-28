@@ -54,6 +54,30 @@ class BackgroundTests(TestCase):
             "lmb", "D,W,lmb", "A,W,lmb", "W,lmb", "lmb",
         ])
 
+    def test_ground_shift_never_starts_with_direction_or_after_forced_release(self):
+        from combat import Inputs
+        from travel import Travel
+        import win32con as vk
+
+        w, shift = ord("W"), vk.VK_SHIFT
+        with (patch.object(background, "enabled", True),
+              patch.object(background, "channel", self.channel)):
+            driver = Mock()
+            mover = Travel(driver, Mock())
+            mover.keys({w, shift})
+            self.assertEqual(mover.held, {w})
+            driver.guard.side_effect = mover.clear
+            mover.keys({w, shift})
+            self.assertEqual(mover.held, {w})
+            mover.clear()
+
+            inputs = Inputs(Mock())
+            inputs.press(w)
+            inputs.driver.guard.side_effect = inputs.clear
+            inputs.press(shift)
+            self.assertFalse(inputs.held)
+        self.assertEqual([r[4] for r in self.rows], ["W", "-", "W", "-", "W", "-"])
+
     def test_map_drag_does_not_press_left_mouse(self):
         c = self.channel
         c.send("point", 80, 90, 800, 600)

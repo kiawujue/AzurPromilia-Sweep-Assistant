@@ -621,7 +621,7 @@ class ChaseTests(TestCase):
         self.sim.on_press = choose
         self.b.acquire()
         self.b.confirm_opening()
-        self.assertEqual(self.sim.down, [W, SHIFT, "middle", W])
+        self.assertEqual(self.sim.down, [W, "middle", W])
         self.assertEqual(self.b.enemy, 94402)
 
     def test_valid_lock_with_camera_offset_taps_w(self):
@@ -911,7 +911,7 @@ class ChaseTests(TestCase):
         self.sim.on_press = vanish
         with self.assertRaises(combat.NoTarget):
             self.b.acquire()
-        self.assertEqual(self.sim.down, ["middle", W, SHIFT])
+        self.assertEqual(self.sim.down, ["middle", W])
         self.assertFalse(self.sim.held)
 
     def test_walk_before_first_middle(self):
@@ -925,7 +925,7 @@ class ChaseTests(TestCase):
         self.assertFalse(self.sim.held)
         self.assertEqual(self.b.enemy, 94401)
 
-    def test_background_approach_dashes_after_direction_on_first_tick(self):
+    def test_background_approach_waits_for_held_direction_and_new_frame(self):
         self.advance()
         self.b.observe = lambda: replace(self.f)
         self.f.locked = 0
@@ -935,14 +935,51 @@ class ChaseTests(TestCase):
         def record(key):
             if key == SHIFT:
                 self.assertIn(W, self.sim.held)
-                times.append(self.sim.t)
+            if key in (W, SHIFT):
+                times.append((key, self.sim.t, self.f.seq))
 
         self.sim.on_press = record
         with (patch.object(combat.background, "enabled", True),
               patch.object(combat.background.channel, "last_turn", 0.0)):
             self.b.acquire()
-        self.assertEqual(len(times), 1)
-        self.assertAlmostEqual(times[0], 0.0)
+        self.assertEqual([key for key, _, _ in times], [W, SHIFT])
+        self.assertGreaterEqual(times[1][1] - times[0][1], combat.SPRINT_DIRECTION_LEAD)
+        self.assertLess(times[1][1] - times[0][1], 0.12)
+        self.assertGreater(times[1][2], times[0][2])
+        self.assertFalse(self.sim.held)
+
+    def test_chase_does_not_dash_on_stale_frames(self):
+        self.b.acquire()
+        seq = self.f.seq
+        self.b.observe = lambda: replace(self.f, seq=seq) if self.sim.t < 0.15 else self.f
+
+        def finish(key):
+            if key == SHIFT:
+                self.assertGreaterEqual(self.sim.t, 0.15)
+                self.f.z = self.mob.z - 2
+
+        self.sim.on_press = finish
+        self.b.pursue(self.b.poll())
+        self.assertEqual(self.sim.down, [W, SHIFT])
+        self.assertFalse(self.sim.held)
+
+    def test_chase_restarts_lead_after_last_diagonal_key_is_acknowledged(self):
+        self.b.acquire()
+        acknowledged = []
+
+        def press(key):
+            if key == D:
+                self.sim.sleep(0.05)
+                acknowledged.append(self.sim.t)
+            if key == SHIFT:
+                self.assertTrue({W, D}.issubset(self.sim.held))
+                self.assertGreaterEqual(self.sim.t - acknowledged[0], combat.SPRINT_DIRECTION_LEAD)
+                self.f.z = self.mob.z - 2
+
+        self.sim.on_press = press
+        with patch.object(combat, "toward", side_effect=lambda *_: {W} if self.sim.t < 0.03 else {W, D}):
+            self.b.pursue(self.b.poll())
+        self.assertEqual(self.sim.down, [W, D, SHIFT])
         self.assertFalse(self.sim.held)
 
     def test_refresh_after_walking_reaims_before_first_attack(self):
@@ -1092,7 +1129,7 @@ class ChaseTests(TestCase):
         self.b.acquire()
         self.assertGreater(self.sim.turn.call_args_list[0].args[1], 0)
         self.assertGreater(self.f.z - start, 0.4)
-        self.assertEqual(self.sim.down, [W, SHIFT, "middle"])
+        self.assertEqual(self.sim.down, [W, "middle"])
         self.assertEqual(self.b.enemy, self.mob.entity)
         self.assertFalse(self.sim.held)
 
@@ -1120,7 +1157,7 @@ class ChaseTests(TestCase):
         self.sim.turn = tilt
         self.sim.on_press = scan
         self.b.acquire()
-        self.assertEqual(self.sim.down, [W, SHIFT, "middle"])
+        self.assertEqual(self.sim.down, [W, "middle"])
         self.assertEqual(self.b.enemy, self.mob.entity)
 
     def test_near_ledge_finishes_landing_before_attack_and_optional_lock(self):
@@ -1249,8 +1286,9 @@ class ChaseTests(TestCase):
 
         self.sim.on_press = dodge
         self.b.pursue(self.b.poll())
-        self.assertEqual(self.sim.down[:2], [W, SHIFT])
-        self.assertCountEqual(self.sim.down[2:-2], directions)
+        self.assertEqual(self.sim.down[0], W)
+        self.assertNotIn(SHIFT, self.sim.down)
+        self.assertCountEqual(self.sim.down[1:-2], directions)
         self.assertEqual(self.sim.down[-2:], [vk.VK_LSHIFT, "left"])
         self.assertFalse(self.sim.held)
 
