@@ -62,6 +62,38 @@ class PortableTests(TestCase):
         ):
             model.game_pid()
 
+    def test_game_pid_waits_for_a_complete_runtime_update(self):
+        status = json.dumps({"pid": 42, "mods": [{"id": model.READER_ID, "state": "running"}]})
+        with (
+            patch.dict(os.environ, KIBO_GAME_PID="42"),
+            patch.object(Path, "read_text", side_effect=[PermissionError(), FileNotFoundError(), '{"pid":', status]) as read,
+            patch.object(model.time, "sleep") as wait,
+        ):
+            self.assertEqual(model.game_pid(), 42)
+        self.assertEqual(read.call_count, 4)
+        self.assertEqual(wait.call_count, 3)
+
+    def test_game_pid_never_reuses_a_previous_pid_when_locked(self):
+        status = json.dumps({"pid": 42, "mods": [{"id": model.READER_ID, "state": "active"}]})
+        with (
+            patch.dict(os.environ, KIBO_GAME_PID="42"),
+            patch.object(Path, "read_text", side_effect=[status] + [PermissionError()] * 4),
+            patch.object(model.time, "sleep"),
+        ):
+            self.assertEqual(model.game_pid(), 42)
+            with self.assertRaises(PermissionError):
+                model.game_pid()
+
+    def test_game_pid_rejects_a_changed_session_immediately_after_unlock(self):
+        with (
+            patch.dict(os.environ, KIBO_GAME_PID="42"),
+            patch.object(Path, "read_text", side_effect=[PermissionError(), '{"pid": 43}']) as read,
+            patch.object(model.time, "sleep"),
+            self.assertRaisesRegex(ValueError, "不匹配"),
+        ):
+            model.game_pid()
+        self.assertEqual(read.call_count, 2)
+
     def test_single_match(self):
         root = self.runtime("运行目录", 42)
         with (

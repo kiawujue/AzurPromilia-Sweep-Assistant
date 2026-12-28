@@ -86,6 +86,24 @@ class Sim:
             self.release(key)
 
 
+class BattleExitTests(TestCase):
+    def test_delayed_mask_after_death_does_not_start_another_attack(self):
+        spot = next(s for s in model.spawn_groups().values() if s.object_id == 4500229)
+        f = replace(state(), locked=0, in_battle=True, foes={}, monsters={}, scanned=True,
+                    seq=81, group_start=77, groups={4500229: (5260, "100", "L")})
+        stale = replace(f, in_battle=False, seq=84)
+        empty = replace(stale, seq=87, group_start=85, groups={4500229: (5260, "000", "L")})
+        stream = iter([f, stale, empty])
+        driver = Mock(spot=spot)
+        driver.wait.side_effect = lambda test=lambda _: True, **kw: next(v for v in stream if test(v))
+        with patch.object(tracker,"log"), patch.object(tracker,"Battle") as battle:
+            battle.return_value.entered = True
+            battle.return_value.cleared = False
+            self.assertTrue(tracker.fight_site(driver, rot.DEFAULT))
+            battle.return_value.run.assert_called_once_with()
+        self.assertEqual(driver.wait.call_count, 2)
+
+
 class CombatTests(TestCase):
     @classmethod
     def setUpClass(cls):
@@ -413,6 +431,95 @@ class CombatTests(TestCase):
         self.b.cast("q")
         self.assertEqual(self.sim.down, [81])
         self.assertLess(self.sim.t, 0.1)
+
+    def test_skill_confirmation_is_inside_the_configured_recovery(self):
+        self.sim.f.in_battle = True
+        self.b.action(rot.Step(rot.XIAOYU, "q", delay=0.5))
+        self.assertEqual(self.sim.down, [ord("Q")])
+        self.assertAlmostEqual(self.sim.t - self.sim.released[0][1], 0.5)
+
+    def test_e_waits_for_ongoing_counter_before_one_retry(self):
+        self.sim.f.in_battle = True
+        self.b.enemy = self.sim.f.locked
+        self.sim.f.skill_cooldowns = {101: {"e": 0}}
+        presses = []
+
+        def observe():
+            skill = 10101025 if self.sim.t < 0.71 else -1
+            self.sim.f.team = tuple(replace(h, skill=skill) for h in self.sim.f.team)
+            return self.sim.f
+
+        self.sim.on_press = lambda key: presses.append(self.sim.t)
+        self.b.observe = observe
+        self.b.action(rot.Step(rot.XIAOYU, "e", delay=0.5))
+        self.assertEqual(self.sim.down, [ord("E"), ord("E")])
+        self.assertGreaterEqual(presses[1], 0.71)
+        self.assertAlmostEqual(self.sim.t - self.sim.released[-1][1], 0.5)
+
+    def test_e_delayed_cooldown_during_animation_cancels_retry(self):
+        self.sim.f.in_battle = True
+        self.b.enemy = self.sim.f.locked
+        self.sim.f.team = tuple(replace(h, skill=10101021) for h in self.sim.f.team)
+
+        def observe():
+            self.sim.f.skill_cooldowns = {101: {"e": int(self.sim.t >= 0.65)}}
+            return self.sim.f
+
+        self.b.observe = observe
+        self.b.action(rot.Step(rot.XIAOYU, "e", delay=0.8))
+        self.assertEqual(self.sim.down, [ord("E")])
+        self.assertAlmostEqual(self.sim.t - self.sim.released[0][1], 0.8)
+
+    def test_entry_camera_can_restore_same_target_after_one_second(self):
+        self.sim.f.in_battle = True
+        self.b.enemy = self.sim.f.locked
+        self.b.entered = self.b.unlocked = True
+        self.sim.f.locked = 0
+        self.sim.f.team = tuple(replace(h, skill=10101021) for h in self.sim.f.team)
+        self.b.aim.aligned = Mock(return_value=False)
+
+        def observe():
+            if self.sim.t >= 1.35:
+                self.sim.f.locked = self.b.enemy
+            return self.sim.f
+
+        self.b.observe = observe
+        self.b.track_enemy(self.sim.f, 0)
+        result = self.b.face_target(self.sim.f)
+        self.assertEqual(result.locked, 94401)
+        self.assertFalse(self.sim.down)
+        self.assertFalse(self.b.aiming)
+
+    def test_only_the_first_idle_switch_miss_can_retry_early(self):
+        self.b.enemy = self.sim.f.locked
+        presses = []
+
+        def missed(key):
+            presses.append(self.sim.t)
+            if len(presses) < 3:
+                self.sim.f.current = 101
+
+        self.sim.on_press = missed
+        self.b.switch(rot.MAPLE)
+        self.assertEqual(len(presses), 3)
+        self.assertGreaterEqual(presses[1], 0.4)
+        self.assertLess(presses[1], 0.5)
+        self.assertGreaterEqual(presses[2]-presses[1], combat.SWITCH_RETRY)
+
+    def test_active_q_blocks_early_switch_retry_even_without_a_skill_number(self):
+        self.b.enemy = self.sim.f.locked
+        self.sim.f.team = tuple(replace(h, q_active=1, skill=-1) for h in self.sim.f.team)
+        presses = []
+
+        def delayed(key):
+            presses.append(self.sim.t)
+            if len(presses) == 1:
+                self.sim.f.current = 101
+
+        self.sim.on_press = delayed
+        self.b.switch(rot.MAPLE)
+        self.assertEqual(len(presses), 2)
+        self.assertGreaterEqual(presses[1]-presses[0], combat.SWITCH_RETRY)
 
     def test_multi_attack_interval(self):
         self.b.action(rot.Step(rot.XIAOYU, "attack", count=4, interval=0.5, delay=1.25))

@@ -24,6 +24,18 @@ def board(*items, quota=3):
 
 
 class DailyOrders(TestCase):
+    def test_order_respects_both_product_conditions(self):
+        cfg = dict(defaults(), master=True, orders=True, priority=[800005],
+                   thresholds={"800005": 4}, below={"800005": 3})
+        inv = Inventory({"旋转小马音乐盒": 2, "硬木板": 15, "空铁锭": 20}, [], {21:"工作室"})
+        inv.orders = {"order": [(1, "旋转小马音乐盒", 8)]}
+        inv.order_end = 4102444800
+        self.assertIsNone(production.order_job(cfg, inv, set()))
+        inv.bag["硬木板"] = 20
+        self.assertEqual(production.order_job(cfg, inv, set()).count, 4)
+        inv.in_progress["旋转小马音乐盒"] = 1
+        self.assertIsNone(production.order_job(cfg, inv, set()))
+
     def test_refresh_both_ores_and_submit_replacement(self):
         a = board(("1_4", 303008, "闪硝矿"))
         b = board(("1_6", 303005, "苍火黄矿"), quota=2)

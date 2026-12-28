@@ -128,7 +128,7 @@ class ClearanceTests(TestCase):
 
     def test_unresponsive_camera_releases_movement(self):
         t = travel.Travel(self.driver, Mock())
-        f = replace(self.f, forward=(0, 0, 1))
+        f = replace(self.f, forward=(0, 0, 1), locked=0)
         goal = routes.Point(f.x + 5, f.y, f.z, False)
         with (
             patch.object(t, "keys") as keys,

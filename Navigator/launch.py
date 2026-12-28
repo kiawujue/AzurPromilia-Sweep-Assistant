@@ -71,6 +71,7 @@ def start(
     family=False,
     recorded=False,
     shared=None,
+    combat_targets=None,
     mixed=None,
     system=False,
     scheduled=False,
@@ -87,6 +88,7 @@ def start(
     from_menu=False,
     idle_pause=False,
     idle_home=False,
+    tricks=False,
     pause_only=False,
     resume_only=False,
     defense_test=False,
@@ -147,7 +149,9 @@ def start(
         args.extend(["--transfers", json.dumps(transfers, separators=(",", ":"))])
     if sweep:
         args.extend(["--sweep", ",".join(str(int(i)) for i in sweep)])
-    if idle_pause:
+    if tricks:
+        args.append("--tricks")
+    elif idle_pause:
         args.append("--idle-pause")
     elif idle_home:
         args.append("--idle-home")
@@ -171,7 +175,13 @@ def start(
     # The full catalogue can exceed the Windows command-line limit.
     payload = None
     mix_file = None
+    combat_file = None
     try:
+        if combat_targets:
+            token = uuid4().hex
+            combat_file = DATA / f"combat-{token}.json"
+            combat_file.write_text(json.dumps(combat_targets), "utf8")
+            args.extend(["--combat-targets", token])
         if mixed:
             token = uuid4().hex
             mix_file = DATA / f"mixed-{token}.json"
@@ -192,6 +202,8 @@ def start(
         )
         return result["hProcess"]
     except Exception:
+        if combat_file:
+            combat_file.unlink(missing_ok=True)
         if mix_file:
             mix_file.unlink(missing_ok=True)
         if payload:

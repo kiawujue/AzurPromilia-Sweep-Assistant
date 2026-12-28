@@ -31,6 +31,87 @@ from home_sample import PRODUCT_STATS
 
 
 class PreviewTests(TestCase):
+    def test_uncheck_closes_rank_gap_and_descending_drag_inserts(self):
+        qt = QApplication.instance() or QApplication([])
+        with TemporaryDirectory() as folder:
+            page = HomePage(Path(folder) / "settings.json")
+            a, b, c, d = page.ids[:4]
+            for p in (a, b, c, d):
+                page.table.item(page.ids.index(p), 0).setCheckState(Qt.Checked)
+            page.table.item(page.ids.index(b), 0).setCheckState(Qt.Unchecked)
+            self.assertEqual(page.ranks, {a:1, c:2, d:3})
+            page.sort_by(1)
+            self.assertEqual(page.ids[:3], [d, c, a])
+            page.drag_rows(0, 2)
+            self.assertEqual(page.ids[:3], [c, a, d])
+            self.assertEqual(page.cfg["priority"], [d, a, c])
+            self.assertEqual(page.ranks, {d:1, a:2, c:3})
+            page.reorder(d, 3)
+            self.assertEqual(page.ranks, {a:1, c:2, d:3})
+            page.close()
+            other = HomePage(page.path)
+            self.assertEqual(other.ids[:3], [a, c, d])
+            other.close()
+            qt.processEvents()
+
+    def test_material_field_clamps_on_commit_and_allows_multidigit_typing(self):
+        qt = QApplication.instance() or QApplication([])
+        field = Field()
+        field.setRange(15, 999999999)
+        field.setKeyboardTracking(False)
+        field.setValue(90)
+        for text, expected in (("1",15), ("120",120), ("0",15)):
+            field.selectAll()
+            QTest.keyClicks(field, text)
+            QTest.keyClick(field, Qt.Key_Return)
+            self.assertEqual(field.value(), expected)
+        field.close()
+        qt.processEvents()
+
+    def test_both_start_conditions_and_strict_stock_boundary(self):
+        for pid, material, cost, building in (
+            (302002, "硬木", 3, "工作室"), (501001, "细碎的星结之辉", 2, "共鸣石台")
+        ):
+            key = str(pid)
+            cfg = dict(defaults(), priority=[pid], thresholds={key:5}, below={key:10})
+            inv = Inventory({material:5*cost, PRODUCTS[pid][1]:6}, [(1,1,pid,1,3)], {1:building})
+            self.assertIn("未低于", dispatch(cfg, inventory=inv)[pid])
+            cfg["below"][key] = 11
+            self.assertIn("× 5", dispatch(cfg, inventory=inv)[pid])
+            inv.bag[material] -= 1
+            self.assertEqual(dispatch(cfg, inventory=inv)[pid], "材料不足")
+
+    def test_mill_shared_stock_cutoff_does_not_change_raw_priority(self):
+        cfg = dict(defaults(), mill=[400101,400201], mill_starts={"400101":100},
+                   below={"400101":101})
+        inv = Inventory({"普通金麦":2100,"优质金麦":600,"普通新月薯":1800,
+                         "优质金麦面粉":100}, [], {14:"磨坊"})
+        jobs = mill.plan(cfg, inv.bag, 5, inv)
+        self.assertEqual([(b.pid,b.count) for b in jobs], [(400101,500),(400201,500),(400201,100)])
+        cfg["below"]["400101"] = 100
+        self.assertTrue(all(b.pid == 400201 for b in mill.plan(cfg, inv.bag, 4, inv)))
+        cfg["below"]["400101"] = 0
+        inv.bag["普通金麦"] = inv.bag["优质金麦"] = 297
+        self.assertTrue(all(b.pid == 400201 for b in mill.plan(cfg, inv.bag, 4, inv)))
+
+    def test_mill_global_and_individual_conditions_round_trip(self):
+        qt = QApplication.instance() or QApplication([])
+        with TemporaryDirectory() as folder:
+            page = HomePage(Path(folder) / "settings.json")
+            page.choose("磨坊")
+            page.mill_start.setValue(20)
+            page.mill_below.setValue(200)
+            for col, value in ((5, 60), (6, 0)):
+                page.table.cellWidget(page.ids.index(400101), col).findChild(Field).setValue(value)
+            page.close()
+            other = HomePage(page.path)
+            self.assertEqual(mill.minimum(other.cfg, 400101), 60)
+            self.assertEqual(mill.stock_limit(other.cfg, 400101), 0)
+            self.assertEqual(mill.minimum(other.cfg, 400201), 20)
+            self.assertEqual(mill.stock_limit(other.cfg, 400201), 200)
+            other.close()
+            qt.processEvents()
+
     def test_dining_priority_then_combined_stock(self):
         app = QApplication.instance() or QApplication([])
         with TemporaryDirectory() as folder:
@@ -55,7 +136,9 @@ class PreviewTests(TestCase):
             page.inventory = inv
             page.tabs["耕作小屋"].click()
             self.assertEqual(len(page.slot_bar), 12)
-            self.assertEqual(set(page.cfg["farm"]), {"selected"})
+            self.assertEqual(page.cfg["farm"]["below"], 0)
+            page.farm_below.setValue(20)
+            self.assertEqual(page.cfg["farm"]["below"], 20)
             self.assertFalse(
                 any(not f.isHidden() for f in page.detail_scroll.findChildren(Field))
             )
@@ -71,7 +154,7 @@ class PreviewTests(TestCase):
             )
             self.assertEqual(chosen.name, "普通红茄种子")
             self.assertGreater(chosen.quantity, 0)
-            self.assertLess(chosen.quantity, 310)
+            self.assertEqual(chosen.quantity, 310)
             page.group_switches["工艺"].click()
             saved = HomePage(page.path)
             self.assertFalse(saved.group_switches["工艺"].isChecked())
@@ -267,6 +350,23 @@ class PreviewTests(TestCase):
         self.assertEqual(dispatch(cfg, inventory=inv)[base + 3], "等待空位")
         inv.bag["臻品红茄酱"] = 0
         self.assertEqual(dispatch(cfg, inventory=inv)[base + 3], "#27  × 50")
+
+    def test_multi_grade_dish_checks_both_conditions_between_slots(self):
+        base = 9100801
+        cfg = dict(defaults(), priority=[base], dish_multi={str(base): [base, base+4]},
+                   thresholds={str(base): 10}, below={str(base): 55})
+        cook.group_dishes(cfg, {})
+        bag = {name: 200 for p in range(base, base+5) for name in PRODUCTS[p][6]}
+        bag[PRODUCTS[base][1]] = 3
+        bag[PRODUCTS[base+4][1]] = 2
+        inv = Inventory(bag, [], {27: "料理铺"})
+        plan = dispatch(cfg, inventory=inv)
+        self.assertIn("× 50", plan[base+4])
+        self.assertIn("未低于", plan[base])
+        cfg["below"][str(base)] = 56
+        self.assertIn("× 50", dispatch(cfg, inventory=inv)[base])
+        inv.bag["白糖"] = 59
+        self.assertEqual(dispatch(cfg, inventory=inv)[base], "材料不足")
 
     def test_multi_grade_settings(self):
         app = QApplication.instance() or QApplication([])
@@ -581,9 +681,11 @@ class PreviewTests(TestCase):
             self.assertEqual(
                 page.material_totals["硬木"][0].text(), "共计消耗 1,500 个"
             )
-            for group in ("共鸣", "元素石炉", "磨坊"):
+            for group in ("共鸣", "元素石炉"):
                 page.choose(group)
-                self.assertFalse(page.material_totals)
+                self.assertTrue(page.material_totals)
+            page.choose("磨坊")
+            self.assertFalse(page.material_totals)
             page.close()
             app.processEvents()
 
@@ -656,14 +758,15 @@ class PreviewTests(TestCase):
             page.table.scrollToBottom()
             qt.processEvents()
             for row in range(page.table.rowCount() - 4, page.table.rowCount()):
-                for column in (5,):
+                for column in (5, 6):
                     widget = page.table.cellWidget(row, column)
                     rect = page.table.visualItemRect(page.table.item(row, column))
                     self.assertLessEqual(
                         abs(widget.geometry().center().y() - rect.center().y()), 1
                     )
-            self.assertEqual(page.table.horizontalHeaderItem(5).text(), "低于起做")
-            page.table.cellWidget(0, 5).findChild(Field).setValue(5000)
+            self.assertEqual(page.table.horizontalHeaderItem(5).text(), "起做")
+            self.assertEqual(page.table.horizontalHeaderItem(6).text(), "低于起做")
+            page.table.cellWidget(0, 6).findChild(Field).setValue(5000)
             self.assertEqual(page.cfg["below"]["303004"], 5000)
             page.save()
             other = HomePage(page.path)
@@ -798,9 +901,11 @@ class PreviewTests(TestCase):
         self.assertEqual(mill.projected_stock(cfg, inv, cycle)["盐"], 100)
         cfg["below"]["400701"] = 101
         cycle.update(cfg, inv)
-        self.assertEqual(cycle.unstarted, 1)
-        self.assertEqual([b.count for b in mill.plan(cfg, inv.bag, 3, inv)], [1])
-        self.assertEqual(mill.projected_stock(cfg, inv, cycle)["盐"], 101)
+        self.assertEqual(cycle.unstarted, 500)
+        self.assertEqual([b.count for b in mill.plan(cfg, inv.bag, 3, inv)], [500])
+        self.assertEqual(mill.projected_stock(cfg, inv, cycle)["盐"], 600)
+        cfg["below"]["400701"] = 601
+        self.assertEqual([b.count for b in mill.plan(cfg, inv.bag, 3, inv)], [500, 500])
         app = QApplication.instance() or QApplication([])
         with TemporaryDirectory() as folder:
             page = HomePage(Path(folder) / "settings.json")
@@ -816,9 +921,10 @@ class PreviewTests(TestCase):
             page.salt_field.setValue(61)
             self.assertEqual(len(page.mill_orders), 1)
             page.choose("共鸣")
-            self.assertEqual(page.table.horizontalHeaderItem(5).text(), "低于起做")
+            self.assertEqual(page.table.horizontalHeaderItem(5).text(), "起做")
+            self.assertEqual(page.table.horizontalHeaderItem(6).text(), "低于起做")
             page.table.item(page.ids.index(501001), 0).setCheckState(Qt.Checked)
-            field = page.table.cellWidget(page.ids.index(501001), 5).findChild(Field)
+            field = page.table.cellWidget(page.ids.index(501001), 6).findChild(Field)
             field.setValue(50)
             self.assertIn("未低于", page.plan[501001])
             field.setValue(1000)
@@ -954,7 +1060,8 @@ class PreviewTests(TestCase):
             self.assertEqual(len(page.ids), 7)
             page.table.item(0, 0).setCheckState(Qt.Checked)
             self.assertFalse(page.ranks)
-            self.assertIsNone(page.table.cellWidget(0, 5))
+            self.assertEqual(page.table.cellWidget(0, 5).findChild(Field).value(), 1)
+            self.assertEqual(page.table.cellWidget(0, 6).findChild(Field).value(), 0)
             self.assertFalse(page.table.manual_order)
             self.assertFalse(page.mill_orders)
             page.inventory = Inventory(SAMPLE.bag, [], {14: "磨坊"})
@@ -995,13 +1102,15 @@ class PreviewTests(TestCase):
         full.seed_slots = {i: ("?", 1, 5) for i in range(1, 13)}
         rotation = farm.Rotation()
         self.assertIsNone(farm.next_seed(lambda: full, cfg, rotation))
-        full.seed_slots[1] = ("普通金麦种子", 3, 8)
+        full.seed_slots = {1: ("普通金麦种子", 3, 8)}
+        self.assertIsNone(farm.next_seed(lambda: full, cfg, rotation))
+        full.seed_slots = {1: ("卓越金麦种子", 3, 8)}
         step = farm.next_seed(lambda: full, cfg, rotation)
         self.assertEqual(
             (step.name, step.quantity, step.new_slot), ("卓越金麦种子", 5, False)
         )
         free = Inventory({"普通金麦种子": 400, "优质金麦种子": 3}, [], {})
-        free.seed_slots = dict(list(full.seed_slots.items())[:11])
+        free.seed_slots = {}
         step = farm.next_seed(lambda: free, cfg, rotation)
         self.assertEqual(
             (step.name, step.quantity, step.new_slot), ("优质金麦种子", 3, True)
@@ -1065,7 +1174,8 @@ class PreviewTests(TestCase):
         inv = Inventory(bag, [], {})
         inv.seed_slots = {}
         steps = [s for s in farm.schedule(inv, {}).rows if s.quantity]
-        self.assertEqual(len(steps), 4)
+        self.assertEqual(len(steps), 7)
+        self.assertEqual(sum(s.quantity for s in steps), 1048)
         self.assertEqual([farm.crop(s.name) for s in steps[:2]], ["红茄", "派派"])
         self.assertTrue(all(0 < s.quantity <= s.bag for s in steps))
         new = Inventory(
@@ -1079,7 +1189,7 @@ class PreviewTests(TestCase):
             [],
             {},
         )
-        new.seed_slots = {i: ("?", 3, 20) for i in range(7)}
+        new.seed_slots = {i: (f"其他{i}种子", 1, 20) for i in range(1, 8)}
         rows = farm.schedule(new, {}).rows
         self.assertEqual([s.name for s in rows if s.quantity], ["普通新月薯种子"])
         self.assertEqual(sum(s.new_slot for s in rows), 1)
@@ -1113,7 +1223,7 @@ class PreviewTests(TestCase):
         self.assertEqual(
             {k: v.rounds for k, v in supply.items()},
             {
-                "红茄": 40,
+                "红茄": 45,
                 "派派": 20,
                 "丰盈玉米": 30,
                 "金麦": 10,
@@ -1128,13 +1238,9 @@ class PreviewTests(TestCase):
             farm.next_seed(lambda: inv, cfg, rotation).name, "普通糖心包菜种子"
         )
         inv.seed_slots[1] = ("普通糖心包菜种子", 1, 100)
-        self.assertEqual(
-            farm.next_seed(lambda: inv, cfg, rotation).name, "普通金麦种子"
-        )
-        inv.seed_slots[2] = ("普通金麦种子", 1, 100)
-        inv.seed_slots[3] = ("普通狼椒种子", 1, 50)
-        inv.seed_slots[4] = ("普通新月薯种子", 1, 50)
-        self.assertIsNone(farm.next_seed(lambda: inv, cfg, rotation))
+        step = farm.next_seed(lambda: inv, cfg, rotation)
+        self.assertEqual(step.quantity, 300)
+        self.assertFalse(any(s.slot for s in farm.schedule(inv, cfg).rows))
 
         inv = Inventory(bag | {"臻品红茄酱": 0, "普通派派粉": 0, "普通派派": 0}, [], {})
         inv.seed_slots = {}
@@ -1143,59 +1249,109 @@ class PreviewTests(TestCase):
             [farm.crop(s.name) for s in rows if s.quantity][:2], ["红茄", "派派"]
         )
 
-    def test_live_seed_yield_and_low_priority_wheat_topup(self):
-        cfg = {"mill_wheat_reserve": 400, "farm": {"selected": ["金麦"]}}
-
-        def snapshot(wheat=100, extra="", growing=10):
-            return Inventory.parse(
-                f"HOME|普通金麦~{wheat}|优质金麦~999|普通金麦面粉~999|普通金麦种子~500|"
-                "B~14~磨坊~4|F~92~1000~1000|Y~1~金麦~1~900~4~2000|"
-                f"G~1~{growing}|H~12|S~1~1~10~普通金麦种子|{extra}END"
-            )
-
-        inv = snapshot()
-        self.assertEqual(inv.fields, 92)
+    def test_live_seed_yield_and_return_duration(self):
+        inv = Inventory.parse(
+            "HOME|普通金麦种子~500|B~14~磨坊~4|F~92~1000~1000|"
+            "Y~1~金麦~1~900~4~2000~1000~2000|Y~2~金麦~2~900~4~1500~2000~0|"
+            "G~1~10|H~12|S~1~1~10~普通金麦种子|END"
+        )
         spec = farm.growth(inv, "金麦")
         self.assertEqual(spec.seconds, 810)
         self.assertAlmostEqual(spec.same_grade, 3.28)
-        plan = farm.schedule(inv, cfg)
-        self.assertEqual(plan.wheat_gap, 300)
-        # 300 ordinary wheat / 3.28 per seed, minus 10 stored and 10 growing.
-        self.assertEqual(plan.wheat_extra, 72)
-        self.assertEqual(plan.rows[0].quantity, 72)
-        self.assertFalse(plan.rows[0].new_slot)
-        self.assertEqual(farm.schedule(snapshot(400), cfg).wheat_extra, 0)
-        self.assertEqual(farm.schedule(snapshot(growing=82), cfg).wheat_extra, 0)
-        for extra in (
-            "臻品红茄种子~1|",
-            "普通派派种子~4|",
-            "S~2~2~1~优质派派种子|",
-            "S~2~1~4~普通红茄种子|",
-        ):
-            pending = farm.schedule(snapshot(extra=extra), cfg)
-            self.assertTrue(pending.wheat_blocked)
-            self.assertFalse(any(s.quantity for s in pending.rows))
-        cfg["farm"]["selected"] = []
-        self.assertFalse(any(s.quantity for s in farm.schedule(inv, cfg).rows))
+        self.assertEqual((spec.returned, spec.promoted), (.1, .2))
+        plan = farm.schedule(inv, {})
+        # Ten stored seeds and only future returns for the ten already planted.
+        full = (810 + .2 * 810 / .8) / .9
+        self.assertAlmostEqual(plan.base_hours, 10 * 810 / 92 / 3600)
+        self.assertAlmostEqual(plan.hours, (20 * full - 10 * 810) / 92 / 3600)
+        self.assertAlmostEqual(plan.after_hours, (102 * full - 10 * 810) / 92 / 3600)
+        self.assertEqual(plan.rows[0].quantity, 82)
+        self.assertLess(plan.after_hours, 1)
 
-    def test_automatic_seed_count_tracks_time_and_recipe_cost(self):
-        inv = Inventory({"普通金麦种子": 2000, "普通丰盈玉米种子": 2000}, [], {})
+    def test_inventory_precedes_grade_and_duration(self):
+        inv = Inventory({"臻品金麦种子": 2000, "普通丰盈玉米种子": 2000,
+                         "卓越丰盈玉米种子": 1, "优质金麦面粉": 600}, [], {})
         inv.seed_slots = {}
         inv.fields = 10
-        cfg = dict(defaults(), priority=[9101005, 9101805])
-
-        def quantities():
-            return {farm.crop(s.name): s.quantity for s in farm.schedule(inv, cfg).rows}
-
-        qty = quantities()
-        self.assertLessEqual(qty["金麦"] * 900 + qty["丰盈玉米"] * 1800, 10 * 6 * 3600)
-        self.assertLessEqual(abs(qty["金麦"] - 3 * qty["丰盈玉米"]), 3)
+        expected = [("卓越丰盈玉米种子", 1), ("普通丰盈玉米种子", 4), ("臻品金麦种子", 5)]
+        self.assertEqual(farm.schedule(inv, {}).target, expected)
         inv.growth_reduction = 1000
-        self.assertGreater(quantities()["金麦"], qty["金麦"])
-        inv.growing["金麦", 1] = 100
-        self.assertLess(quantities()["金麦"], qty["金麦"])
+        self.assertEqual(farm.schedule(inv, {}).target, expected)
         inv.fields = 0
-        self.assertFalse(sum(quantities().values()))
+        self.assertFalse(farm.schedule(inv, {}).target)
+
+    def test_seed_threshold_and_reserve_for_returns(self):
+        inv = Inventory({"普通金麦种子": 5000}, [], {})
+        inv.fields = 10
+        cfg = {"farm": {"below": 5, "selected": ["金麦"]}}
+        inv.seed_slots = {1: ("普通金麦种子", 1, 5)}
+        self.assertFalse(farm.schedule(inv, cfg).rows[0].quantity)
+        inv.seed_slots[1] = ("普通金麦种子", 1, 4)
+        step = farm.schedule(inv, cfg).rows[0]
+        self.assertEqual((step.quantity, step.new_slot), (6, False))
+        inv.seed_slots = {i: (f"其他{i}种子", 1, 20) for i in range(1, 9)}
+        plan = farm.schedule(inv, cfg)
+        self.assertTrue(plan.warning)
+        self.assertFalse(any(s.quantity for s in plan.rows))
+
+    def test_healthy_queue_ignores_returns_and_inventory_inversions(self):
+        inv = Inventory({"普通新月薯种子": 50, "普通金麦面粉": 600}, [], {})
+        inv.fields = 10
+        inv.seed_slots = {1: ("普通金麦种子", 1, 5), 2: ("卓越金麦种子", 3, 1)}
+        self.assertFalse(any(s.quantity for s in farm.schedule(inv, {}).rows))
+        inv.seed_slots[1] = ("普通金麦种子", 1, 3)
+        self.assertTrue(any(s.quantity for s in farm.schedule(inv, {}).rows))
+
+    def test_full_deposit_never_withdraws_protected_stacks(self):
+        inv = Inventory({"普通红茄种子": 70, "优质派派种子": 9, "普通派派种子": 50}, [], {})
+        inv.fields = 10
+        inv.seed_slots = {1: ("普通金麦种子", 1, 8), 2: ("普通狼椒种子", 1, 4),
+                          3: ("卓越红茄种子", 3, 2), 4: ("普通派派种子", 1, 99)}
+        for goal in (0, 1, 168):
+            cfg = {"farm": {"selected": ["金麦", "红茄", "派派"], "hours": goal}}
+            plan = farm.schedule(inv, cfg)
+            self.assertEqual(dict(plan.target)["普通派派种子"], 149)
+            self.assertEqual(dict(plan.target)["普通红茄种子"], 70)
+            self.assertEqual(dict(plan.target)["优质派派种子"], 9)
+            self.assertFalse(any(s.slot in (2, 3, 4) for s in plan.rows))
+        self.assertFalse(any(s.slot for s in farm.changes(inv, [], {"红茄", "派派"})))
+
+    def test_manual_hours_and_retry_interval(self):
+        inv = Inventory({"普通金麦种子": 500}, [], {})
+        inv.seed_slots = {}
+        inv.fields = 10
+        cfg = {"master": True, "buildings": [0], "farm": {"hours": 3.5}}
+        plan = farm.schedule(inv, cfg)
+        self.assertGreaterEqual(plan.after_hours, 3.5)
+        self.assertLess(plan.after_hours, 3.55)
+        self.assertLess(plan.after_base, 3.5)
+        inv.seed_slots = {1: ("普通金麦种子", 1, plan.target[0][1] - 1)}
+        self.assertFalse(any(s.quantity for s in farm.schedule(inv, cfg).rows))
+        inv.seed_slots = {}
+        from unittest.mock import patch
+        with TemporaryDirectory() as folder:
+            rot = farm.Rotation(folder)
+            with patch.object(farm.time, "time", return_value=100):
+                rot.start_visit(cfg)
+            with patch.object(farm.time, "time", return_value=156):
+                self.assertIsNone(farm.next_seed(lambda: inv, cfg, farm.Rotation(folder)))
+            with patch.object(farm.time, "time", return_value=1001):
+                self.assertTrue(farm.next_seed(lambda: inv, cfg, farm.Rotation(folder)))
+
+    def test_farm_hour_setting_saved_and_zero_restores_auto(self):
+        app = QApplication.instance() or QApplication([])
+        with TemporaryDirectory() as folder:
+            page = HomePage(Path(folder) / "farm.json")
+            page.choose("耕作小屋")
+            page.farm_hours.setValue(4.5)
+            self.assertFalse(page.farm_below.isEnabled())
+            other = HomePage(page.path)
+            self.assertEqual(other.farm_hours.value(), 4.5)
+            other.farm_hours.setValue(0)
+            self.assertTrue(other.farm_below.isEnabled())
+            other.close()
+            page.close()
+            app.processEvents()
 
     def test_script_only_daily_deposits_are_read_only(self):
         app = QApplication.instance() or QApplication([])
@@ -1245,7 +1401,7 @@ class PreviewTests(TestCase):
             self.assertEqual(page.table.item(wheat, 6).text(), "10 轮")
             self.assertEqual(page.table.item(corn, 6).text(), "30 轮")
             self.assertIn("红茄酱 × 4", page.table.item(tomato, 6).toolTip())
-            self.assertEqual(page.table.item(wheat, 4).text(), "+150")
+            self.assertEqual(page.table.item(wheat, 4).text(), "+24")
             self.assertEqual(page.table.item(tomato, 4).text(), "+100")
             page.close()
             qt.processEvents()
@@ -1260,7 +1416,8 @@ class PreviewTests(TestCase):
             page.tabs["耕作小屋"].click()
             i = page.plants.index("红茄")
             self.assertEqual(page.table.item(i, 4).text(), "+55")
-            self.assertIn("2 格", page.table.item(i, 4).toolTip())
+            self.assertIn("臻品红茄种子  +5", page.table.item(i, 4).toolTip())
+            self.assertIn("小时", page.box_after.text())
             QTest.mouseClick(
                 page.table.viewport(),
                 Qt.LeftButton,

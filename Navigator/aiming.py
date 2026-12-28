@@ -38,7 +38,7 @@ def lock_in_reach(frame):
     )
 
 
-def active_attacker(frame, spot=None, *, chest=False, exclude=()):
+def active_attacker(frame, spot=None, *, chest=False, exclude=(), task=None):
     """Keep an eligible lock in reach. Pick the nearest combatant on reacquisition."""
     if not frame.scanned or not frame.in_battle:
         return None
@@ -51,6 +51,11 @@ def active_attacker(frame, spot=None, *, chest=False, exclude=()):
         if entity in exclude or not mob or entity <= 0 or frame.target_hp == (entity, 0):
             continue
         engaged = entity in frame.attackers
+        if task is not None:
+            # The task remembers confirmed participants between skill casts.
+            if not task(frame, entity, mob):
+                continue
+            engaged = True
         member = members.get(owner)
         if not engaged and (
             chest or not member or member.pet != mob.pet or alive(member, frame) == 0
@@ -75,7 +80,7 @@ def active_attacker(frame, spot=None, *, chest=False, exclude=()):
             entity = min(choices)[-1]
     mob = frame.monsters[entity]
     obj, group, slot = frame.foes.get(entity, (0, 0, 0))
-    if entity in frame.attackers:
+    if entity in frame.attackers or task is not None:
         return entity, EngagedEnemy(
             frame.world, mob.pet, "交战敌人", "w", 0, mob.x, mob.y, mob.z,
             object_id=obj, group_id=group, slot=slot, capacity=slot + 1, entity=entity,

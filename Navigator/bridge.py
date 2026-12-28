@@ -152,6 +152,9 @@ enabled=true
         if background:
             controller = (BASE / "background.lua").read_text("utf8").replace("__PROFILE__", folder)
             overlay = controller + "\n" + overlay
+        planner = (BASE / "airpath_session.lua").read_text("utf8").replace("__PROFILE__", folder)
+        planner = planner.replace("-- AIR_QUERY", (BASE / "airpath.lua").read_text("utf-8-sig"))
+        overlay += "\n" + planner
         files["reader.lua"] = files["reader.lua"].replace(b"-- ROUTE_PREVIEW", overlay.encode("utf8"))
         files["mod.ini"] = self.manifest
         if not self.owned and not self.lock.tryLock(0):

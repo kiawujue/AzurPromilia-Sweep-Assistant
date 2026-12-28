@@ -110,6 +110,14 @@ class InputTimeout(RuntimeError):
     """A command expired in Lua or its acknowledgement did not arrive in time."""
 
 
+class MotionLeaseTimeout(InputTimeout):
+    """A movement heartbeat failed while no new key transition was requested."""
+
+    def __init__(self, pid, reason):
+        super().__init__(str(reason))
+        self.pid = pid
+
+
 class CameraFeedback:
     """Check the actual camera, independently of target or player movement."""
 
@@ -177,7 +185,16 @@ class Channel:
 
     def heartbeat(self):
         if self.held and time.monotonic() - self.last > 0.25:
-            self.send("buttons")
+            pid = self.pid
+            # Only a renewal of navigation keys may resume from a new
+            # sample. Never retry clicks, key transitions, or mixed holds.
+            motion = self.held <= {65, 68, 83, 87, 17, 162, 32}
+            try:
+                self.send("buttons")
+            except InputTimeout as exc:
+                if not motion:
+                    raise
+                raise MotionLeaseTimeout(pid, exc) from exc
 
     def send(self, op, *args):
         if not self.pid:

@@ -30,6 +30,23 @@ class SweepFlightTests(TestCase):
         self.travel.keys = keys
         self.travel.next = Mock()
 
+    def test_departure_rechecks_lingering_combat_flag_without_teleporting(self):
+        hit = replace(self.air, mount=0, in_battle=True)
+        free = replace(hit, seq=4, in_battle=False)
+        self.travel.leaving_combat = True
+        self.travel.finish_battle = Mock(return_value=free)
+        self.travel.next.side_effect = [replace(hit,seq=2),replace(hit,seq=3),free]
+        with patch.object(travel, "active_attacker",return_value=None):
+            self.assertIs(self.travel.departure_state(hit),free)
+        self.travel.finish_battle.assert_not_called()
+        self.assertFalse(self.travel.leaving_combat)
+        self.assertTrue(all(not keys for keys in self.events))
+        self.travel.leaving_combat = True
+        self.travel.next.side_effect = [replace(hit,seq=5)]
+        with patch.object(travel, "active_attacker",side_effect=[None,object()]):
+            self.assertIs(self.travel.departure_state(hit),free)
+        self.travel.finish_battle.assert_called_once()
+
     def test_combat_arrival_ignores_height_only_at_the_final_station(self):
         t = self.travel
         t.strict = True
@@ -64,6 +81,21 @@ class SweepFlightTests(TestCase):
         t.sprint(replace(f, seq=7, z=5), {w}, 30, 2.5)
         self.assertEqual(self.events[-1], {w})
 
+    def test_cave_turn_crossed_between_two_flight_frames(self):
+        motion = travel.FlightMotion()
+        a = replace(self.air, x=647.91, y=118.14, z=-139.9, motion_ms=1000)
+        b = replace(a, x=648.55, y=117.5, z=-140.2, seq=2, motion_ms=1110)
+        corner = XYZ(647, 117, -140)
+        self.assertGreater(a.y - corner.y, 1.1)
+        self.assertGreater(corner.flat(b), 1.5)
+        motion.observe(a, 1)
+        motion.observe(b, 1.11)
+        self.assertTrue(motion.crossed_turn(b, corner, 1.1))
+        self.assertFalse(motion.crossed_turn(b, corner, .51))
+        self.assertFalse(motion.crossed_turn(replace(b, in_battle=True), corner, 1.1))
+        motion.observe(replace(a, motion_ms=1550), 1.55)
+        self.assertFalse(motion.crossed_turn(a, corner, 1.1))
+
     def test_background_turn_blocks_shift_even_with_forward_momentum(self):
         run = travel.ForwardRun()
         keys = {ord("W")}
@@ -84,6 +116,22 @@ class SweepFlightTests(TestCase):
             self.assertEqual(len(self.travel.dashes), 1)
             self.travel.sprint(replace(f, seq=18), {ord("S")}, 35, 1.7)
             self.assertEqual(self.events[-1], {ord("S")})
+
+    def test_background_sprinting_works_in_all_eight_directions(self):
+        with (patch.object(travel.background, "enabled", True),
+              patch.object(travel.background.channel, "last_turn", -2)):
+            for direction in travel.DIRECTIONS:
+                with self.subTest(direction=direction):
+                    keys = set(map(ord, direction))
+                    self.travel.dashes.clear()
+                    self.travel.keys()
+                    dx = ("D" in direction) - ("A" in direction)
+                    dz = ("W" in direction) - ("S" in direction)
+                    for i in range(6):
+                        f = replace(self.air, mount=0, grounded=True, x=i*dx*.4, z=i*dz*.4,
+                                    seq=i+1, forward=(0,0,1), motion_ms=i*100)
+                        self.travel.sprint(f, keys, 32, i/10)
+                    self.assertEqual(self.events[-1], keys | {vk.VK_SHIFT})
 
     def test_each_direction_and_diagonal_must_start_before_shift(self):
         for direction in travel.DIRECTIONS:
@@ -166,9 +214,9 @@ class SweepFlightTests(TestCase):
 
     def test_dragon_leg_fights_before_summoning(self):
         start = replace(self.air, mount=0, in_battle=True)
-        clear = replace(start, in_battle=False)
+        clear = replace(start, in_battle=False, grounded=True, mount_controls=True)
         self.travel.battle_check = Mock(return_value=clear)
-        self.travel.next.side_effect = [replace(self.air, z=7), replace(self.air, z=70)]
+        self.travel.next.side_effect = [clear, replace(self.air, z=7), replace(self.air, z=70)]
         end = self.travel.approach(start, XYZ(0, 100, 70.9), keep_mount=True)
         self.travel.battle_check.assert_called_once_with(start)
         self.assertEqual(end.z, 70)
@@ -183,7 +231,8 @@ class SweepFlightTests(TestCase):
             replace(start, z=2),
             replace(start, z=3, in_battle=False),
             replace(start, z=4, in_battle=False),
-            replace(start, z=5, in_battle=False),
+            replace(start, z=5, in_battle=False, grounded=True, mount_controls=True),
+            replace(start, z=6, in_battle=False, grounded=True, mount_controls=True),
             replace(self.air, z=7),
             replace(self.air, z=70),
         ]
@@ -219,14 +268,57 @@ class SweepFlightTests(TestCase):
         self.assertIn({ord("W")}, self.events)
         self.assertFalse(self.travel.held)
 
+    def test_cleared_station_can_take_off_while_unrelated_enemy_keeps_aggro(self):
+        foot = replace(self.air, mount=0, grounded=True, mount_controls=True, in_battle=True,
+                       scanned=True, attackers={77}, monsters={77: Monster(77, 500002, 0, 100, 1)})
+        self.driver.departing = True
+        self.travel.sweep_leg = True
+        self.travel.battle_check = Mock(side_effect=AssertionError("不应追击路过的敌人"))
+        self.driver.wait.return_value = foot
+        air = replace(self.air, in_battle=True)
+        self.travel.next.side_effect = [foot, air]
+        self.assertFalse(self.travel.needs_battle(foot))
+        with patch.object(self.travel, "follow_leg", return_value=air), patch.object(self.travel, "report"):
+            self.travel.navigate()
+        self.assertEqual([keys for keys in self.events if keys], [{vk.VK_SPACE}])
+        self.driver.departing = False
+        self.assertTrue(self.travel.needs_battle(foot))
+
+    def test_projectile_breaks_hold_then_waits_for_standing_before_retry(self):
+        foot = replace(self.air, mount=0, grounded=True, mount_controls=True, in_battle=False)
+        down = replace(foot, mount_controls=False)
+        self.travel.sweep_leg = True
+        del self.travel.next
+        self.driver.travel_watch = Mock()
+        self.driver.travel_watch.travel_key.side_effect = [None, "right", None, None, None]
+        self.driver.wait.return_value = down
+        self.travel.motion_frame = Mock(side_effect=[foot, foot, down, foot, self.air])
+        with patch("combat.Inputs") as inputs:
+            self.assertEqual(self.travel.mount(foot), self.air)
+        inputs.return_value.press.assert_called_once_with("right")
+        inputs.return_value.release.assert_called_once_with("right")
+        self.assertEqual([keys for keys in self.events if keys], [{vk.VK_SPACE}] * 2)
+        self.assertFalse(self.travel.held)
+
+    def test_transit_dodge_releases_movement_and_never_counters(self):
+        self.driver.travel_watch = Mock()
+        self.driver.travel_watch.travel_key.return_value = "dodge"
+        self.travel.held = {ord("A"), vk.VK_SPACE}
+        with patch("combat.Inputs") as inputs:
+            self.assertTrue(self.travel.defend_in_transit(replace(self.air, mount=0, in_battle=True)))
+        inputs.return_value.press.assert_any_call(vk.VK_LSHIFT)
+        inputs.return_value.release.assert_any_call(vk.VK_LSHIFT)
+        self.assertFalse(self.travel.held)
+        self.assertNotIn("left", [c.args[0] for c in inputs.return_value.press.call_args_list])
+
     def test_new_battle_interrupts_mount_hold_without_four_idle_retries(self):
         foot = replace(self.air, mount=0, in_battle=False)
         hit = replace(foot, in_battle=True)
-        self.travel.next.return_value = hit
+        self.travel.next.side_effect = [replace(foot, grounded=True, mount_controls=True), hit]
         result = self.travel.restore_ride(foot, XYZ(0, 100, 71), initial=True)
         self.assertIs(result, hit)
         self.assertEqual([keys for keys in self.events if keys], [{vk.VK_SPACE}])
-        self.assertEqual([c.args[0] for c in self.driver.pause.call_args_list], [0.06, travel.JUMP_INTERVAL])
+        self.driver.pause.assert_not_called()
 
     def test_wall_while_leaving_combat_releases_walk_and_requests_transfer(self):
         start = replace(self.air, mount=0, in_battle=True, scanned=True)
@@ -316,7 +408,7 @@ class SweepFlightTests(TestCase):
                         self.travel.jump_obstacle(start, {ord("W")})
             self.travel.mount.assert_called_once()
             pauses = [c.args[0] for c in self.driver.pause.call_args_list]
-            self.assertEqual(pauses.count(travel.JUMP_PRESS), 4)
+            self.assertEqual(pauses.count(travel.JUMP_PRESS), 2)
             self.assertLessEqual(travel.JUMP_PRESS, 0.04)
             self.assertFalse(self.travel.held)
 
@@ -472,6 +564,22 @@ class SweepFlightTests(TestCase):
             frame, resumed = t.check_flight_input(air, watch)
         self.assertFalse(resumed)
         self.assertEqual(frame.motion_ms, 1800)
+
+    @patch.object(travel.background, "enabled", True)
+    def test_sliding_by_a_blocked_low_vertex_is_not_route_progress(self):
+        t = self.travel
+        air = replace(self.air, x=-403.5, y=251.9, z=615.5, motion_ms=1000, mount_speed=0)
+        route = [XYZ(-399.5,252.5,619.5), XYZ(-403.5,247.5,615.5), XYZ(-406.37,247.1,587.42)]
+        path = Path(route, preserve=True, strict=True, vertices=route[1:-1])
+        start = path.locate(air, 0)
+        watch = travel.MotionWatch()
+        watch.slow_start = air, 0
+        t.held = {ord("D")}
+        t.next.side_effect = [replace(air, motion_ms=1200, x=-402.3),
+                              replace(air, motion_ms=1800, x=-403.45)]
+        with patch.object(travel.background, "channel", held=t.held):
+            _, restored = t.check_flight_input(air, watch, path=path, station=start)
+        self.assertFalse(restored)
 
     @patch.object(travel.background, "enabled", True)
     def test_background_no_device_reset_on_short_dip_or_vertical_move(self):

@@ -3,7 +3,7 @@ do
     local folder=__PROFILE__
     local key='KiboRoutePreview'
     local function create()
-        local v={folder=folder,nextCheck=0,version=3}
+        local v={folder=folder,nextCheck=0,version=6}
         local scene,render
         local function alive(obj)
             return obj and L_CommonUtil.isValid(obj)
@@ -47,7 +47,7 @@ do
             local s=scene
             if s.active then caption(s.active,false) end
             s.target=id
-            s.active=s.byId[id]
+            s.active=s.byId[s.aliases[id] or id]
             if s.active then caption(s.active,true) end
         end
         -- This game's world pass can omit built-in transparent renderers.
@@ -213,8 +213,9 @@ do
             obj:SetActive(false)
             s.byId[id]=m
             table.insert(s.leg.ids,id)
-            if id==s.target then s.active=m end
-            caption(m,id==s.target)
+            local selected=id==(s.aliases[s.target] or s.target)
+            if selected then s.active=m end
+            caption(m,selected)
         end
         local function setup()
             local s=scene
@@ -258,24 +259,25 @@ do
         end
         local function buildLeg(data)
             local s=scene
-            local points,dashed,mixed={},false,false
+            local points,dashed,mixed,unknown={},false,false,false
             local function flush()
-                line(points,mixed and s.colors.P or dashed and s.aqua or s.yellow,0.24,dashed)
+                line(points,unknown and s.colors.D or mixed and s.colors.P or dashed and s.aqua or s.yellow,0.24,dashed)
                 points={}
             end
             for row in data:gmatch('[^\r\n]+') do
                 local op=row:sub(1,1)
                 if op=='L' then
                     flush()
-                    dashed=row=='L 1' or row=='L 3'
+                    unknown=row=='L 4'
+                    dashed=unknown or row=='L 1' or row=='L 3'
                     mixed=row=='L 2' or row=='L 3'
                 elseif op=='P' then
                     local x,y,z=row:match('^P (%S+) (%S+) (%S+)$')
-                    points[#points+1]=U.Vector3(tonumber(x),tonumber(y)+0.12,tonumber(z))
+                    points[#points+1]=U.Vector3(tonumber(x),tonumber(y),tonumber(z))
                 elseif op=='M' then
                     flush()
                     local id,kind,x,y,z,name=row:match('^M (%S+) ([BRODP]) (%S+) (%S+) (%S+) (.+)$')
-                    marker(id,kind,U.Vector3(tonumber(x),tonumber(y)+0.12,tonumber(z)),name)
+                    marker(id,kind,U.Vector3(tonumber(x),tonumber(y),tonumber(z)),name)
                     s.batch=s.batch+1
                     if s.batch%12==0 then coroutine.yield() end
                 end
@@ -287,7 +289,19 @@ do
         local function refresh(rows)
             local s=scene
             local wanted,order={},{}
-            local data='\n'..rows..'\nG '
+            -- Retain every navigation ID, but draw a shared bend only once.
+            -- Deduplicate before comparing legs so deleting the owner moves
+            -- the marker to the next surviving leg on a partial refresh.
+            local markers={}
+            s.aliases={}
+            local data=('\n'..rows..'\nG '):gsub('\nM (%S+) O (%S+ %S+ %S+) 顶点%f[\n]',function(id,pos)
+                if markers[pos] then
+                    s.aliases[id]=markers[pos]
+                    return ''
+                end
+                markers[pos]=id
+            end)
+            target(s.target)
             local cursor=1
             while true do
                 local _,first,id=data:find('\nG (%S+)\n',cursor)
@@ -350,7 +364,7 @@ do
                     v.other=nil
                     if not scene or scene.world~=w or not alive(scene.hud) then
                         clear()
-                        scene={world=w,legs={},byId={}}
+                        scene={world=w,legs={},byId={},aliases={}}
                         setup()
                     end
                     scene.rev=rev
@@ -374,7 +388,7 @@ do
         return v
     end
     local v=rawget(_G,key)
-    if v and (v.folder~=folder or v.version~=3) then v.dispose(); v=nil end
+    if v and (v.folder~=folder or v.version~=6) then v.dispose(); v=nil end
     if not v then v=create(); rawset(_G,key,v) end
     local err=v.update(world,mode,U.Time.realtimeSinceStartup)
     if err then emit('PREVIEWERR',err) end

@@ -146,7 +146,11 @@ class SweepSafety(TestCase):
         self.c.inputs.press.assert_not_called()
 
     def mixed_visit(self, *, special=False, high=False):
-        mixed = Mock(completed=set(), cards=catch_rules.StationRules(catch_rules.task_cards()))
+        mixed = self.d.mixed = object.__new__(tracker.MixedSweep)
+        mixed.completed = set()
+        mixed.cards = catch_rules.StationRules(catch_rules.task_cards())
+        mixed.by_line = {}
+        mixed.targets = tracker.SweepTargets()
         self.d.capture_only = special
         self.d.wait.return_value = replace(self.f, y=15 if high else 0, groups_ready=True)
         foot = replace(self.f, mount=0, motion_ms=None)
@@ -165,7 +169,7 @@ class SweepSafety(TestCase):
             mover = move.return_value
             mover.descend.return_value = self.f
             mover.dismount.return_value = foot
-            tracker.MixedSweep.encounter(mixed, self.d, self.d.wait.return_value, Mock(point=PAIR), travel, False)
+            mixed.encounter(self.d, self.d.wait.return_value, Mock(point=PAIR, ident=PAIR.line), travel, False)
             if high:
                 self.assertTrue(travel.move.call_args.kwargs["keep_for_capture"])
                 self.assertIs(mover.keep_for_capture, True)

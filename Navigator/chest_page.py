@@ -37,6 +37,7 @@ import chest_routes
 import chests
 import background
 import launch
+import route_preview
 import safe_route
 import sharing
 from chart import Chart
@@ -130,6 +131,8 @@ class ChestPage(QWidget):
             return box
 
         self.preview_check = shared_toggle(host.preview_check, host.toggle_preview)
+        if hasattr(host, "terrain_check"):
+            self.terrain_check = shared_toggle(host.terrain_check, host.toggle_terrain)
         self.strict_check = shared_toggle(host.strict_check, host.toggle_strict)
         self.strict_check.setEnabled(host.strict_check.isEnabled())
         host.add_height_input(bar, self.strict_check)
@@ -185,6 +188,14 @@ class ChestPage(QWidget):
         self.route_info = label("默认路径")
         head.addWidget(self.route_info)
         head.addStretch()
+        self.scan_ground = QCheckBox("实时扫图")
+        self.scan_ground.setChecked(True)
+        self.scan_ground.setToolTip("点击重新生成时先密集扫描已加载的宝箱周围地面和顶棚，寻找贴地骑乘通道。导航期间不扫图。")
+        head.addWidget(self.scan_ground)
+        self.regenerate_btn = QPushButton("重新生成")
+        self.regenerate_btn.setToolTip("检查附近的系统宝箱路径。覆盖已有路径前会提示，任务运行中不可生成。")
+        self.regenerate_btn.clicked.connect(lambda: self.host.regenerate_path())
+        head.addWidget(self.regenerate_btn)
         self.import_btn = QPushButton("导入路径")
         self.export_btn = QPushButton("导出路径")
         self.import_btn.clicked.connect(self.import_route)
@@ -195,6 +206,8 @@ class ChestPage(QWidget):
         fit.clicked.connect(self.fit)
         head.addWidget(fit)
         self.chart = Chart()
+        self.chart.scan_ground = self.scan_ground.isChecked()
+        self.scan_ground.toggled.connect(lambda enabled: setattr(self.chart, "scan_ground", enabled))
         options = QHBoxLayout()
         right.addLayout(options)
         title = "传送半径"
@@ -206,7 +219,7 @@ class ChestPage(QWidget):
         field.setAlignment(Qt.AlignCenter)
         field.setStyleSheet("QSpinBox {padding:0 4px;} QSpinBox::up-button,QSpinBox::down-button {width:0;height:0;}")
         field.setAccessibleName(title)
-        field.setToolTip("按水平距离连接范围内的宝箱，两图共用。没有可用入口时自动补接最近的可用传送点。")
+        field.setToolTip("按水平距离连接范围内的宝箱或已验证的洞口，两图共用。没有可用入口时自动补接最近的可用传送点。")
         field.setKeyboardTracking(False)
         field.setValue(daily_chests.read_pad_radius())
         field.valueChanged.connect(self.change_pad_radius)
@@ -218,7 +231,7 @@ class ChestPage(QWidget):
         self.chart.help_text = "点击宝箱或编号定位，滚轮缩放，拖动地图，双击还原。"
         self.chart.setToolTip(self.chart.help_text)
         self.chart.picked.connect(self.focus_row)
-        right.addWidget(self.chart, 1)
+        right.addWidget(self.chart.combined(), 1)
         self.route_bar(right)
         right.addWidget(label("暗色宝箱未刷新   ·   减号表示已领取   ·   暗线未生效   ·   蓝色编号先传送"))
         self.status = label("两张地图按今日领取记录自动跳过已领取的宝箱。", "summary")
@@ -244,7 +257,7 @@ class ChestPage(QWidget):
             row.addWidget(b)
             return b
 
-        self.view = button("高度图", self.change_view)
+        self.view = button("放大高度", self.change_view)
         self.picker = ComboBox()
         self.picker.setMinimumWidth(110)
         self.picker.activated.connect(self.choose)
@@ -271,7 +284,7 @@ class ChestPage(QWidget):
         for mode in (self.vertex_mode,self.line_mode):
             mode.setCheckable(True)
             mode.hide()
-        self.switch = button("高度图", self.change_view)
+        self.switch = button("放大高度", self.change_view)
         self.versions = ComboBox()
         self.versions.setAccessibleName("旧路径历史版本")
         self.versions.setToolTip("选择版本载入编辑区，保存时会新增一个版本。重置可恢复最初的连续路径。")
@@ -332,7 +345,7 @@ class ChestPage(QWidget):
     def change_view(self):
         self.chart.set_profile(not self.chart.profile)
         for b in (self.view, self.switch):
-            b.setText("俯视图" if self.chart.profile else "高度图")
+            b.setText("上下联动" if self.chart.profile else "放大高度")
         self.changed()
 
     def changed(self):
@@ -348,6 +361,15 @@ class ChestPage(QWidget):
             if self.board:
                 mode = "编辑直连" if self.chart.shape.shortcut else "编辑宝箱路线"
             self.status.setText(mode + " · " + (getattr(shape,"notice","") or self.chart.toolTip()) + "  保存后生效。")
+            if hasattr(self.host, "terrain"):
+                note, checking = self.host.terrain.observe(
+                    self.chart, self.host.frame, self.host.terrain_check.isChecked()
+                )
+                if note:
+                    self.status.setText(note)
+                if checking:
+                    self.save_button.setEnabled(False)
+                    self.save_button.setToolTip(note)
         self.chart.redraw()
         self.host.queue_preview()
 
@@ -451,6 +473,7 @@ class ChestPage(QWidget):
                 shape = self.chart.shape.draft()
             if shape.shortcut and shape.shortcut not in self.board.links:
                 shape.saved_geometry = None
+                shape.fresh_shortcut = True
             self.chart.shape = shape
             self.chart.overview = None
         else:
@@ -562,6 +585,9 @@ class ChestPage(QWidget):
     def save(self):
         if not self.modified():
             return
+        if self.chart.editing and hasattr(self.host, "terrain") and self.host.terrain.busy(self.chart, self.host.frame):
+            self.status.setText("请在地形检查通过后保存。")
+            return
         try:
             if self.capture:
                 self.book.save(self.name.text(), self.capture.document())
@@ -574,10 +600,13 @@ class ChestPage(QWidget):
             self.chart.redraw()
             self.status.setText(str(exc))
             return
+        warning = self.host.terrain.saved(self.chart) if hasattr(self.host, "terrain") else None
         self.cancel()
-        self.status.setText("路径已保存，扫荡时自动匹配今日路线。")
+        self.status.setText(warning or "路径已保存，扫荡时自动匹配今日路线。")
 
     def cancel(self):
+        if self.chart.editing and hasattr(self.host, "terrain") and self.host.terrain.chart is self.chart:
+            self.host.terrain.close()
         if self.capture:
             self.poll.stop()
             self.host.timer.setInterval(225)
@@ -782,6 +811,9 @@ class ChestPage(QWidget):
         self.record_btn.setEnabled(True)
         if sig == self.signature:
             return
+        same_world = self.board and self.board.world == w
+        selected = getattr(chart.selected, "line", None) if same_world else None
+        shortcut = self.picker.currentData() if same_world else None
         chart.avoid_boss = avoid
         chart.include_boss = False
         board = daily_chests.Board(w,active,self.saved)
@@ -799,7 +831,10 @@ class ChestPage(QWidget):
             a,b = map(int,name.split(">"))
             state = "生效" if name in board.used else "未生效"
             self.picker.addItem(f"直连 {board.numbers[a]} → {board.numbers[b]} · {state}",name)
-        self.delete_btn.setEnabled(False)
+        index = self.picker.findData(shortcut) if shortcut else -1
+        if index > 0:
+            self.picker.setCurrentIndex(index)
+        self.delete_btn.setEnabled(index > 0)
         from chest_graph import ChestGraph
         chart.shape = ChestGraph(board,self.preview_legs)
         chart.detours, chart.tracks = {}, {}
@@ -807,7 +842,12 @@ class ChestPage(QWidget):
         board.display(chart,self.preview_legs)
         self.rows = chart.spots
         self.update_rows()
-        if board.fallback:
+        row = next((i for i, s in enumerate(self.rows) if s.line == selected), None)
+        if row is not None:
+            # Background terrain refinements must not pan away from the user's view.
+            chart.selected = self.rows[row]
+            self.list.selectRow(row)
+        elif board.fallback:
             self.detail.setText(f"{len(board.fallback)} 处超出连通范围，已用备用路线补接")
         else:
             self.detail.setText("点击列表或地图图标定位 · 未实测点的高度为估算值")
@@ -821,6 +861,9 @@ class ChestPage(QWidget):
         if chart.world != w:
             chart.set_world(w)
         chart.hero = f if f and f.world == w and f.mode == "play" else None
+        chart.live_chest = route_preview.chest_chart_leg(w) if self.running else None
+        if chart.live_chest and chart.hero:
+            chart.hero = chests.flight_feet(chart.hero)
         chart.update()
         for wid, name in WORLDS.items():
             n = (

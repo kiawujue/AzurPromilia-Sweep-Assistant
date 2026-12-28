@@ -287,7 +287,7 @@ def work_reason(cfg, inv, cycle):
     if 0 in cfg.get("buildings", []) and inv.seed_slots is not None:
         rotation = farm.Rotation(DATA / "home_farm_daily")
         if farm.next_seed(lambda: inv, cfg, rotation):
-            return "小屋可补种"
+            return "小屋可按料理缺口调种"
     rule = cfg["dining"]
     projected = inv.after_claim()
     if rule["enabled"] and inv.satiety:

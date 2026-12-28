@@ -3,7 +3,7 @@
 import json
 import time
 from dataclasses import dataclass
-from itertools import pairwise
+from itertools import pairwise, takewhile
 
 import win32con
 
@@ -26,6 +26,9 @@ from home_page import (
     dispatch,
     group_enabled,
     station_groups,
+    product_stock,
+    stock_limit,
+    requires_max_button,
 )
 from userdata import DATA
 
@@ -41,6 +44,11 @@ class Job:
     count: int
     costs: dict
     for_order: bool = False
+
+    def maximum(self, inv):
+        """Amount shown by MAX for this recipe and the chosen materials."""
+        return min([PRODUCT_STATS[self.pid][0],
+                    *(inv.bag[k] // q for k, q in self.costs.items())])
 
     @property
     def name(self):
@@ -80,6 +88,13 @@ def order_job(cfg, inv, excluded):
         ):
             continue
         count = (need[name] + output - 1) // output
+        # An order for a selected low-stock product can share the normal
+        # full batch. Order-only recipes keep their exact requested amount.
+        limit = stock_limit(cfg, pid)
+        if limit and product_stock(cfg, inv, pid) >= limit:
+            continue
+        if limit and (pid in cfg["priority"] or mill.BASE.get(pid) in cfg.get("mill", ())):
+            count = PRODUCT_STATS[pid][0]
         if pid in mill.BASE:
             # Orders respect the same mill minimum and wheat reserve.
             batch = mill.plan(
@@ -94,12 +109,10 @@ def order_job(cfg, inv, excluded):
                     if inv.free_slots(n):
                         return Job(pid, n, min(count, batch[0].count), costs, True)
             continue
-        # Ignore ordinary product ranks and batch thresholds. Keep ingredient
-        # restrictions, material reserves, recipe tiers and hard capacity limits.
+        # Orders change priority. The same batch and inventory gates still apply.
         plan = dict(
             cfg,
             priority=[pid],
-            thresholds={},
             dish_multi={str(cook.BASE.get(pid)): [pid]},
         )
         batches = {}
@@ -129,14 +142,16 @@ def next_job(
     if satiety and cfg.get("dining", {}).get("enabled") and dining.CAKE not in skipped:
         gates = cfg.get("material_limits", {}).get(str(dining.CAKE), {})
         order = dining.cake_job(cfg["dining"], inv, *satiety, dining.CAKE_SCORE, gates)
-        if order:
+        limit = stock_limit(cfg, dining.CAKE)
+        if (order and order[1] >= cook.start_count(dining.CAKE, cfg)
+                and (not limit or product_stock(cfg, inv, dining.CAKE) < limit)):
             return Job(dining.CAKE, *order, {dining.WHEAT: 4})
     cycle.update(cfg, inv)
     batches = {}
     dispatch(cfg, inventory=inv, cycle=cycle, batches=batches, excluded=done | skipped)
     stations = [n for n in inv.buildings.get("磨坊", []) if inv.free_slots(n)]
     if stations and cfg.get("mill"):
-        plan = mill.plan(cfg, cycle.stock(inv.bag), 1, inv, excluded=skipped)
+        plan = cycle.plan(cfg, inv.bag, 1, inv, excluded=skipped)
         if plan:
             b = plan[0]
             batches[b.pid] = (stations[0], b.count, {b.raw: b.cost})
@@ -148,7 +163,16 @@ def next_job(
         for pid, (_, count, costs) in batches.items():
             groups = station_groups(inv, PRODUCTS[pid][2])
             if any(station in numbers for numbers in groups.values()):
-                return Job(pid, station, count, costs)
+                job = Job(pid, station, count, costs)
+                if count < job.maximum(inv):
+                    # A prior recipe can own part of this batch's stock.
+                    # Avoid scrolling back to refill the same building, and
+                    # never turn that reservation into a typed quantity.
+                    owners = iter(batches)
+                    if any(costs.keys() & batches[other][2].keys()
+                           for other in takewhile(lambda other: other != pid, owners)):
+                        continue
+                return job
     if batches:
         pid = next(iter(batches))
         return Job(pid, *batches[pid])
@@ -272,25 +296,67 @@ def matches(job, rows, inv, *, ready=True, verified=False):
     return True
 
 
+class BuildingGrid:
+    """Use actual visible tile coordinates, then the manager's NO. order."""
+
+    def __init__(self):
+        self.visible = ()
+        self.direction = 0
+
+    def observe(self, rows):
+        tiles = sorted((y, x, int(k[1:])) for k, x, y in rows
+                       if k.startswith("#") and k[1:].isdigit())
+        visible = tuple(dict.fromkeys(n for _, _, n in tiles))
+        if visible:
+            if self.visible and min(visible) != min(self.visible):
+                self.direction = 1 if min(visible) > min(self.visible) else -1
+            self.visible = visible
+
+    def order(self, stock, current=None, refill=()):
+        # Inventory numbers come from the same hub tab list as NO. labels.
+        # Do not jump back to a just-collected slot on an earlier screen.
+        numbers = sorted(stock.capacities)
+        first = [current] if current is not None else []
+        if not self.visible:
+            return list(dict.fromkeys([*first, *refill, *numbers]))
+        visible = self.visible
+        before = [n for n in reversed(numbers) if n < min(visible)]
+        after = [n for n in numbers if n > max(visible)]
+        between = [n for n in numbers if min(visible) <= n <= max(visible) and n not in visible]
+        down = self.direction > 0 or (not self.direction and len(after) <= len(before))
+        sides = (after, before) if down else (before, after)
+        return list(dict.fromkeys([*first, *visible, *between, *sides[0], *sides[1]]))
+
+
 class Workshop:
     def __init__(self, visit):
         self.v = visit
         self.station = None
         self.previous = None
         self.in_manager = False
+        self.grid = BuildingGrid()
+
+    def read_grid(self):
+        self.manager()
+        _, rows = self.view(MANAGER, "@grid")
+        self.grid.observe(rows)
 
     def close_page(self, page, target):
         # A visible button can still be locked during the opening animation.
         for attempt in range(2):
+            # Egg tiles and queue countdowns can keep changing even though
+            # the return control is stable. Only Esc is sent on this screen.
             frame, _ = self.v.observe(
-                lambda t, r: t == target or (t == page and button(r, "@back"))
+                lambda t, r: t == target or (t == page and button(r, "@back")),
+                stable=lambda a, b: button(a, "@back") == button(b, "@back"),
             )
             if frame.top_page == target:
                 return
             self.v.driver.key(win32con.VK_ESCAPE)
             try:
                 self.v.observe(
-                    lambda t, r: t == target, timeout=1.4 if not attempt else 5
+                    lambda t, r: t == target, timeout=1.4 if not attempt else 5,
+                    first=True,
                 )
                 return
             except TimeoutError:
@@ -365,6 +431,8 @@ class Workshop:
                 lambda top, items: top == page and button(items, area) is not None,
                 stable=settled,
             )
+            if page == MANAGER:
+                self.grid.observe(rows)
             pt = button(rows, key)
             if pt:
                 self.v.click(frame, pt)
@@ -457,14 +525,23 @@ class Workshop:
             return True
         if not matches(job, rows, inv, ready=False, verified=True):
             return False
-        maximum = min(
-            PRODUCT_STATS[job.pid][0], *(inv.bag[k] // q for k, q in job.costs.items())
-        )
-        # MAX sees the full bag and cannot account for reserves or output limits.
-        if job.count == maximum and button(rows, "@max"):
-            self.v.log(f"家园 · {job.name} 点击 MAX × {maximum}")
-            self.v.click(frame, button(rows, "@max"), delay=0.08)
-            return True
+        return self.set_count(job, inv, frame, rows)
+
+    def set_count(self, job, inv, frame, rows):
+        maximum = job.maximum(inv)
+        if job.count > maximum:
+            return False
+        if job.count == maximum:
+            point = button(rows, "@max")
+            if point:
+                self.v.log(f"家园 · {job.name} 点击 MAX × {maximum}")
+                self.v.click(frame, point, delay=0.08)
+                return True
+            if requires_max_button(job.pid):
+                self.v.log(f"家园 · {job.name} 未读到 MAX，暂不提交")
+                return False
+        # Only a real cap (reserves, capacity or an exact order) should
+        # require editing a low-stock batch. Never type around a missed MAX.
         return self.enter_count(job, rows)
 
     def background_count(self, page, target, anchor):
@@ -534,6 +611,8 @@ class Workshop:
             self.manager()
             self.close_page(MANAGER, CENTER)
             self.in_manager = False
+            self.grid.visible = ()
+            self.grid.direction = 0
             self.v.hub()
 
 
@@ -568,12 +647,14 @@ def produce(visit, inv, *, cycle=None):
             farm.replenish(ui, cfg, rotation, lambda: path.read_bytes() == saved)
             inv = visit.stock()
         else:
-            visit.log(f"小屋 · 已占 {len(inv.seed_slots)}/12 格，无需进入补种")
+            plan = farm.schedule(inv, cfg)
+            visit.log(f"小屋 · 已占 {len(inv.seed_slots)}/12 格 · {plan.warning or f'预计可耕种 {plan.hours:.1f} 小时'}")
     if rule["enabled"]:
         inv, cfg["_satiety"] = dining.refill(ui, rule, inv)
-    inv = hatch.run(ui, inv, cfg.get("eggs"), lambda: path.read_bytes() == saved)
+    grid = ui.grid = BuildingGrid()
+    visited_hatcheries = set()
     # The scheduler creates a fresh worker for each check. Keep the original
-    # raw-material cutoff until the last queue in this batch has been claimed.
+    # queue count until the last queue in this batch has been claimed.
     if cycle is None:
         cycle = mill.Cycle(DATA / "home_mill_cycle.json")
     made, skipped = set(), set()
@@ -584,7 +665,7 @@ def produce(visit, inv, *, cycle=None):
     confirmed_at = 0
 
     def plan(stock, station):
-        preferred = ([station] if station is not None else []) + refill
+        preferred = grid.order(stock, station, refill)
         return next_job(
             cfg,
             stock,
@@ -596,7 +677,8 @@ def produce(visit, inv, *, cycle=None):
             working_station=station,
         )
 
-    for _ in range(sum(inv.capacities.values()) + len(cfg["priority"]) + 4):
+    for _ in range(sum(inv.capacities.values()) + len(inv.buildings.get("孵化桩", ()))
+                   + len(cfg["priority"]) + 4):
         visit.driver.deadline = time.monotonic() + 95
         if path.read_bytes() != saved:
             visit.log("家园 · 配置已变更，本轮停止制作")
@@ -634,6 +716,18 @@ def produce(visit, inv, *, cycle=None):
             job = plan(inv, None)
         elif ready:
             visit.log(f"家园 · 其他建筑有待收，先继续 #{active_station} 制作")
+        hatcheries = set(hatch.pending_stations(inv, cfg.get("eggs"))) - visited_hatcheries
+        if (job or hatcheries) and not grid.visible and active_station is None:
+            ui.read_grid()
+            job = plan(inv, None)
+        if hatcheries and not (job and (job.for_order or (rule["bake"] and job.pid == dining.CAKE))):
+            order = grid.order(inv, active_station, refill)
+            first = next((n for n in order if n in hatcheries or (job and n == job.station)), None)
+            if first in hatcheries:
+                visited_hatcheries.add(first)
+                inv = hatch.run(ui, inv, cfg.get("eggs"), lambda: path.read_bytes() == saved, only=first)
+                active_station = None
+                continue
         if not job:
             if cycle.waiting:
                 visit.log(f"家园 · 料理等待磨坊，{cycle.note}")
@@ -681,7 +775,8 @@ def produce(visit, inv, *, cycle=None):
             prepared
             and not matches(job, rows, current, verified=True)
             and matches(job, rows, current, ready=False, verified=True)
-            and ui.enter_count(job, rows)
+            and (ui.set_count(job, current, frame, rows) if requires_max_button(job.pid)
+                 else ui.enter_count(job, rows))
         ):
             current = visit.stock()
             if plan(current, job.station) != job:

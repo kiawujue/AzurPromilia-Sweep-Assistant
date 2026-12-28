@@ -692,6 +692,23 @@ class MixedTests(TestCase):
         remaining = list(self.mix.chain_links([(l.stop.ident, l.key) for l in links], self.frame, c))
         self.assertEqual(remaining[0].points[1:-1], [via, XYZ(60, 0, 30), corner])
 
+    def test_skipped_insert_joins_generated_air_gates_only(self):
+        a, b, c = stop(2, 80, 0), stop(3, 60, 30), stop(4, 25, 55)
+        enter, leave = XYZ(63, 3.75, 25), XYZ(56, 5.5, 31)
+        links = [
+            *task_paths.split_links(b, [a.point, enter, b.point], []),
+            *task_paths.split_links(c, [b.point, leave, c.point], []),
+        ]
+        self.cfg["planned_paths"] = {l.key: [[p.x, p.y, p.z] for p in l.points] for l in links}
+        self.mix.bind(100, {4: [a.point, c.point]})
+        self.mix.available = Mock(return_value=[])
+        steps = [(l.stop.ident, l.key) for l in links]
+        through = list(self.mix.chain_links(steps, self.frame, c))[0]
+        self.assertEqual(through.points[1:-1], [enter, XYZ(60, 3.75, 30), leave])
+        self.cfg["edits"] = {links[0].key: [[p.x, p.y, p.z, [0, 0], [0, 0]] for p in links[0].points]}
+        edited = list(self.mix.chain_links(steps, self.frame, c))[0]
+        self.assertIn(XYZ(60, 0, 30), edited.points)
+
     def test_mixed_chain_skips_finished_spur_but_keeps_return_bends(self):
         a, b, c = stop(2, 80, 0), stop(3, 60, 30), stop(4, 25, 55)
         via, fork = XYZ(70, 3, 9), XYZ(60, 0, 0)

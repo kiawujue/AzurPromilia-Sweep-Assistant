@@ -24,8 +24,10 @@ WHEAT, WHEAT_COST = next(iter(PRODUCTS[WHEAT_FLOUR][6].items()))
 MAX_BATCH = max(product[3] for product in PRODUCTS.values())
 
 
-def minimum(cfg):
+def minimum(cfg, base=None):
     value = cfg.get("mill_start", 1)
+    if base is not None:
+        value = cfg.get("mill_starts", {}).get(str(base), value)
     return min(MAX_BATCH, max(1, value)) if type(value) is int else 1
 
 
@@ -35,8 +37,13 @@ def eligible_units(units, threshold):
     return units if tail >= threshold else units - tail
 
 
+def stock_limit(cfg, base):
+    value = cfg.get("below", {}).get(str(base), cfg.get("mill_below", 0))
+    return min(999999999, max(0, value)) if type(value) is int else 0
+
+
 def salt_limit(cfg):
-    return cfg.get("below", {}).get(str(SALT), 0)
+    return stock_limit(cfg, SALT)
 
 
 def wheat_reserve(cfg):
@@ -44,20 +51,37 @@ def wheat_reserve(cfg):
     return min(999999999, value) if type(value) is int and value > WHEAT_COST else 0
 
 
-def available_stock(cfg, stock, inv=None):
-    """Apply mill-only limits once, before ranking or allocating any slots."""
+def raw_stock(cfg, stock):
     result = stock.copy()
     result[WHEAT] = max(0, stock.get(WHEAT, 0) - wheat_reserve(cfg))
-    threshold = salt_limit(cfg)
-    if threshold:
-        amount = (
-            inv.total["盐"] + inv.in_progress["盐"]
-            if inv is not None
-            else stock.get("盐", 0)
-        )
-        result[SALT_RAW] = min(
-            stock.get(SALT_RAW, 0), max(0, threshold - amount) * SALT_COST
-        )
+    return result
+
+
+def remaining(cfg, base, stock, inv):
+    limit = stock_limit(cfg, base)
+    if not limit:
+        return float("inf")
+    names = (PRODUCTS[p][1] for p in VARIANTS[base])
+    return limit - sum(inv.total[n] + inv.in_progress[n] if inv is not None
+                       else stock.get(n, 0) for n in names)
+
+
+def available_stock(cfg, stock, inv=None, *, project=True):
+    """Project only ingredients that may actually enter a new queue."""
+    result = raw_stock(cfg, stock)
+    for base, variants in VARIANTS.items():
+        need = remaining(cfg, base, stock, inv)
+        if need > 0 and not project:
+            continue
+        rows = batches(base, result)
+        if need >= sum(b.amount // b.cost for b in rows):
+            continue
+        for b in rows:
+            result[b.raw] = 0
+        if need > 0:
+            # At most one partial batch per grade, in addition to full slots.
+            for b in plan(dict(cfg, mill=[base]), stock, need // MAX_BATCH + len(variants), inv):
+                result[b.raw] += b.count * b.cost
     return result
 
 
@@ -80,7 +104,7 @@ class Batch:
 
     @property
     def priority(self):
-        return (-self.count, -self.amount, self.pid)
+        return (-(self.amount // self.cost), -self.amount, self.pid)
 
 
 def batches(base, stock):
@@ -95,27 +119,35 @@ def batches(base, stock):
 
 
 def plan(cfg, stock, slots, inv=None, *, excluded=()):
-    available = available_stock(cfg, stock, inv)
-    threshold = minimum(cfg)
+    available = raw_stock(cfg, stock)
+    need = {base: remaining(cfg, base, stock, inv) for base in cfg["mill"]}
     orders = []
     for _ in range(slots):
         eligible = []
         for base in cfg["mill"]:
+            if need[base] <= 0:
+                continue
             eligible.extend(
                 b
                 for b in batches(base, available)
-                if b.count >= threshold and b.pid not in excluded
+                if b.count >= minimum(cfg, base) and b.pid not in excluded
             )
         if not eligible:
             break
         winner = min(eligible, key=lambda row: row.priority)
         orders.append(winner)
+        need[BASE[winner.pid]] -= winner.count
         available[winner.raw] -= winner.cost * winner.count
     return orders
 
 
 def migrate(cfg):
     cfg["mill_start"] = minimum(cfg)
+    starts = cfg.get("mill_starts", {})
+    cfg["mill_starts"] = {str(base): minimum(cfg, base) for base in VARIANTS
+                          if isinstance(starts, dict) and str(base) in starts}
+    below = cfg.get("mill_below")
+    cfg["mill_below"] = min(999999999, max(0, below)) if type(below) is int else 0
     cfg["mill_wheat_reserve"] = wheat_reserve(cfg)
     selected = list(cfg.get("mill", []))
     for pid in cfg["priority"]:
@@ -130,7 +162,7 @@ def migrate(cfg):
 
 
 class Cycle:
-    """Bound one milling pass by raw materials on hand at its first snapshot."""
+    """Bound one pass by queue count, reassigning those slots to current stock."""
 
     def __init__(self, checkpoint=None):
         self.checkpoint = checkpoint
@@ -140,6 +172,7 @@ class Cycle:
         self.snapshot = None
         self.budget = {}
         self.max_stock = {}
+        self.slots_left = 0
         self.reserve = 0
         self.jobs = set()
         self.released = False
@@ -188,7 +221,8 @@ class Cycle:
                 self.save({})
             return
         reserve = wheat_reserve(cfg) if WHEAT_FLOUR in selected else 0
-        thresholds = (salt_limit(cfg), minimum(cfg), reserve)
+        rules = [[base, minimum(cfg, base), stock_limit(cfg, base)] for base in sorted(selected)]
+        thresholds = (rules, reserve)
         if (
             self.selection == selected
             and self.snapshot is inv
@@ -212,8 +246,7 @@ class Cycle:
             salt_limit(cfg),
             sorted(inv.building_ids.get(n, n) for n in inv.buildings["磨坊"]),
         ]
-        if minimum(cfg) > 1:
-            key.append(minimum(cfg))
+        key.append(rules)
         if reserve:
             key.append({"wheat_reserve": reserve})
         if self.snapshot is None:
@@ -227,9 +260,10 @@ class Cycle:
             # A new queue and a simultaneous harvest can hide the net bag decrease.
             used = {}
             for job in inv.mill_jobs.keys() - self.jobs:
-                pid, count = inv.mill_jobs[job]
+                pid, _ = inv.mill_jobs[job]
                 raw, cost = next(iter(PRODUCTS[pid][6].items()))
-                used[raw] = used.get(raw, 0) + cost * count
+                # Even a partial queue consumes one of the reserved slots.
+                used[raw] = used.get(raw, 0) + cost * PRODUCTS[pid][3]
             for raw in materials:
                 spent = max(used.get(raw, 0), previous[raw] - inv.bag[raw])
                 self.budget[raw] = max(0, self.budget[raw] - spent)
@@ -238,24 +272,31 @@ class Cycle:
         self.jobs = set(inv.mill_jobs)
         self.thresholds = thresholds
         self.reserve = reserve
-        threshold = minimum(cfg)
-        # Freeze the number of batches, not the final batch's exact quantity.
-        # New harvests can fill the last MAX without adding extra queues.
-        self.max_stock = {}
-        budget = self.budget.copy()
-        budget[WHEAT] = max(0, budget.get(WHEAT, 0) - reserve)
+        starts = {b.raw: minimum(cfg, base) for base in selected for b in batches(base, inv.bag)}
+        # Retain the initial queue count so cooking can eventually start. A new
+        # harvest can win any unstarted slot, even across crop types/grades.
+        budget = available_stock(cfg, self.budget, inv)
+        slots = 0
         for base in selected:
             for row in batches(base, budget):
                 cap = PRODUCTS[row.pid][3]
-                units = eligible_units(row.amount // row.cost, threshold)
-                slots = (units + cap - 1) // cap
-                self.max_stock[row.raw] = slots * cap * row.cost
+                units = eligible_units(row.amount // row.cost, starts[row.raw])
+                slots += (units + cap - 1) // cap
+        orders = plan(cfg, inv.bag, slots, inv)
+        self.slots_left = len(orders)
+        current = dict.fromkeys(materials, 0)
+        for order in orders:
+            current[order.raw] += order.count * order.cost
+        # Persist the reassignment so new workers debit the actual winner.
+        self.max_stock = current
+        self.budget = current.copy()
+        if WHEAT in self.budget:
+            self.budget[WHEAT] += reserve
         all_stock = available_stock(cfg, inv.bag, inv)
-        current = {k: min(all_stock[k], self.max_stock[k]) for k in materials}
 
         def total(stock):
             return sum(
-                eligible_units(stock[k] // cost, threshold)
+                eligible_units(stock[k] // cost, starts[k])
                 for k, cost in materials.items()
             )
 
@@ -283,6 +324,11 @@ class Cycle:
         if self.deferred:
             self.note += f" · 下批 {self.deferred} 份"
 
+    def plan(self, cfg, available, slots, inv, *, excluded=()):
+        if self.waiting:
+            slots = min(slots, self.slots_left)
+        return plan(cfg, available, slots, inv, excluded=excluded)
+
     def stock(self, available):
         result = available.copy()
         if self.waiting:
@@ -308,7 +354,7 @@ def projected_stock(cfg, inv, cycle):
     for base in cfg.get("mill", []):
         for row in batches(base, eligible):
             limit = cycle.max_stock.get(row.raw, row.amount)
-            units = eligible_units(min(limit, row.amount) // row.cost, minimum(cfg))
+            units = eligible_units(min(limit, row.amount) // row.cost, minimum(cfg, base))
             product = PRODUCTS[row.pid]
             stock[row.raw] -= units * row.cost
             stock[product[1]] += units * product[4]

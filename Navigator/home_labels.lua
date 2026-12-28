@@ -51,6 +51,32 @@ local function strip(rows,view)
         rows[#rows+1]=table.concat({'@travel',math.max(0,left-a),math.max(0,b-right)},',')
     end
 end
+-- Bind the minus button to the synchronized stack, not a stale screen position.
+local function seedWithdraw(root,add)
+    local grid=root.transform:Find('board/content/box/grid_box/Viewport/Content')
+    local ids=L_HomeStore.csHomeStore:GetAllBuildGuidByGroupId(2017)
+    if not grid or grid.childCount~=12 or ids.Count~=1 then return end
+    local house=L_HomeStore:getCsHomeBuildDataByGuid(ids[0])
+    local stacks=house.auto.seeds
+    local items=L_GameTpl:getCommonItemTpl()
+    for i=0,stacks.Count-1 do
+        local h=grid:GetChild(i):Find('hasItem')
+        local seed=stacks[i]
+        if h and h.gameObject.activeInHierarchy then
+            local q=h:Find('img_num/txt_num'):GetComponent(typeof(CS.TMPro.TMP_Text))
+            local name=items:getName(items:getTplById(seed.itemId))
+            -- Recycled star icons can still include disabled children.
+            local stars=0
+            local list=h:Find('starList')
+            for j=0,list.childCount-1 do
+                if list:GetChild(j).gameObject.activeInHierarchy then stars=stars+1 end
+            end
+            if name and tonumber(q.text)==seed.itemNum then
+                add('@take'..(i+1)..':'..stars..':'..seed.itemNum..'='..name,h:Find('itemMinusBtn'))
+            end
+        end
+    end
+end
 local function seedCells(bag,add)
     local page=L_UI:getPage('pageHomeCropBox').cls
     local cells=field(page,'m_grid_bagCellIconHomeBagTable')
@@ -271,6 +297,12 @@ return function()
         if bag then
             add('@seedList',bag.parent)
             pcall(seedCells,bag,add)
+            pcall(seedWithdraw,root,add)
+            local priority=root.transform:Find('board/content/cropSeedPriorityChooseModule/btn_Selected')
+            local tick=priority and priority:Find('img_Selecteds')
+            if tick then
+                add(tick.gameObject.activeInHierarchy and '@highOn' or '@highOff',priority)
+            end
             button('@dismiss','board/nodeNumberTip/nodeMask')
             button('@deposit','board/nodeNumberTip/offset/moduleSolidBtnMiddle')
             button('@max','board/nodeNumberTip/offset/moduleSelectNumGreyNew/BtnMax')

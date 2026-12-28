@@ -9,10 +9,11 @@ def slot_of(p):
 
 
 class SweepProgress:
-    def __init__(self, world, objects, log):
+    def __init__(self, world, objects, log, *, targets=None):
         self.world = world
         self.objects = objects
         self.log = log
+        self.targets = targets
         self.engaged = {}
         self.exposed = set()
         self.done = {}
@@ -84,7 +85,7 @@ class SweepProgress:
             return False
         if any(slot_of(p) in frame.foes.values() for p in station.sites):
             return False
-        self.log(f"串点复核 · #{station.object_id} 已提前捕捉或清空，跳过本站")
+        self.log(f"串点复核 · #{station.object_id} 已提前捕捉或清空，无需再次战斗")
         return True
 
     def encountered(self, p):

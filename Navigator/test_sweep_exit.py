@@ -11,6 +11,7 @@ import catching
 import model
 import rotation as rot
 import tracker
+from travel import toward
 from test_catching import FIRST, SPOT, scan
 from test_combat import state
 from test_route_capture import OTHER, field
@@ -84,6 +85,21 @@ class SweepExitTests(TestCase):
         with self.assertRaisesRegex(RuntimeError, "窗口已变化"):
             self.d.guard()
 
+    def test_slow_full_scan_does_not_drop_diagonal_flight_input(self):
+        self.stalled_game()
+        self.d.spot = replace(SPOT, world=self.f.world)
+        del self.d.wait
+        mover = tracker.Travel(self.d, Mock(), transit=True)
+        mover.following_vertices = True
+        mover.held.update(map(ord, "AS"))
+        air = replace(self.f, mount=6)
+        def read():
+            return air if self.now < 0.38 else replace(air, seq=11)
+        with patch.object(tracker, "read", side_effect=read):
+            self.assertEqual(mover.motion_frame(air).seq, 11)
+        self.assertEqual(mover.held, set(map(ord, "AS")))
+        mover.held.clear()
+
     def test_frozen_position_recovers_after_original_timeout(self):
         self.stalled_game()
         self.d.spot = replace(SPOT, world=self.f.world)
@@ -130,6 +146,60 @@ class SweepExitTests(TestCase):
         self.assertFalse(mover.dismount().mounted)
         self.d.key.assert_called_once_with(ord("T"))
 
+    def dismount_stream(self, status):
+        self.stalled_game()
+        del self.d.wait
+        mounted = replace(field(FIRST), mount=6, groups_ready=True,
+                          groups={FIRST.obj: (FIRST.group, "1", "L")})
+        self.d.spot = replace(SPOT, world=mounted.world)
+        presses = []
+
+        def press(code):
+            self.assertEqual(code, ord("T"))
+            presses.append(self.now)
+            self.now += .105
+            return presses[-1]
+
+        self.d.key.side_effect = press
+        self.enterContext(patch.object(tracker, "read", side_effect=lambda: status(
+            replace(mounted, seq=int(self.now*10)), len(presses))))
+        return tracker.Travel(self.d, Mock(), transit=True), presses
+
+    def test_missed_dismount_retries_on_fresh_riding_frame_in_under_one_second(self):
+        mover, presses = self.dismount_stream(
+            lambda f,n: replace(f, mount=0) if n == 2 else f)
+        self.assertFalse(mover.dismount().mounted)
+        self.assertEqual(len(presses), 2)
+        self.assertGreaterEqual(presses[1], .7)
+        self.assertLess(presses[1], 1)
+        self.assertLess(self.now, 1.2)
+
+    def test_dismount_stops_after_two_retries(self):
+        mover, presses = self.dismount_stream(lambda f,n: f)
+        with self.assertRaisesRegex(tracker.RetrySegment, "3 次后仍在骑乘"):
+            mover.dismount()
+        self.assertEqual(len(presses), 3)
+        self.assertLess(self.now, 3.5)
+
+    def test_no_second_t_on_stale_mount(self):
+        mover, presses = self.dismount_stream(lambda f,n: replace(f, seq=1))
+        with self.assertRaisesRegex(tracker.RetrySegment, "状态未更新"):
+            mover.dismount()
+        self.assertEqual(len(presses), 1)
+
+    def test_no_second_t_during_mount_transition(self):
+        mover, presses = self.dismount_stream(
+            lambda f,n: replace(f, mount=-1) if n else f)
+        with self.assertRaisesRegex(tracker.RetrySegment, "状态未更新"):
+            mover.dismount()
+        self.assertEqual(len(presses), 1)
+
+    def test_dismount_rechecks_target_before_retry(self):
+        mover, presses = self.dismount_stream(
+            lambda f,n: replace(f, groups={}) if n else f)
+        self.assertTrue(mover.dismount().mounted)
+        self.assertEqual(len(presses), 1)
+
     def test_capture_feed_resync_after_network_delay_never_throws(self):
         self.stalled_game()
         runner = catching.Catcher(self.d, {}, Mock())
@@ -145,6 +215,48 @@ class SweepExitTests(TestCase):
             self.assertEqual(runner.sample()[1], "fresh")
         self.assertEqual(self.d.interrupted, 1)
         self.d.key.assert_not_called()
+
+    def test_approach_checks_three_distinct_scans_and_prefers_a_live_actor(self):
+        cached = {FIRST.obj: (FIRST.group, "1", "C")}
+        live = replace(field(FIRST), mount=6, groups_ready=True, groups=cached, in_battle=False)
+        missing = replace(live, seq=10, monsters={}, foes={})
+        check = tracker.StationScan(SPOT)
+        self.assertFalse(check(missing))
+        self.assertFalse(check(missing))
+        self.assertFalse(check(replace(missing, seq=11, scanned=False)))
+        self.assertFalse(check(replace(missing, seq=12)))
+        self.assertTrue(check(replace(missing, seq=13)))
+        self.assertFalse(check(live))
+        for seq in range(14, 19):
+            self.assertFalse(check(replace(missing, seq=seq)))
+
+        for frame in (replace(missing, y=60), replace(missing, x=40),
+                      replace(missing, in_battle=True),
+                      replace(missing, groups={FIRST.obj: (FIRST.group, "1", "L")})):
+            check = tracker.StationScan(SPOT)
+            self.assertFalse(any(check(replace(frame, seq=n)) for n in range(5)))
+
+    def test_empty_station_continuation_transfers_the_held_direction(self):
+        import travel
+        from following import XYZ, Path
+        f = replace(field(FIRST), mount=6, groups_ready=True, in_battle=False, y=5,
+                    groups={FIRST.obj: (FIRST.group, "0", "C")}, monsters={}, foes={})
+        previous = travel.Travel(self.d, Mock(), transit=True)
+        previous.auto_terrain = True
+        previous.held = {ord("W")}
+        previous.next_station = XYZ(0, 5, 40)
+        previous.scan_station = tracker.StationScan(SPOT)
+        path = Path([XYZ(0, 5, -10), XYZ(0, 5, 3), XYZ(0, 0, 3)], preserve=True)
+        self.assertTrue(previous.pass_station(f, path, 10))
+        self.assertIs(self.d._crossing_flight, previous)
+        nxt = travel.Travel(self.d, Mock(), transit=True)
+        nxt.auto_terrain = True
+        nxt.inherit_flight(f, path)
+        self.assertEqual(nxt.held, {ord("W")})
+        self.assertFalse(previous.held)
+        self.assertTrue(nxt.live_start)
+        self.assertFalse(nxt.rejoin_route)
+        self.assertNotIn("_crossing_flight", vars(self.d))
 
     def test_cached_alive_without_actor_skips_landing_until_live_scan(self):
         live = replace(
@@ -165,6 +277,29 @@ class SweepExitTests(TestCase):
         self.d.wait.return_value = live
         self.assertTrue(tracker.confirm_spawn(self.d, SPOT, missing))
         self.assertTrue(tracker.confirm_spawn(self.d, SPOT, live))
+        self.d.key.assert_not_called()
+
+    def test_mounted_departure_defers_unavailable_opener_without_waiting_for_a_switch(self):
+        mounted = replace(self.f, mount=6, current=101, top_page="pageMainCity")
+        self.d.wait.side_effect = [mounted]
+        self.assertIs(self.d.prepare_opener(rot.DEFAULT, mounted, departure=True), mounted)
+        self.assertEqual(self.d.wait.call_count, 1)
+        self.d.key.assert_not_called()
+
+    def test_repeat_transfer_can_leave_after_loading_and_three_ready_snapshots(self):
+        self.d.guard = Mock()
+        node = model.waypoints()[100][1000012]
+        base = replace(self.f, world=100, x=node.x, y=node.y, z=node.z, mode="play", mount=0,
+                       current=101, top_page="pageMainCity", grounded=True,
+                       mount_controls=True, forward=(0,0,1))
+        ready = [replace(base,seq=i,motion_ms=i*100) for i in range(11,18)]
+        ready[0] = replace(ready[0],mode="busy")
+        ready[1] = replace(ready[1],mount_controls=False)
+        ready[3] = replace(ready[3],grounded=False)
+        with (patch.object(tracker.time,"sleep"), patch.object(tracker.time,"monotonic",return_value=2),
+              patch.object(tracker,"read",side_effect=ready)):
+            self.assertIs(self.d.wait_for_arrival(replace(SPOT,world=100),base,node,base.seq),ready[-1])
+        self.assertAlmostEqual(self.d.mount_ready_at, 2 + tracker.TRANSFER_MOUNT_DELAY)
         self.d.key.assert_not_called()
 
     def test_first_action_not_party_order_and_retry_after_rollback(self):
@@ -189,6 +324,19 @@ class SweepExitTests(TestCase):
         self.d.prepare_opener(plan, switched, confirmed_idle=True)
         self.d.key.assert_called_once_with(ord("3"))
 
+    def test_departure_guards_against_projectile_before_switching(self):
+        self.d.departing = True
+        self.d.pause = Mock()
+        self.d.travel_watch = Mock()
+        self.d.travel_watch.travel_key.side_effect = ["right", None]
+        self.d.wait.return_value = replace(self.f, seq=11, in_battle=True)
+        with patch("combat.Inputs") as inputs:
+            result = self.d.prepare_opener(rot.DEFAULT, self.f, confirmed_idle=True)
+        self.assertTrue(result.in_battle)
+        inputs.return_value.press.assert_called_once_with("right")
+        inputs.return_value.release.assert_called_once_with("right")
+        self.d.key.assert_not_called()
+
     def test_reentering_combat_preempts_switch(self):
         hit = replace(self.f, in_battle=True, seq=11)
         self.d.wait.return_value = hit
@@ -211,6 +359,7 @@ class SweepExitTests(TestCase):
         lower = replace(upper, z=upper.z - 10, y=spot.y)
         reached = replace(lower, z=spot.z - 4)
         mover = Mock()
+        mover.direction.side_effect = toward
         mover.approach.return_value = replace(lower, mount=6)
         mover.dismount.return_value = lower
         mover.next.return_value = reached
@@ -237,6 +386,7 @@ class SweepExitTests(TestCase):
             motion_ms=None,
         )
         mover = Mock()
+        mover.direction.side_effect = toward
         lower = replace(upper, z=s.z + 3, y=s.y)
         mover.next.return_value = lower
         self.assertIs(tracker.lower_approach(mover, s, upper, True), lower)
@@ -273,6 +423,7 @@ class SweepExitTests(TestCase):
             patch.object(tracker, "fight_site") as fight,
         ):
             mover = travel.return_value
+            mover.direction.side_effect = toward
             mover.dismount.side_effect = lambda **kw: setattr(driver.wait, "return_value", upper)
 
             def descend(f):
@@ -450,6 +601,53 @@ class SweepExitTests(TestCase):
         ):
             pass
         self.d.key.assert_called_once_with(vk.VK_ESCAPE)
+
+    def test_background_pause_retries_only_after_distinct_ready_world_frames(self):
+        for mode in ("accepted", "ignored", "stale", "battle", "other"):
+            now = [0.0]
+            self.d.key.reset_mock()
+            self.d.pause = lambda seconds: now.__setitem__(0, now[0] + seconds)
+
+            def page():
+                if (mode == "accepted" and now[0] >= 0.45) or self.d.key.call_count:
+                    return "pageMainMenu"
+                return "pageOther" if mode == "other" else "pageMainCity"
+
+            def snapshot():
+                seq = 5 if mode == "stale" else int(now[0] * 10)
+                return replace(self.f, seq=seq, mode="play", mount=6, in_battle=mode == "battle",
+                               capture_active=False, top_page="pageMainCity")
+
+            self.d.current_page = page
+            with (patch.object(tracker.background,"enabled",True),
+                  patch.object(tracker, "read", side_effect=snapshot),
+                  patch.object(tracker.time, "monotonic", side_effect=lambda: now[0])):
+                self.assertEqual(self.d.confirm_pause(), mode in ("accepted", "ignored"))
+            if mode == "ignored":
+                self.assertGreater(now[0],2.5)
+                self.d.key.assert_called_once_with(vk.VK_ESCAPE)
+            else:
+                self.d.key.assert_not_called()
+
+    def test_pause_during_transfer_uses_live_reader_when_it_recovers(self):
+        for page in ("pageMainMenu", "pageMainCity"):
+            with self.subTest(page=page):
+                self.d.key.reset_mock()
+                self.d.begin_pause = Mock(return_value="")
+                self.d.current_page = Mock(return_value=page)
+                self.d.confirm_pause = Mock(return_value=True)
+                with (patch.object(tracker.background, "enabled", True),
+                      patch("world_map.MapLabels") as labels):
+                    labels.return_value.wait_page.return_value = True
+                    with tracker.sweep_session(self.d, pause_only=True, scheduled=True):
+                        pass
+                    labels.return_value.close.assert_called_once()
+                if page == "pageMainCity":
+                    self.d.key.assert_called_once_with(vk.VK_ESCAPE)
+                    self.d.confirm_pause.assert_called_once()
+                else:
+                    self.d.key.assert_not_called()
+                    self.d.confirm_pause.assert_not_called()
 
     def test_manual_stop_and_timeout_do_not_block_pause(self):
         self.d.deadline = -1

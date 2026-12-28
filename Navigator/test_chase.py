@@ -517,7 +517,7 @@ class ChaseTests(TestCase):
         self.assertEqual(self.sim.down, ["middle"])
         self.b.confirm_opening()
         self.b.cast("e")
-        self.assertEqual(self.sim.down, ["middle", W, W, ord("E")])
+        self.assertEqual(self.sim.down, ["middle", W, SHIFT, W, ord("E")])
         self.assertLessEqual(self.mob.z - self.f.z, 7)
         self.assertGreater(self.mob.z - self.f.z, 6)
         self.assertFalse(self.sim.held)
@@ -571,7 +571,7 @@ class ChaseTests(TestCase):
         self.b.acquire()
         with self.assertRaises(combat.RetrySegment):
             self.b.action(rot.Step(rot.XIAOYU, "attack"))
-        self.assertEqual(self.sim.down, [W, SPACE, SPACE])
+        self.assertEqual(self.sim.down, [W, SHIFT, SPACE, SPACE])
         self.assertFalse(self.sim.held)
 
     def test_wolf_family_locks_closest_live_form_at_this_stop(self):
@@ -621,7 +621,7 @@ class ChaseTests(TestCase):
         self.sim.on_press = choose
         self.b.acquire()
         self.b.confirm_opening()
-        self.assertEqual(self.sim.down, [W, "middle", W])
+        self.assertEqual(self.sim.down, [W, SHIFT, "middle", W])
         self.assertEqual(self.b.enemy, 94402)
 
     def test_valid_lock_with_camera_offset_taps_w(self):
@@ -669,7 +669,7 @@ class ChaseTests(TestCase):
 
         self.sim.on_press = lock
         self.b.acquire()
-        self.assertEqual(self.sim.down, [W, SHIFT, "middle", "middle", W, "middle"])
+        self.assertEqual(self.sim.down, [W, SHIFT, "middle", "middle", W, SHIFT, "middle"])
         self.assertLessEqual(distances[0], combat.LOCK_RANGE)
         self.assertEqual(distances[0], distances[1])
         self.assertLessEqual(distances[2], distances[1] - combat.RELOCK_STEP)
@@ -871,13 +871,13 @@ class ChaseTests(TestCase):
         self.sim.on_press = lambda key: setattr(self.f, "locked", 0)
         with self.assertRaisesRegex(combat.RetrySegment, "位移不足"):
             self.b.acquire()
-        self.assertEqual(self.sim.down, ["middle", W, SPACE, SPACE])
+        self.assertEqual(self.sim.down, ["middle", W, SHIFT, SPACE, SPACE])
         self.assertTrue(self.b.need_approach)
         self.assertFalse(self.sim.held)
 
-    def test_wrong_lock_without_live_actor_rechecks_once_before_skipping(self):
+    def test_wrong_lock_with_positive_station_count_rechecks_twice_without_blind_attack(self):
         self.f.in_battle = False
-        self.check_wrong_lock_retries(2)
+        self.check_wrong_lock_retries(3)
 
     def test_disengaging_wrong_lock_leaves_without_retry(self):
         self.check_wrong_lock_retries(0)
@@ -911,7 +911,7 @@ class ChaseTests(TestCase):
         self.sim.on_press = vanish
         with self.assertRaises(combat.NoTarget):
             self.b.acquire()
-        self.assertEqual(self.sim.down, ["middle", W])
+        self.assertEqual(self.sim.down, ["middle", W, SHIFT])
         self.assertFalse(self.sim.held)
 
     def test_walk_before_first_middle(self):
@@ -925,7 +925,7 @@ class ChaseTests(TestCase):
         self.assertFalse(self.sim.held)
         self.assertEqual(self.b.enemy, 94401)
 
-    def test_background_approach_waits_for_steady_camera_before_shift(self):
+    def test_background_approach_dashes_after_direction_on_first_tick(self):
         self.advance()
         self.b.observe = lambda: replace(self.f)
         self.f.locked = 0
@@ -942,7 +942,7 @@ class ChaseTests(TestCase):
               patch.object(combat.background.channel, "last_turn", 0.0)):
             self.b.acquire()
         self.assertEqual(len(times), 1)
-        self.assertGreaterEqual(times[0], 0.35)
+        self.assertAlmostEqual(times[0], 0.0)
         self.assertFalse(self.sim.held)
 
     def test_refresh_after_walking_reaims_before_first_attack(self):
@@ -992,6 +992,24 @@ class ChaseTests(TestCase):
         self.assertEqual(self.sim.down, [W])
         self.assertFalse(self.sim.held)
 
+    def test_stalled_chase_jumps_without_a_collision_request(self):
+        self.f.grounded, self.f.airpath = True, "READY"
+        self.b.acquire()
+        with (patch("airpath.LiveQuery", side_effect=AssertionError("execution queried scenery")),
+              self.assertRaises(tracker.RetrySegment)):
+            self.b.pursue(self.b.poll())
+        self.assertEqual(self.sim.down, [W, SHIFT, SPACE, SPACE])
+        self.assertFalse(self.sim.held)
+
+    def test_clear_approach_never_reads_terrain_even_if_unavailable(self):
+        self.f.grounded, self.f.airpath = True, "UNAVAILABLE"
+        self.b.acquire()
+        self.advance()
+        with patch("airpath.LiveQuery", side_effect=AssertionError("execution queried scenery")):
+            self.b.pursue(self.b.poll())
+        self.assertEqual(self.sim.down[:2], [W, SHIFT])
+        self.assertFalse(self.sim.held)
+
     def test_short_pause_before_normal_movement_does_not_trigger_jump(self):
         self.f.locked = 0
         sleep = self.sim.sleep
@@ -1030,7 +1048,7 @@ class ChaseTests(TestCase):
         self.f.locked = 0
         with self.assertRaises(combat.RetrySegment):
             self.b.acquire()
-        self.assertEqual(self.sim.down, [W, SPACE, SPACE])
+        self.assertEqual(self.sim.down, [W, SHIFT, SPACE, SPACE])
         self.assertFalse(self.sim.held)
 
     def test_jump_over_obstacle_resumes_approach_before_lock(self):
@@ -1046,7 +1064,7 @@ class ChaseTests(TestCase):
 
         self.sim.on_press = jump
         self.b.acquire()
-        self.assertEqual(self.sim.down, [W, SPACE, SPACE, "middle"])
+        self.assertEqual(self.sim.down, [W, SHIFT, SPACE, SPACE, "middle"])
         self.assertGreaterEqual(taps[0], 1.8)
         self.assertAlmostEqual(taps[1] - taps[0], 0.125, delta=0.03)
         self.assertFalse(self.sim.held)
@@ -1061,7 +1079,7 @@ class ChaseTests(TestCase):
         self.b.driver.guard.side_effect = stop
         with self.assertRaisesRegex(RuntimeError, "Esc"):
             self.b.acquire()
-        self.assertEqual(self.sim.down, [W, SPACE])
+        self.assertEqual(self.sim.down, [W, SHIFT, SPACE])
         self.assertFalse(self.sim.held)
 
     def test_lower_target_walks_before_lock_when_height_blocks_click(self):
@@ -1074,7 +1092,7 @@ class ChaseTests(TestCase):
         self.b.acquire()
         self.assertGreater(self.sim.turn.call_args_list[0].args[1], 0)
         self.assertGreater(self.f.z - start, 0.4)
-        self.assertEqual(self.sim.down, [W, "middle"])
+        self.assertEqual(self.sim.down, [W, SHIFT, "middle"])
         self.assertEqual(self.b.enemy, self.mob.entity)
         self.assertFalse(self.sim.held)
 
@@ -1102,7 +1120,7 @@ class ChaseTests(TestCase):
         self.sim.turn = tilt
         self.sim.on_press = scan
         self.b.acquire()
-        self.assertEqual(self.sim.down, [W, "middle"])
+        self.assertEqual(self.sim.down, [W, SHIFT, "middle"])
         self.assertEqual(self.b.enemy, self.mob.entity)
 
     def test_near_ledge_finishes_landing_before_attack_and_optional_lock(self):
@@ -1214,7 +1232,7 @@ class ChaseTests(TestCase):
             self.b.pursue(self.b.poll())
         self.assertFalse(self.sim.held)
         self.assertLess(self.sim.t - start, 3.5)
-        self.assertEqual(self.sim.down, [W, W, SPACE, SPACE])
+        self.assertEqual(self.sim.down, [W, SHIFT, W, SHIFT, SPACE, SPACE])
 
     def test_priority_defense(self):
         self.b.acquire()
@@ -1231,8 +1249,8 @@ class ChaseTests(TestCase):
 
         self.sim.on_press = dodge
         self.b.pursue(self.b.poll())
-        self.assertEqual(self.sim.down[0], W)
-        self.assertCountEqual(self.sim.down[1:-2], directions)
+        self.assertEqual(self.sim.down[:2], [W, SHIFT])
+        self.assertCountEqual(self.sim.down[2:-2], directions)
         self.assertEqual(self.sim.down[-2:], [vk.VK_LSHIFT, "left"])
         self.assertFalse(self.sim.held)
 

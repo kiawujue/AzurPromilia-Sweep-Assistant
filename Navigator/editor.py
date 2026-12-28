@@ -741,7 +741,7 @@ class Editor(QWidget):
         mount.addStretch()
         self.mount_mode = Choice({"hold": "长按空格", "repeat": "连续按空格"})
         self.mount_mode.setToolTip(
-            "长按空格会先轻点一次，松开后再长按。首次失败后按 S 后退再重试。\n"
+            "起飞前松开方向键，等待落地并恢复行动。长按模式直接按住空格。\n"
             "连续按空格会轻点两次，第三次按住。保存方案后，下次扫荡生效。"
         )
         mount.addWidget(self.mount_mode)

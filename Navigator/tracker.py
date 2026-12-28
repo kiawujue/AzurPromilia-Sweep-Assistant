@@ -39,6 +39,7 @@ import sharing
 import safe_route
 import sweep
 import task_paths
+import terrain_routes
 import water
 from userdata import precise_navigation, read_strict_height
 from aiming import active_attacker
@@ -87,15 +88,17 @@ from model import (
     waypoints,
 )
 from system_path import Shape
-from sweep_progress import SweepProgress
+from sweep_progress import SweepProgress, slot_of
 from travel import (
     CombatStalled,
     DailyReplay,
+    DepartureBlocked,
     MountUnavailable,
     RetrySegment,
     OpenerFailed,
+    TRANSFER_MOUNT_DELAY,
     Travel,
-    toward,
+    recovery_node,
 )
 
 LOG = DATA / "tracking.log"
@@ -107,7 +110,9 @@ BOSS_ARRIVAL_RADIUS = 24
 def log(message):
     with LOG.open("a", encoding="utf8") as h:
         label = (
-            "一键扫图"
+            "奇波特技"
+            if "--tricks" in sys.argv
+            else "一键扫图"
             if "--scan-maps" in sys.argv
             else "野生宝箱"
             if "--chests" in sys.argv
@@ -323,6 +328,45 @@ class SweepGroups:
         return bool(spots)
 
 
+def resolve_stops(rows, catalog):
+    groups = {}
+    for line, form, avoid, include in rows:
+        policy = Policy(include=include, avoid=avoid)
+        if policy not in groups:
+            groups[policy] = SweepGroups(catalog, [], policy)
+        yield target(line, catalog), form, groups[policy]
+
+
+class SweepTargets:
+    """Resolve only scheduled spawn slots, including live conditional rolls."""
+
+    def __init__(self, regular=()):
+        self.by_object = {}
+        for area, form, groups in regular:
+            self.add(area, form, groups)
+
+    def add(self, area, form, groups, ignored=()):
+        if area.object_id:
+            key = area.world, area.object_id
+            self.by_object.setdefault(key, []).append((area, form, groups, ignored))
+
+    def __call__(self, frame, entity, mob):
+        owner = frame.foes.get(entity)
+        if not owner or frame.enemy_hp.get(entity) == 0:
+            return False
+        for area, form, groups, ignored in self.by_object.get((frame.world, owner[0]), ()):
+            if area.line in ignored or (form is not None and form != mob.pet):
+                continue
+            station = groups.active(area, form, frame)
+            if groups.policy.blocked(station):
+                continue
+            for member in station.sites:
+                if (slot_of(member) == owner and member.pet == mob.pet
+                        and alive(member, frame) != 0):
+                    return True
+        return False
+
+
 def ignore_missing(exc, catalog):
     site = exc.site
     areas = [a for a in catalog.values() if a.world == site.world and a.object_id == site.object_id
@@ -369,6 +413,54 @@ def live_member(spot, frame):
         frame.foes.get(m.entity) in members and math.hypot(frame.x - m.x, frame.z - m.z) <= 35
         for m in frame.monsters.values()
     )
+
+
+def cached_station(spot, frame):
+    """Only cached map bits need a separate actor check before the approach."""
+    return all(frame.groups.get(p.object_id, (None, None, None))[2] == "C" for p in spot.sites)
+
+
+def local_station(spot, frame):
+    """Require the actual loaded group, including the selected conditional variant."""
+    return frame.groups_ready and all(
+        (row := frame.groups.get(p.object_id)) and row[0] == p.group_id and row[2] == "L"
+        for p in spot.sites
+    )
+
+
+class StationScan:
+    """Use existing full actor scans on the approach. Never claim a kill."""
+
+    def __init__(self, station, *, local_only=False):
+        self.station = station
+        self.local_only = local_only
+        self.absent = set()
+        self.saw_member = False
+
+    def __call__(self, frame):
+        spot = self.station
+        if (frame.world != spot.world or not frame.mounted or frame.in_battle is not False
+                or not frame.groups_ready or spot.dist(frame) > 24
+                or spot.y is None or abs(frame.y-spot.y) > 16):
+            self.absent.clear()
+            return False
+        if live_member(spot, frame) or any(
+                (p.object_id, p.group_id, p.slot) in frame.foes.values() for p in spot.sites):
+            self.saw_member = True
+            self.absent.clear()
+            return False
+        count = site_count(spot, frame)
+        if self.local_only and (not frame.scanned or not local_station(spot, frame)):
+            self.absent.clear()
+            return False
+        if count == 0 and not self.saw_member:
+            return True
+        if not count or self.saw_member or not cached_station(spot, frame):
+            self.absent.clear()
+            return False
+        if frame.scanned:
+            self.absent.add(frame.seq)
+        return len(self.absent) >= 3
 
 
 def confirm_spawn(driver, spot, frame):
@@ -518,7 +610,7 @@ def leave_canopy(mover, spot, f, zones):
                     return f
                 if any(crosses(f, edge, z) for z in zones):
                     break
-                mover.keys(toward(f, edge))
+                mover.keys(mover.direction(f, edge))
                 f = mover.next(f)
                 if start.y - f.y > 0.65:
                     mover.keys()
@@ -585,7 +677,7 @@ def lower_approach(mover, spot, f, avoid):
                 break
             if any(crosses(f, spot, z) for z in zones):
                 break
-            mover.keys(toward(f, spot))
+            mover.keys(mover.direction(f, spot))
             f = mover.next(f)
         log(f"下层接近结束 · 剩余 {spot.dist(f):.1f} m · 高差 {f.y - spot.y:+.1f} m")
         return f
@@ -667,7 +759,7 @@ class RouteCapture:
                     False,
                     pet=driver.spot.pet if self.policy.include else None,
                 )
-            arrived = mover.replay(path, f) if path else mover.approach(f, point, keep_mount=True)
+            arrived = mover.follow_leg(f, point, path)
         except MountUnavailable:
             arrived = mover.restart_leg(point, path)
         finally:
@@ -821,7 +913,7 @@ def fight_site(driver, steps, catcher=None, *, progress=None):
     stalled = 0
     lock_failures = 0
     need_approach = False
-    retried_opening = False
+    opening_retries = 0
     if progress is None:
         progress = RotationProgress()
     while True:
@@ -880,9 +972,12 @@ def fight_site(driver, steps, catcher=None, *, progress=None):
                 driver.pause(0.12)
             continue
         if battle.entered is False:
-            if not retried_opening and (battle.lock_failed is True or need_approach is True):
-                retried_opening = need_approach = True
-                log("开战前锁定失败，重新扫描本站并靠近目标尝试开战")
+            # A fresh, positive station count is independent of heading, range
+            # and auto-lock. Keep the same engagement clock across retries.
+            if opening_retries < 2 and count > 0:
+                opening_retries += 1
+                need_approach = True
+                log(f"本站仍有 {count} 只存活，重新接敌 · {opening_retries}/2")
                 continue
             log("未能进入战斗，跳过本站，沿原路线继续，不计入清理")
             return False
@@ -907,20 +1002,97 @@ def fight_site(driver, steps, catcher=None, *, progress=None):
         log(f"本站仍有 {count}/{len(spot.sites)} 只目标，重新锁定补战")
 
 
+class DepartureBattle:
+    """Remember scheduled participants across lost locks and gaps between attacks."""
+
+    def __init__(self, driver, battle_check, progress):
+        self.station = driver.spot
+        self.station_slots = {slot_of(p) for p in self.station.sites}
+        state = driver.sweep_progress
+        self.state = state if isinstance(state, SweepProgress) else None
+        self.targets = self.state.targets if self.state else driver.mixed.targets
+        self.pending = {}
+        self.finish = partial(battle_check, departure=self, progress=progress)
+        progress.on_scan = self.observe
+
+    def observe(self, frame):
+        if frame.mount != 0 or frame.world != self.station.world or frame.mode != "play":
+            return
+        if frame.in_battle and frame.scanned:
+            for entity in frame.attackers | {frame.locked}:
+                owner = frame.foes.get(entity)
+                mob = frame.monsters.get(entity)
+                if (entity and mob and owner and owner not in self.station_slots
+                        and self.targets(frame, entity, mob)):
+                    self.pending[owner] = entity
+        # Losing the lock, aggro row or even one full actor scan is not a kill.
+        for key, entity in list(self.pending.items()):
+            obj, group, slot = key
+            row = frame.groups.get(obj)
+            empty = (frame.groups_ready and row and row[0] == group
+                     and row[1][slot:slot + 1] == "0" and key not in frame.foes.values())
+            if (empty or frame.target_hp == (entity, 0) or frame.enemy_hp.get(entity) == 0
+                    or (self.state and key in self.state.done and key not in frame.foes.values())):
+                del self.pending[key]
+
+    def accepts(self, frame, entity, mob):
+        return self.pending.get(frame.foes.get(entity)) == entity
+
+    def choose(self, frame):
+        self.observe(frame)
+        if not self.pending or frame.mount != 0 or frame.world != self.station.world:
+            return None
+        return active_attacker(frame, task=self.accepts)
+
+    def needs_check(self, frame):
+        self.observe(frame)
+        return bool(self.pending)
+
+
+def leave_cleared_station(driver, frame, departure):
+    """Finish nearby engaged task slots before ignoring incidental enemies."""
+    driver.departure_battle = departure
+    if frame.mount == 0:
+        # Fast position samples omit the monster list. Don't interpret a gap
+        # as an empty scan, or release a valid lock before checking its owner.
+        if frame.in_battle and not frame.scanned:
+            try:
+                frame = driver.wait(
+                    lambda f: f.scanned or f.in_battle is False or f.mount != 0,
+                    after=frame.seq, timeout=0.5, timeout_error=SiteUnknown,
+                )
+            except SiteUnknown:
+                pass
+        if departure.needs_check(frame):
+            driver.departing = False
+            frame = departure.finish(frame)
+    driver.departing = True
+    if frame.locked:
+        driver.release_lock()
+    if frame.in_battle:
+        log("附近已无可接战的任务目标，忽略其他敌人，防御并前往下一点位")
+    return frame
+
+
 def finish_combat(driver, plan, options, completed, frame, *, chest=False, reserved=(),
-                  progress=None):
+                  progress=None, departure=None):
     """Finish threats and nearby task members before mounting again."""
-    original = driver.spot
-    boss = not chest and boss_site(original)
+    previous = driver.spot
+    original = departure.station if departure else previous
+    boss = not chest and not departure and boss_site(original)
     arena = ArenaReturn(original if boss else None)
     quiet = 0
     attempts_by_enemy = {}
     if progress is None:
         progress = RotationProgress(opened=True)
     sweep_state = getattr(driver, "sweep_progress", None)
-    skip_stuck = isinstance(sweep_state, SweepProgress) and not chest and not boss
-    excluded = sweep_state.unreachable if skip_stuck else set()
-    choose = partial(active_attacker, spot=original, chest=chest, exclude=excluded)
+    if departure:
+        skip_stuck = False
+        choose = departure.choose
+    else:
+        skip_stuck = isinstance(sweep_state, SweepProgress) and not chest and not boss
+        excluded = sweep_state.unreachable if skip_stuck else set()
+        choose = partial(active_attacker, spot=original, chest=chest, exclude=excluded)
     missing_since = None
     driver.deadline = time.monotonic() + 180
     try:
@@ -934,8 +1106,20 @@ def finish_combat(driver, plan, options, completed, frame, *, chest=False, reser
                 if boss:
                     return driver.prepare_opener(plan, frame, departure=True)
                 raise RetrySegment("交战时骑乘状态变化，无法继续接敌")
+            target = choose(frame)
+            if departure and not target and departure.pending:
+                now = time.monotonic()
+                if missing_since is None:
+                    missing_since = now
+                    log(f"仍有 {len(departure.pending)} 只参战任务目标未确认清空，复核现场")
+                elif now - missing_since >= (30 if boss else 3):
+                    raise CombatStalled("参战任务目标仍未确认清空，本次扫荡未完成")
+                frame = driver.wait(after=frame.seq, timeout=1.2, msg="复核参战目标时数据中断")
+                continue
             quiet = quiet + 1 if frame.in_battle is False else 0
             if quiet >= 2:
+                if departure:
+                    return frame
                 if frame.locked:
                     driver.release_lock()
                 prepared = driver.prepare_opener(plan, frame, confirmed_idle=True)
@@ -946,16 +1130,19 @@ def finish_combat(driver, plan, options, completed, frame, *, chest=False, reser
                     continue
                 log("已确认脱战，继续原扫荡路线")
                 return prepared
-            target = choose(frame)
             if target:
                 missing_since = None
                 entity, driver.spot = target
-                boss = boss or boss_site(driver.spot)
+                boss = boss_site(driver.spot) if departure else boss or boss_site(driver.spot)
+                if departure and not boss and arena.zone:
+                    arena = ArenaReturn(None)
                 if boss and not arena.zone:
                     arena = ArenaReturn(driver.spot)
                 attempts = attempts_by_enemy.get(entity, 0) + 1
                 attempts_by_enemy[entity] = attempts
                 if attempts > 3 and not boss:
+                    if departure:
+                        raise CombatStalled(f"参战任务目标 #{entity} 三次未能接近或攻击，本次扫荡未完成")
                     if not skip_stuck:
                         raise RetrySegment(f"交战目标 #{entity} 三次无法接近或攻击")
                     excluded.add(entity)
@@ -964,8 +1151,8 @@ def finish_combat(driver, plan, options, completed, frame, *, chest=False, reser
                         driver.release_lock()
                     frame = driver.wait(after=frame.seq, timeout=1.2, msg="跳过目标后战斗状态更新中断")
                     continue
-                unaware = entity not in frame.attackers
-                kind = "本站存活目标" if unaware else "交战敌人"
+                unaware = departure is None and entity not in frame.attackers
+                kind = "附近参战任务目标" if departure else "本站存活目标" if unaware else "交战敌人"
                 log(f"继续战斗 · {kind} #{entity} · 距离 {driver.spot.dist(frame):.1f} m")
                 with (
                     Catcher(driver, options, log, completed=completed, monitor=True, reserved=reserved,
@@ -1008,6 +1195,8 @@ def finish_combat(driver, plan, options, completed, frame, *, chest=False, reser
                         if progress.damage_events > damage_before:
                             attempts_by_enemy.pop(entity, None)
                 driver.deadline = time.monotonic() + 180
+            elif departure and frame.scanned and frame.in_battle is True:
+                return frame
             elif boss and frame.in_battle and site_count(original, frame) != 0:
                 if missing_since is None:
                     missing_since = time.monotonic()
@@ -1033,8 +1222,14 @@ def finish_combat(driver, plan, options, completed, frame, *, chest=False, reser
                     raise RetrySegment("持续 3 秒无法确认交战敌人")
             frame = driver.wait(after=frame.seq, timeout=1.2, msg="战斗状态更新中断")
     finally:
-        driver.spot = original
+        driver.spot = previous
         driver.deadline = time.monotonic() + 180
+
+
+def release_crossing(driver):
+    flight = vars(driver).pop("_crossing_flight", None)
+    if flight is not None:
+        flight.clear()
 
 
 @contextmanager
@@ -1057,6 +1252,18 @@ def sweep_session(driver, from_menu=False, *, pause_only=False, scheduled=False,
                 return labels.wait_page(driver, after)
             if not labels.wait_page(driver, before):
                 return False
+            # The main reader can be between scenes during begin_pause,
+            # then come back while the page helper is waiting. Use the same
+            # guarded confirmation as the fast path if it is available.
+            if before == "pageMainCity" and after == "pageMainMenu" and background.enabled:
+                page = driver.current_page()
+                if page == after:
+                    return True
+                if page == before:
+                    driver.key(wc.VK_ESCAPE)
+                    return driver.confirm_pause()
+                if page:
+                    return False
             driver.key(wc.VK_ESCAPE)
             return labels.wait_page(driver, after)
         finally:
@@ -1103,24 +1310,41 @@ def sweep_session(driver, from_menu=False, *, pause_only=False, scheduled=False,
             # Check before opener selection, combat validation or map input.
             driver.wait(focus=from_menu or scheduled, any_world=True)
             with ExitStack() as resources:
+                if "--sweep" in sys.argv and "--test-path" not in sys.argv:
+                    from skill_guard import Watch
+
+                    driver.travel_watch = Watch(log)
+                    resources.callback(driver.travel_watch.close)
                 if home:
                     driver.home_check = home_idle.HomeCheck(driver, log)
                     resources.callback(driver.home_check.close)
                     home_idle.checkpoint(driver, "启动")
-                if scheduled and "--mixed" in sys.argv:
-                    token = sys.argv[sys.argv.index("--mixed") + 1]
+
+                def task_payload(option, prefix):
+                    token = sys.argv[sys.argv.index(option) + 1]
                     if len(token) != 32 or any(c not in "0123456789abcdef" for c in token):
-                        raise ValueError("混合扫荡参数无效")
-                    path = DATA / f"mixed-{token}.json"
+                        raise ValueError("定时扫荡参数无效")
+                    path = DATA / f"{prefix}-{token}.json"
                     try:
-                        config = json.loads(path.read_text("utf8"))
+                        return json.loads(path.read_text("utf8"))
                     finally:
                         path.unlink(missing_ok=True)
-                    driver.mixed = MixedSweep(config, resources)
+
+                if scheduled and "--combat-targets" in sys.argv:
+                    driver.scheduled_stops = list(resolve_stops(
+                        task_payload("--combat-targets", "combat"), spawn_groups()
+                    ))
+                if scheduled and "--mixed" in sys.argv:
+                    driver.mixed = MixedSweep(task_payload("--mixed", "mixed"), resources)
+                    if driver.scheduled_stops:
+                        driver.mixed.targets = SweepTargets(driver.scheduled_stops)
                 yield
         finally:
+            release_crossing(driver)
             driver.home_check = None
+            driver.travel_watch = None
             driver.mixed = None
+            driver.scheduled_stops = ()
             driver.auto_resume = False
     except Exception as exc:
         # Never send another Escape if the first one opened the menu but
@@ -1145,6 +1369,9 @@ def sweep_session(driver, from_menu=False, *, pause_only=False, scheduled=False,
 
 
 class Driver:
+    departing = False
+    departure_battle = None
+    scheduled_stops = ()
     sweep_progress = None
     mixed = None
     auto_resume = False
@@ -1165,6 +1392,7 @@ class Driver:
         self._controls.add(controls)
 
     def release_inputs(self):
+        release_crossing(self)
         for controls in list(getattr(self, "_controls", ())):
             controls.clear()
         self.interrupted += 1
@@ -1340,10 +1568,39 @@ class Driver:
 
     def confirm_pause(self):
         end = time.monotonic() + 10
+        if self.pausing:
+            # Loading and map dismissal may have consumed the original
+            # deadline. Allow the confirmation window after sending Escape.
+            self.deadline = max(self.deadline, end + .5)
+        city_since = None
+        first_seq = None
+        retry = background.enabled
         while time.monotonic() < end:
             self.pause(0.06)
-            if self.current_page() == "pageMainMenu":
+            page = self.current_page()
+            if page == "pageMainMenu":
                 return True
+            # Just after teleporting, the world can be visible while Escape
+            # is still ignored. Retry once only on fresh, stable world frames.
+            # A transition, a prompt or an open menu must never be toggled.
+            if not retry or page != "pageMainCity":
+                city_since = None
+                continue
+            try:
+                frame = read()
+            except (OSError, ValueError):
+                city_since = None
+                continue
+            if (frame.top_page != page or frame.mode != "play" or frame.capture_active
+                    or frame.in_battle is not False or frame.mount < 0):
+                city_since = None
+                continue
+            if city_since is None:
+                city_since, first_seq = time.monotonic(), frame.seq
+            elif time.monotonic() - city_since >= 2.5 and frame.seq > first_seq + 2:
+                if self.current_page() == "pageMainCity":
+                    self.key(wc.VK_ESCAPE)
+                retry = False
         return False
 
     def check_stop(self):
@@ -1418,6 +1675,31 @@ class Driver:
             self.guard()
             time.sleep(0.02)
 
+    def reconnect_motion(self, error):
+        # A long frame can outlast both the heartbeat and the Lua key lease.
+        # The failed channel has already disarmed. Probe with an empty state
+        # only, never re-submit old movement, jump or interaction commands.
+        channel = background.channel
+        if not (background.enabled and channel.failed and self.pid == error.pid):
+            raise error
+        self.release_inputs()
+        log("方向键续期超时，已停止输入 · 重新确认后台连接和角色坐标")
+        for attempt in range(3):
+            self.check_stop()
+            if time.monotonic() > self.deadline:
+                raise RuntimeError("操作超时")
+            if win32process.GetWindowThreadProcessId(self.h)[1] != self.pid:
+                raise RuntimeError("游戏窗口已变化")
+            channel.bind(self.pid)
+            try:
+                channel.send("probe")
+            except background.InputTimeout:
+                if attempt == 2:
+                    raise
+                time.sleep(0.12)
+            else:
+                return
+
     def wait(
         self,
         predicate=lambda f: True,
@@ -1427,14 +1709,29 @@ class Driver:
         focus=True,
         timeout_error=RuntimeError,
         any_world=False,
+        stale_after=0.35,
     ):
         start = time.monotonic()
         end = start + timeout
         stalled = False
         stopped = False
+        reconnected = False
         while True:
             before = time.monotonic()
-            self.guard(focus)
+            try:
+                self.guard(focus)
+            except background.MotionLeaseTimeout as exc:
+                if after < 0 or reconnected or self.pausing or self.sending_escape:
+                    raise
+                self.reconnect_motion(exc)
+                reconnected = True
+                # Ignore the last sample before the neutral probe. Steering
+                # needs to be recomputed for the settled position.
+                try:
+                    after = read().seq
+                except (OSError, ValueError, ReaderStopped):
+                    pass
+                self.guard(focus)
             elapsed = time.monotonic() - before
             if elapsed > 0.1:
                 end += elapsed
@@ -1470,7 +1767,7 @@ class Driver:
                 start = now
                 if predicate(f):
                     return f
-            elif not self.pausing and (stopped or now - start >= 0.35):
+            elif not self.pausing and (stopped or now - start >= stale_after):
                 if not stalled:
                     self.release_inputs()
                     reason = "Lua 读取模块已停止" if stopped else "坐标更新延迟"
@@ -1480,7 +1777,9 @@ class Driver:
                     raise timeout_error(msg)
             if not stalled and now >= end:
                 break
-            time.sleep(0.06)
+            # A movement caller needs the next frame, not a fixed extra
+            # half-frame of input after the new position is available.
+            time.sleep(0.015 if after >= 0 and not stalled else 0.06)
         raise timeout_error(msg)
 
     def prepare_opener(self, plan, frame, *, confirmed_idle=False, departure=False):
@@ -1493,17 +1792,28 @@ class Driver:
         if not confirmed_idle:
             frame = self.wait(after=frame.seq, timeout=1.2, msg="切人前角色数据中断",
                               timeout_error=OpenerFailed)
+        # Late projectiles can arrive during the opener switch, before the
+        # next flight controller has started reading movement samples.
+        guard = Travel(self, log, transit=True) if self.departing and vars(self).get("travel_watch") else None
         end = time.monotonic() + 6.0
         retry_at = 0
         sent = 0
         confirmed = None
         while time.monotonic() < end:
+            if guard and guard.defend_in_transit(frame):
+                confirmed = None
+                frame = self.wait(after=frame.seq, timeout=1.2, msg="防御后角色数据中断",
+                                  timeout_error=OpenerFailed)
+                continue
             if frame.in_battle is True and not departure:
                 return frame
             target = rotation.roster(frame).get(role)
             ready = ((frame.in_battle is False or (departure and frame.in_battle is True))
                      and frame.mode == "play" and target
                      and not frame.capture_active and frame.top_page in ("", "pageMainCity"))
+            if ready and departure and frame.mounted and frame.current != target.entity:
+                log(f"传送后仍在骑乘，落地再切换起手角色 {name}")
+                return frame
             if ready and frame.current == target.entity and not target.switching:
                 if confirmed == frame.current or (confirmed_idle and not sent):
                     log(f"已确认起手角色 · {target.slot} 号 {name}")
@@ -1540,11 +1850,11 @@ class Driver:
         finally:
             controls.release("middle")
 
-    def turn(self, dx):
+    def turn(self, dx, dy=0):
         self.guard()
         if background.enabled:
-            return background.channel.send("turn", dx, 0)
-        api.mouse_event(wc.MOUSEEVENTF_MOVE, dx, 0, 0)
+            return background.channel.send("turn", dx, dy)
+        api.mouse_event(wc.MOUSEEVENTF_MOVE, dx, dy, 0)
 
     def scroll_interaction(self, direction):
         self.guard()
@@ -1682,7 +1992,7 @@ class Driver:
         x, y = start
         retry = previous is not None
         self.move(f, x, y)
-        fast = self.scanning_map and not retry
+        fast = (self.scanning_map or background.enabled) and not retry
         self.pause(0.03 if fast else 0.12 if retry else 0.07)
         controls = Inputs(self)
         controls.press("mapdrag" if background.enabled else "left")
@@ -1792,6 +2102,8 @@ class Driver:
     ):
         # Reuse the non-combat traversal path, including edited and recorded edges.
         test_path = test_path or capture_stop is not None
+        self.departing = False
+        self.departure_battle = None
         self.pet = None if family else pet
         steps = (rotation.load_book().current or rotation.DEFAULT) if test_path else rotation.load()
         self.mount_mode = steps.mount_mode
@@ -1853,6 +2165,9 @@ class Driver:
             ]
         if transfers is None:
             transfers = [origin] + [None] * (len(lines) - 1)
+        # A failed takeoff may change this run's pad, never the user's template.
+        transfers = list(transfers)
+        blocked_pads = set()
         if (
             len(transfers) != len(lines)
             or not transfers[0]
@@ -1981,7 +2296,16 @@ class Driver:
         # Reserve idle spawns during travel. Hostiles can join another stop's battle.
         reserved = frozenset(p.object_id for area in spots for p in area.sites if p.object_id)
         if not test_path:
-            groups.progress = SweepProgress(world, reserved | {s.object_id for s, _ in extras}, log)
+            regular = vars(self).get("scheduled_stops") or (
+                self.mixed.regular if isinstance(self.mixed, MixedSweep) else ()
+            )
+            targets = SweepTargets(regular)
+            for area in spots:
+                targets.add(area, self.pet, groups, ignored_lines)
+            for area, form in groups.shared:
+                targets.add(area, form, groups)
+            objects = {obj for w, obj in targets.by_object if w == world}
+            groups.progress = SweepProgress(world, objects, log, targets=targets)
             groups.progress.observe(f)
         route_capture = None if test_path else RouteCapture(policy, completed, reserved)
         skip_until = 0
@@ -2035,7 +2359,13 @@ class Driver:
                 if edge is not None and end == start + 1:
                     return edge
                 if edge is not None:
-                    points.extend(edge.points)
+                    segment = edge.points
+                    if (points and shape and shape.automatic and line not in tracks
+                            and spots[index - 1].line not in tracks
+                            and (linked := terrain_routes.connect_gates(points, segment))):
+                        points, segment = linked
+                        segment = segment[1:]
+                    points.extend(segment)
                 elif avoid_boss:
                     points.extend(samples[line])
                 else:
@@ -2057,6 +2387,7 @@ class Driver:
                 visited += int(isinstance(goal, Spot))
                 return
             recovering = replay_until >= visited
+            replaying_chain = recovering and replay_until == pending_chain
             if recovering or transfers[visited] is not None:
                 branch_resume.clear()
                 join_from = None
@@ -2064,7 +2395,7 @@ class Driver:
                 end = next_leg(visited)
                 if visited and not recovering:
                     f = self.wait(ready)
-                if groups.empty(spots[max(visited, replay_until):end], self.pet, f):
+                if not replaying_chain and groups.empty(spots[max(visited, replay_until):end], self.pet, f):
                     if recovering and f.in_battle:
                         # The last target may have died while an unrelated enemy
                         # still holds aggro. Finish the requested escape anyway.
@@ -2105,8 +2436,6 @@ class Driver:
                         goal,
                         keep_mount=True,
                     )
-                except MountUnavailable:
-                    mover.restart_leg(goal)
                 finally:
                     mover.keys()
                 return
@@ -2169,16 +2498,16 @@ class Driver:
                     f = self.wait(ready)
                 crossing = f.world != world
                 f = transfer_at(visited, f)
-                if not test_path and crossing and groups.empty(spots[visited:end], self.pet, f):
+                if not test_path and crossing and not replaying_chain and groups.empty(spots[visited:end], self.pet, f):
                     log(f"跨图复核 · 第 {visited + 1} 至 {end} 站已清空，跳过本段移动")
                     navigation.select("-")
                     skipped += end - visited
                     skip_until = end
                     visited += 1
                     return
-            if opener_pending:
+            if opener_pending and not (self.departing and node_id is None and f.in_battle):
                 f = self.prepare_opener(steps, f, departure=True)
-                opener_pending = False
+                opener_pending = f.mounted is True
             # A recorded leg may be the only safe approach to the next target.
             # Replay its geometry without engaging an already cleared station.
             empty_stop = not test_path and not resume_boss and (
@@ -2202,7 +2531,7 @@ class Driver:
             # Skipping the action must not remove the approach to a later
             # stop. This also applies to system curves and user-drawn bends.
             transit_only = empty_stop and (
-                visited < replay_until or (
+                replaying_chain or visited < replay_until or (
                     not recovering and (
                         # A mixed replacement is per station. It cannot use
                         # continuation() to recover an earlier station's bends.
@@ -2236,6 +2565,7 @@ class Driver:
             log(f"{phase} {visited}/{len(spots)} · {self.spot.title}")
             joining = join_from is not None
             mover = Travel(self, log, transit=True, after_battle=joining)
+            mover.sweep_leg = True
             if combat_station and not transit_only:
                 mover.combat_radius = OPENING_RANGE
             mover.capture_check = monitor
@@ -2253,6 +2583,18 @@ class Driver:
             if not on_site:
                 branch = branch_resume.pop(visited - 1, None)
                 path = branch or (continuation(join_from, visited - 1) if joining else tracks.get(goal.line))
+                # Rejoining after combat keeps the original flight controller
+                # unless any of the joined legs is recorded or hand-edited.
+                first_leg = join_from + 1 if joining else visited - 1
+                mover.auto_terrain = bool(shape and shape.automatic and not branch and all(
+                    spots[i].line not in tracks for i in range(first_leg, visited)
+                ))
+                mover.pass_through = bool(transit_only or visited <= replay_until
+                                          or (test_path and (capture_stop is None or visited <= capture_stop)))
+                if visited < len(spots) and transfers[visited] is None and not test_path:
+                    mover.next_station = spots[visited]
+                if mover.auto_terrain and path is None and len(original_edges[goal.line].knots) > 2:
+                    path = original_edges[goal.line]
                 join_from = None
                 # Replay handles detours on intact legs, including post-combat joins.
                 if avoid_boss and not ((mover.departure or mover.live_start) and path is not None):
@@ -2269,9 +2611,6 @@ class Driver:
                     )
                     if diversion:
                         log(f"绕开其他 BOSS · 实际位置起算 · {len(diversion.points)} 个引导点")
-                        # A remount failure may turn a continuous leg into a
-                        # transfer. Keep its knots for the new approach.
-                        mover.retry_track = path
                         path = diversion
                 if not branch and isinstance(self.mixed, MixedSweep) and (not test_path or capture_stop is not None):
                     primary = (Stop("特殊奇波捕捉", goal, goal.object_id, None, avoid_boss)
@@ -2283,17 +2622,27 @@ class Driver:
                 if path:
                     landing = route_endpoint(path)
                     self.spot = mover.spot = at_landing(self.spot, landing)
+                    if combat_station and not transit_only and not spread_out(self.spot):
+                        mover.scan_station = StationScan(self.spot)
                     mover.run(path)
                 else:
                     mover.direct_system_leg = system
                     mover.run()
             arrived = True
             navigation.select("-")
+            if not on_site and mover.flown_past is True:
+                skipped += int(visited > replay_until)
+                reported.add(visited - 1)
+                f = self.wait(ready)
+                if f.in_battle or not f.mounted:
+                    self.release_inputs()
+                return
             if transit_only:
                 skipped += int(visited > replay_until)
                 return
             if test_path or visited <= replay_until:
                 return
+            self.departing = False
             boss_here = boss_site(goal)
             f = self.wait(ready, timeout=90 if boss_here else 4)
             cleared += delayed_clears(pending_clears, f)
@@ -2328,6 +2677,14 @@ class Driver:
                     ignored_lines.update(ignore_inactive(station, catalog))
                 skipped += 1
                 return
+            if (f.mounted and f.in_battle is False and not boss_here and not spread_out(station)
+                    and site_count(station, f) and cached_station(station, f)
+                    and not live_member(station, f) and not confirm_spawn(self, station, f)):
+                # Capture preparation also used to descend and re-centre on
+                # a pin with only a cached group mask. Stay at flight height.
+                skipped += 1
+                reported.add(visited - 1)
+                return
             if spread_out(station) and not f.scanned:
                 f = self.wait(lambda v: ready(v) and v.scanned, msg="等待分散成员的位置超时")
             parts = [station] if boss_here else station_parts(station, f, options)
@@ -2353,6 +2710,7 @@ class Driver:
                 return True
 
             progress = RotationProgress()
+            departure = DepartureBattle(self, battle_check, progress)
             complete = True
             for index, part in enumerate(parts, 1):
                 self.spot = part
@@ -2439,11 +2797,15 @@ class Driver:
                         log("保持骑乘，未计入清理" if f.mounted else "目标已消失，继续下一处")
                         complete = False
                         continue
+                    if opener_pending and not capturing and f.mount == 0 and f.in_battle is False:
+                        f = self.prepare_opener(steps, f)
+                        opener_pending = False
                     eligible(f, self.spot)
                     if part is not station:
                         # Splitting a spread-out group changes approach points,
                         # never the set of task members allowed for lock-on.
                         self.spot = station
+                    departure.observe(f)
                     complete = fight_site(self, steps, catcher, progress=progress) and complete
                 fought = True
                 f = self.wait(ready, timeout=90 if boss_here else 4)
@@ -2453,12 +2815,28 @@ class Driver:
                         self.release_lock()
                     opener_pending = transferring_next
                     break
-                if leave_in_combat(f, complete and index == len(parts)):
+                if complete and index == len(parts) and (not boss_here or departure.needs_check(f)):
+                    chain = self.mixed.chains.get(goal.line) if isinstance(self.mixed, MixedSweep) else None
+                    extension = chain and (chain["after"] or chain["departures"])
+                    if (visited < len(spots) or next_sweep or extension or scheduled
+                            or departure.needs_check(f)):
+                        f = leave_cleared_station(self, f, departure)
+                        if f.in_battle:
+                            opener_pending = True
+                            if not extension:
+                                leave_in_combat(f, True)
+                            break
+                elif leave_in_combat(f, complete and index == len(parts)):
                     break
                 if f.in_battle is not True:
-                    if f.locked:
+                    if f.locked and not self.departing:
                         self.release_lock()
                     f = self.prepare_opener(steps, f)
+                    if self.departing and f.in_battle is True:
+                        f = leave_cleared_station(self, f, departure)
+                        if f.in_battle:
+                            opener_pending = True
+                            break
                 if transferring_next and index == len(parts) and f.in_battle:
                     opener_pending = True
                     continue
@@ -2469,8 +2847,10 @@ class Driver:
                     f = mover.finish_battle(f)
                 elif f.in_battle is None and f.locked:
                     self.release_lock()
-                if f.in_battle is False and part is not station:
+                if f.in_battle is False and part is not station and not departure.needs_check(f):
                     progress = RotationProgress()
+                    self.spot = station
+                    departure = DepartureBattle(self, battle_check, progress)
             self.spot = station
             if progress.timed_out:
                 skipped += 1
@@ -2512,6 +2892,7 @@ class Driver:
             elif transfers[leg_start] == landed_node:
                 returned_to = leg_start
         replay_until = -1
+        pending_chain = None
         resume_boss = False
         retries = {}
         pools = water.Pools(world, log)
@@ -2519,7 +2900,7 @@ class Driver:
 
         def report_home_stop(index):
             nonlocal f
-            if not test_path and index not in reported:
+            if not test_path and index not in reported and "_crossing_flight" not in vars(self):
                 reported.add(index)
                 if f.in_battle is True:
                     return
@@ -2532,6 +2913,7 @@ class Driver:
             station_index = visited
             arrived = False
             if isinstance(goal, Spot) and transfers[visited] is not None:
+                release_crossing(self)
                 leg_cursor, leg_start = cursor, visited
             try:
                 self.replay_on_reset = True
@@ -2540,9 +2922,14 @@ class Driver:
                 self.sweep_progress = groups.progress
                 try:
                     visit(goal, replay_until, resume_boss=local_resume)
-                    if (arrived and not test_path and f.in_battle is not True and isinstance(self.mixed, MixedSweep)
+                    if (arrived and not test_path and (f.in_battle is not True or self.departing)
+                            and isinstance(self.mixed, MixedSweep)
                             and isinstance(goal, Spot) and station_index >= replay_until):
+                        # Keep the approach to an interrupted extension even if
+                        # the primary encounter has already cleared every slot.
+                        pending_chain = station_index
                         self.mixed.finish_chain(self, goal, policy.avoid)
+                        pending_chain = None
                 finally:
                     self.sweep_progress = None
                     self.pools = None
@@ -2608,7 +2995,7 @@ class Driver:
                     pools.recovering = False
                     returned_to = leg_start
                     arrived = False
-                if arrived and not test_path and isinstance(goal, Spot) and boss_site(goal):
+                if arrived and pending_chain != station_index and not test_path and isinstance(goal, Spot) and boss_site(goal):
                     # Recovery after arrival must never enter the route replay
                     # branch, which would reopen M even while the boss is alive.
                     self.release_inputs()
@@ -2623,6 +3010,20 @@ class Driver:
                 attempts = retries.get(failed, 0) + 1
                 retries[failed] = attempts
                 f = self.prepare_segment_retry()
+                if (isinstance(exc, DepartureBlocked) and attempts <= 2 and not test_path
+                        and shape and shape.automatic and spots[leg_start].line not in tracks):
+                    blocked_pads.add(transfers[leg_start])
+                    origin_spot = spots[leg_start]
+                    zones = zones_for(world, origin_spot.pet if include_boss else None) if avoid_boss else ()
+                    try:
+                        node = recovery_node(transfer_nodes(world, f.nodes), f, origin_spot, zones,
+                                             excluded=blocked_pads)
+                    except RetrySegment:
+                        log("附近没有可替换的起飞点，停止重复传送")
+                        attempts = 3
+                    else:
+                        log(f"原落点无法起飞，改从 #{node} 接入当前路段")
+                        transfers[leg_start] = node
                 if attempts > 2:
                     if capture_stop is not None:
                         raise RuntimeError("特殊奇波路径重走两次仍受阻，未到达捕捉站点") from exc
@@ -2663,6 +3064,7 @@ class Driver:
             if capture_stop is not None and arrived and station_index == capture_stop:
                 return self.spot
             cursor += 1
+        release_crossing(self)
         blocked_note = f" · 受阻跳过 {blocked} 处" if blocked else ""
         if test_path:
             self.finish_summary = f"路径测试完成 · 经过 {visited - blocked} 处站点{blocked_note}"
@@ -2777,6 +3179,7 @@ class Driver:
             battle.run()
 
     def transfer(self, s, first, recorded=None):
+        self.departing = False
         self.release_inputs()
         if first.in_battle:
             log("战斗中直接打开地图传送")
@@ -2910,7 +3313,7 @@ class Driver:
         else:
             raise RuntimeError("地图定位超时，未点击传送")
         # The panel slides in from the right. Only compare samples after settling.
-        self.pause(0.1 if self.scanning_map else 0.75)
+        self.pause(0.1 if self.scanning_map else 0.25)
         stable = 0
         for _ in range(12):
             g = self.wait(after=f.seq)
@@ -3004,6 +3407,7 @@ class Driver:
                 streak = 0
                 continue
             last_distance = distance
+            marker_distance = math.hypot(r.x - n.x, r.z - n.z)
             in_range = distance <= radius if boss else distance < radius
             if not in_range:
                 if self.scanning_map:
@@ -3014,7 +3418,7 @@ class Driver:
             # A repeat teleport can return to exactly the previous landing pad.
             now = time.monotonic()
             repeat = (boss or distance < 18) and (
-                now > end - 41 or ((boss or self.scanning_map) and saw_loading and r.mount_controls is True)
+                now > end - 41 or (saw_loading and r.mount_controls is True)
             )
             # Coordinates can be published during the fade, before input is enabled.
             controls = controls or r.mount_controls is not None
@@ -3039,7 +3443,9 @@ class Driver:
             streak = streak + 1 if moved > 3 or repeat else 0
             if streak == 1:
                 first_ready = now - started
-            required = 3 if boss or not controls else 6
+            # New readers expose a live motion clock and input state. Three
+            # distinct ready snapshots suffice after the loading transition.
+            required = 3 if boss or not controls or r.motion_ms is not None else 6
             if self.scanning_map and controls:
                 required = 1
             if streak >= required:
@@ -3047,11 +3453,15 @@ class Driver:
                     f"到达 {n.name}  ·  X {r.x:.2f}  Z {r.z:.2f}  ·  距节点 {distance:.1f} m，距区域代表点 {s.dist(r):.1f} m"
                     f" · 等待就绪 {first_ready:.2f} 秒 · 复核 {now - started - first_ready:.2f} 秒"
                 )
-                self.mount_ready_at = now + 0.75
+                # Jump input is ignored briefly after the server enables
+                # movement. Only the next on-foot launch needs this guard.
+                delay = vars(self).get("transfer_mount_delay", TRANSFER_MOUNT_DELAY)
+                self.mount_ready_at = 0 if r.mounted else now + delay
                 return r
         if last_distance is not None:
+            marker = f" · 距地图图标 {marker_distance:.1f} m" if abs(last_distance - marker_distance) > 0.1 else ""
             raise RuntimeError(
-                f"未确认到达 {n.name} · 最后距离 {last_distance:.1f} m · 判定范围 {radius} m · 点击 {attempts} 次"
+                f"未确认到达 {n.name} · 距实际落点 {last_distance:.1f} m{marker} · 判定范围 {radius} m · 点击 {attempts} 次"
             )
         raise RuntimeError(f"传送点击 {attempts} 次，未收到有效落地数据 · 最后界面 {last_page}")
 
@@ -3176,13 +3586,9 @@ class MixedSweep:
             for world in WORLDS:
                 self.nodes[world] = [n for n in transfer_nodes(world).values()
                                      if not daily or (world, n.id) not in done]
-        self.regular = []
-        groups = {}
-        for line, form, avoid, include in config["stops"]:
-            policy = Policy(include=include, avoid=avoid)
-            if policy not in groups:
-                groups[policy] = SweepGroups(self.catalog, [], policy)
-            self.regular.append((target(line, self.catalog), form, groups[policy]))
+        self.regular = list(resolve_stops(config["stops"], self.catalog))
+        self.by_line = {area.line: (area, form, groups) for area, form, groups in self.regular}
+        self.targets = SweepTargets(self.regular)
         special = config.get("special")
         self.cards = catch_rules.StationRules(special["cards"]) if special else None
         self.collector = None
@@ -3267,17 +3673,40 @@ class MixedSweep:
             pending.remove(next_spot)
         return ordered, [roots[s.line] for s in ordered]
 
+    def regular_stop(self, row, frame):
+        area, form, groups = row
+        if area.world != frame.world:
+            return None
+        station = groups.at(located(area, frame), form, frame)
+        if groups.policy.blocked(station):
+            return None
+        # Keep the planned line even when the live group's composition changes.
+        return Stop("奇波扫荡", station, area.line, form, groups.policy.avoid)
+
     def chain_links(self, steps, f, primary=None):
         self.last_refresh = None
         self.plan(f)
         available = {s.ident: s for s in self.candidates if s.kind == "奇波扫荡"}
+        protected = {s.point.object_id for s in self.candidates if s.kind == "特殊奇波捕捉"}
         if primary:
             available[primary.ident] = primary
         start = XYZ(f.x, f.y, f.z)
         skipped = []
         edits = self.config.get("edits", {})
+        generated = True
         for ident, key in steps:
+            generated = generated and key not in edits
             stop = available.get(ident)
+            if stop is None and (row := self.by_line.get(ident)) and row[0].object_id not in protected:
+                # A whole chain may have been planned hundreds of metres
+                # away. A missing/cached mask there cannot cancel its stops.
+                candidate = self.regular_stop(row, f)
+                if candidate:
+                    point = candidate.point
+                    if not (local_station(point, f) and site_count(point, f) == 0
+                            and f.scanned and not any(slot_of(p) in f.foes.values() for p in point.sites)):
+                        stop = candidate
+                        log(f"混合扫荡 · #{point.object_id} 出发时未确认清空，保留到站复核")
             path = task_paths.read_edge(key, edits[key]).points if key in edits else None
             if path is None and (planned := self.config.get("planned_paths", {}).get(key)):
                 path = [XYZ(*p) for p in planned]
@@ -3285,9 +3714,12 @@ class MixedSweep:
                 skipped.append(path)
                 continue
             if skipped and path:
-                path = task_paths.bypass_finished([*skipped, path], keep_through=True) or path
+                path = task_paths.bypass_finished(
+                    [*skipped, path], keep_through=True, cruise=generated
+                ) or path
             yield task_paths.Link(key, stop, path or [start, stop.point], None, True, True)
             skipped.clear()
+            generated = True
             start = stop.point
 
     def finish_chain(self, driver, goal, avoid):
@@ -3295,16 +3727,16 @@ class MixedSweep:
         if not spec or not (spec["after"] or spec["departures"]):
             return
         f = driver.wait(lambda v: v.mode == "play" and v.mount >= 0 and v.groups_ready)
-        if f.in_battle is not False:
+        if f.in_battle is not False and not driver.departing:
             return
         mover = Travel(driver, log, transit=True)
-        mover.departure = False
+        mover.sweep_leg = True
         if avoid:
             mover.zones = zones_for(f.world)
         f, _ = self.fly_links(mover, f, self.chain_links(spec["after"], f), None, avoid)
         for pad, steps in spec["departures"]:
             links = list(self.chain_links(steps, f))
-            if not links or f.in_battle is not False:
+            if not links or (f.in_battle is not False and not driver.departing):
                 continue
             f = driver.transfer(links[0].stop.point, f, pad)
             mover.departure = True
@@ -3348,35 +3780,63 @@ class MixedSweep:
             samples = [XYZ(start.x, start.y, start.z), *prefix, *(XYZ(p.x, p.y, p.z) for p in points[1:])]
             if len(samples) < 2:
                 return f, None
-            if mover.zones:
-                samples = safe_route.guide(samples, f.world, zones=mover.zones)
+            zones = mover.zones
+            if link.stop.kind == "野生宝箱":
+                import chests
+                zones = chests.approach_zones(link.stop.point) if avoid or link.stop.avoid else ()
+            if zones:
+                samples = safe_route.guide(samples, f.world, zones=zones)
             flight = safe_route.Flight(samples, mover.departure, edited=bool(edited))
+            automatic = (not edited and not prefix
+                         and (mover.auto_terrain or link.key in self.config.get("planned_paths", {})))
+            drawing = None
+            if (edited and not prefix
+                    and (guide := terrain_routes.drawing(f.world, points))):
+                drawing = points, guide
             if link.stop is primary:
                 mover.rejoin_route = joining
+                mover.zones = zones
+                mover.auto_terrain = automatic
+                mover.drawing = drawing
                 return f, flight
             if link.stop.key in self.attempted:
                 continue
-            self.attempted.add(link.stop.key)
             approach = Travel(mover.d, log, transit=True)
+            approach.sweep_leg = mover.sweep_leg
             stop = link.stop
             if stop.kind in ("奇波扫荡", "特殊奇波捕捉"):
                 stop = replace(stop, point=at_landing(stop.point, samples[-1]))
             approach.spot = stop.point
+            combat_stop = stop.kind == "奇波扫荡" and not boss_site(stop.point)
+            if combat_stop:
+                # Mixed stops use the same handoff as the main sweep. The
+                # rider cannot descend all the way to a ground spawn pin.
+                approach.combat_radius = OPENING_RANGE
+                if not spread_out(stop.point):
+                    approach.scan_station = StationScan(stop.point, local_only=link.planned)
+                    approach.next_station = primary.point if primary is not None else None
+            approach.drawing = drawing
+            approach.auto_terrain = automatic
             approach.rejoin_route = joining
             # An inserted stop can have different capture rules from its parent task.
             approach.keep_for_capture = link.stop.kind in ("奇波扫荡", "特殊奇波捕捉")
             settings = self.config.get("precision", {})
             approach.strict = settings.get(task_paths.tag(link.stop), settings.get(link.stop.kind, mover.strict))
             approach.strict_height = mover.strict_height
-            approach.departure, approach.zones = mover.departure, mover.zones
+            approach.departure, approach.zones = mover.departure, zones
             approach.battle_check = mover.battle_check
             approach.run(flight)
             mover.departure = False
-            f = mover.d.wait(lambda v: v.mode == "play" and v.mount >= 0)
-            if f.in_battle is False and not (
+            f = mover.d.wait(lambda v: v.mode == "play" and v.mount >= 0
+                             and (not combat_stop or v.in_battle is not None))
+            self.attempted.add(link.stop.key)
+            if approach.flown_past is True:
+                continue
+            if (f.in_battle is False or (combat_stop and f.in_battle is True)) and not (
                 link.stop.kind == "奇波扫荡" and getattr(mover.d, "capture_only", False)
                 and station_rare(link.stop.point, f)
             ):
+                mover.d.departing = False
                 f = self.insert(mover.d, f, stop, avoid or stop.avoid)
         return f, None
 
@@ -3401,12 +3861,12 @@ class MixedSweep:
                 if station_rare(station, f):
                     rare_objects.add(station.object_id)
                     yield Stop("特殊奇波捕捉", station, station.object_id, None, plan["avoid_boss"])
-        for area, form, groups in self.regular:
-            if area.world != f.world or area.object_id in rare_objects:
+        for row in self.regular:
+            if row[0].object_id in rare_objects:
                 continue
-            station = groups.at(located(area, f), form, f)
-            if not groups.policy.blocked(station) and site_count(station, f):
-                yield Stop("奇波扫荡", station, station.line, form, groups.policy.avoid)
+            stop = self.regular_stop(row, f)
+            if stop and site_count(stop.point, f):
+                yield stop
         for node in self.nodes.get(f.world, ()):
             if (f.world, node.id) not in self.scanned:
                 point = Spot(f.world, 0, node.name, "扫图", 0, node.x, node.y, node.z)
@@ -3503,7 +3963,7 @@ class MixedSweep:
             driver.pet = saved["pet"]
             driver.capture_only = saved["capture_only"]
             current = driver.wait(lambda v: v.mode == "play" and v.mount >= 0)
-            if stop.kind != "一键扫图":
+            if stop.kind != "一键扫图" and current.in_battle is False:
                 current = home_idle.checkpoint(driver, f"混合扫荡 · {stop.kind}结束") or current
             log("混合扫荡 · 继续原路线")
             return current
@@ -3533,6 +3993,43 @@ class MixedSweep:
         finally:
             mover.keys()
 
+    def verify_stop(self, driver, stop, frame):
+        """Rebind after flight and let the actor and group scans catch up to each other."""
+        row = self.by_line.get(stop.ident)
+        station = stop.point
+        scans = set()
+
+        def ready(f):
+            nonlocal station
+            if f.mode != "play" or f.mount < 0 or not f.groups_ready or not f.scanned:
+                return False
+            if row:
+                current = self.regular_stop(row, f)
+                if current is None:
+                    station = None
+                    return True
+                station = at_landing(current.point, stop.point)
+            count = site_count(station, f)
+            if live_member(station, f):
+                return bool(count)
+            if count == 0 and local_station(station, f):
+                return True
+            scans.add(f.seq)
+            return count == 0 and len(scans) >= 3 and f.refreshed_after(frame.seq)
+
+        if not ready(frame):
+            try:
+                frame = driver.wait(ready, after=frame.seq, timeout=2.4, timeout_error=SiteUnknown)
+            except SiteUnknown:
+                log(f"混合扫荡 · #{stop.point.object_id} 现场未确认目标，保留未清理状态")
+                return None
+        if station is None or not site_count(station, frame) or not live_member(station, frame):
+            log(f"混合扫荡 · #{stop.point.object_id} 到站复核未见可扫荡成员")
+            return None
+        if station.group_id != stop.point.group_id:
+            log(f"混合扫荡 · #{station.object_id} 按现场分组 #{station.group_id} 接敌")
+        return station, frame
+
     def encounter(self, driver, f, stop, travel, avoid):
         station = stop.point
         plan = rotation.load()
@@ -3554,13 +4051,18 @@ class MixedSweep:
                         keep_for_capture=driver.capture_only or bool(options),
                         combat_radius=OPENING_RANGE if combat_station else 0)
         f = driver.wait(lambda v: v.mode == "play" and v.groups_ready and v.scanned and v.mount >= 0)
-        if not site_count(station, f):
-            return
         if driver.capture_only:
-            if not station_rare(station, f):
+            if not site_count(station, f) or not station_rare(station, f):
                 return
-        elif not live_member(station, f):
-            return
+        else:
+            verified = self.verify_stop(driver, stop, f)
+            if not verified:
+                return
+            station, f = verified
+            if station != driver.spot:
+                driver.spot = station
+                if options:
+                    handler = Catcher(driver, options, log, completed=self.completed, monitor=True)
         mover = Travel(driver, log, transit=True)
         try:
             with (handler or nullcontext()) as catcher:
@@ -3580,12 +4082,17 @@ class MixedSweep:
                     if f.mount != 0 or not site_count(station, f):
                         return
                     eligible(f, station)
-                    fight_site(driver, plan, catcher)
+                    progress = RotationProgress()
+                    departure = DepartureBattle(driver, battle, progress)
+                    departure.observe(f)
+                    cleared = fight_site(driver, plan, catcher, progress=progress)
             if driver.capture_only:
                 capture_station(driver, station, self.cards, self.completed, avoid_boss=avoid)
                 return
             f = driver.wait(lambda v: v.mode == "play" and v.mount >= 0)
-            if f.in_battle and not f.mounted:
+            if cleared and (not boss_site(station) or departure.needs_check(f)):
+                leave_cleared_station(driver, f, departure)
+            elif f.in_battle and not f.mounted:
                 battle(f)
         finally:
             mover.keys()
@@ -3808,7 +4315,11 @@ if __name__ == "__main__":
     background.enabled = "--background" in sys.argv
     ctypes.windll.user32.SetProcessDpiAwarenessContext(-4)
     try:
-        if "--idle-pause" in sys.argv or "--idle-home" in sys.argv:
+        if "--tricks" in sys.argv:
+            import trick_run
+
+            trick_run.run(Driver(None), log)
+        elif "--idle-pause" in sys.argv or "--idle-home" in sys.argv:
             from home_idle import run
 
             run(Driver(None), "--idle-home" in sys.argv, log)

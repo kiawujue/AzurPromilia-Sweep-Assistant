@@ -10,7 +10,8 @@ from PySide6.QtWidgets import QComboBox
 
 
 HOME_PAGE = 5
-LOG_PAGE = 6
+TRICK_PAGE = 6
+LOG_PAGE = 7
 
 
 class ComboBox(QComboBox):

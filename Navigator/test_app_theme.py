@@ -460,14 +460,18 @@ class WindowTests(TestCase):
         self.assertEqual({key[:3] for key in t.path_edits}, {"101"})
         t.save()
 
-    def test_home_before_log(self):
+    def test_tricks_between_home_and_log(self):
         self.assertEqual(self.u.pages.button(5).text(), "家园中枢")
-        self.assertEqual(self.u.pages.button(6).text(), "运行日志")
+        self.assertEqual(self.u.pages.button(6).text(), "奇波特技")
+        self.assertEqual(self.u.pages.button(7).text(), "运行日志")
         self.u.switch_page(5)
         self.assertTrue(self.u.stack.currentWidget().isAncestorOf(self.u.home_page))
+        self.u.switch_page(6)
+        self.assertTrue(self.u.stack.currentWidget().isAncestorOf(self.u.trick_page))
+        self.assertFalse(self.u.trick_page.start.isEnabled())
 
     def test_script_start_opens_log_and_keeps_owner_available(self):
-        for owner in (0, 1, 2, 4):
+        for owner in (0, 1, 2, 4, 6):
             self.u.switch_page(0)
             self.u.begin_run(owner, "测试")
             self.assertEqual(self.u.stack.currentIndex(), app.LOG_PAGE)

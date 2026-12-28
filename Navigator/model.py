@@ -163,10 +163,13 @@ class Frame:
     group_start: int | None = None
     walk_enabled: bool | None = None
     mount_floor: bool | None = None
+    mount_feet: tuple[float, float, float] | None = None
+    tracking_feet: bool = False
     # Native HUD evidence is display-only, independent of route and capture state.
     markers: dict[int, tuple[int, int, int] | None] = field(default_factory=dict)
     inactive_groups: set[int] = field(default_factory=set)
     swimming: bool | None = None
+    airpath: str = ""  # Reader capability / response to this worker's numeric query.
 
     def refreshed_after(self, previous):
         """All slices must be newer than the action being checked."""
@@ -575,6 +578,8 @@ def parse(text):
         tag, *v = row.split("\t")
         if tag == "PREVIEWERR" and v:
             f.preview_error = v[0]
+        elif tag == "AIRPATH" and len(v) == 1:
+            f.airpath = v[0]
         elif tag == "M":
             f.scene, f.selected, d = map(int, v)
             f.detail = bool(d)
@@ -610,6 +615,14 @@ def parse(text):
             f.grounded = v[0] == "1"
         elif tag == "MOUNT_FLOOR" and v in (["0"], ["1"]):
             f.mount_floor = v[0] == "1"
+        elif tag == "MOUNT_FEET" and len(v) == 3:
+            try:
+                x, y, z = map(float, v)
+            except ValueError:
+                continue
+            if (all(map(isfinite, (x,y,z))) and (x-f.x)**2 + (z-f.z)**2 <= 16
+                    and -8 <= y-f.y <= 1):
+                f.mount_feet = x,y,z
         elif tag == "RIDE" and len(v) in (2, 3):
             try:
                 speed, duration = map(float, v[:2])
@@ -789,11 +802,24 @@ def read():
     return read_snapshot()[1]
 
 
+# AzurLua may lock, truncate or replace this file during a status update.
+# Never retry an actual process mismatch or a reported Lua session failure.
+STATUS_READ_ERRORS = (PermissionError, FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError)
+
+
 def game_pid():
     selected = os.environ.get("KIBO_GAME_PID")
     if not selected:
         raise ValueError("进入大世界后，请点击「连接游戏」")
-    status = json.loads((ROOT / "status.json").read_text("utf-8-sig"))
+    path = ROOT / "status.json"
+    for attempt in range(4):
+        try:
+            status = json.loads(path.read_text("utf-8-sig"))
+            break
+        except STATUS_READ_ERRORS:
+            if attempt == 3:
+                raise
+            time.sleep(0.01 * (2 ** attempt))
     pid = str(status.get("pid", "")) if isinstance(status, dict) else ""
     if not pid.isdecimal() or int(pid) <= 0:
         raise ValueError("等待 AzurLua 发布进程状态")

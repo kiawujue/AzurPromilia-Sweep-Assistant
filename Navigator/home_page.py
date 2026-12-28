@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
     QCheckBox,
+    QDoubleSpinBox,
     QFrame,
     QHBoxLayout,
     QHeaderView,
@@ -184,14 +185,21 @@ def production_order(cfg, inventory):
         yield next(ranked) if furnace(p) else p
 
 
-def uses_stock_trigger(pid):
+def requires_max_button(pid):
     return furnace(pid) or PRODUCT_GROUP[pid] == "共鸣" or pid == mill.SALT
 
 
-def trigger(cfg, pid):
-    if uses_stock_trigger(pid):
-        return cfg.get("below", {}).get(str(pid), 0)
-    return cfg["thresholds"].get(str(pid), 1)
+def stock_limit(cfg, pid):
+    if pid in mill.BASE:
+        return mill.stock_limit(cfg, mill.BASE[pid])
+    owner = cfg.get("dish_targets", {}).get(str(cook.BASE.get(pid)), pid)
+    return cfg.get("below", {}).get(str(owner), 0)
+
+
+def product_stock(cfg, inventory, pid):
+    variants = mill.VARIANTS[mill.BASE[pid]] if pid in mill.BASE else cook.targets(pid, cfg)
+    return sum(inventory.total[PRODUCTS[p][1]] + inventory.in_progress[PRODUCTS[p][1]]
+               for p in variants)
 
 
 def defaults():
@@ -291,6 +299,7 @@ def dispatch(
         for no in nums:
             free[no] = inventory.free_slots(no)
     result = {}
+    planned = {}
     for pid in (
         p
         for owner in production_order(cfg, inventory)
@@ -313,16 +322,11 @@ def dispatch(
             if not cap:
                 result[pid] = "已达 90% 停做线"
                 continue
-        if uses_stock_trigger(pid):
-            below = trigger(cfg, pid)
-            if below:
-                missing = (
-                    below - inventory.total[prod[1]] - inventory.in_progress[prod[1]]
-                )
-                if missing < output:
-                    result[pid] = f"库存未低于 {below:,}"
-                    continue
-                cap = min(cap, missing // output)
+        below = stock_limit(cfg, pid)
+        family = cook.BASE.get(pid, pid)
+        if below and product_stock(cfg, inventory, pid) + planned.get(family, 0) >= below:
+            result[pid] = f"库存未低于 {below:,}"
+            continue
         if pid in cook.BASE:
             grades = cook.selected_mix(pid, cfg, available)
             if mixes is not None:
@@ -400,9 +404,7 @@ def dispatch(
             cap,
             *(spendable(available, gates, k, v) // v for k, v in costs.items()),
         )
-        if count * output < (
-            1 if uses_stock_trigger(pid) else cook.start_count(pid, cfg)
-        ):
+        if count * output < cook.start_count(pid, cfg):
             result[pid] = "材料不足"
             continue
         stations = station_groups(inventory, tiers)
@@ -427,6 +429,7 @@ def dispatch(
                     count * options[selected],
                 )
         free[target] -= 1
+        planned[family] = planned.get(family, 0) + count * output
         for name, num in costs.items():
             available[name] -= count * num
     if remaining_stock is not None:
@@ -615,14 +618,10 @@ class HomePage(QWidget):
         self.cfg["below"] = {
             str(p): below[str(p)]
             for p in PRODUCTS
-            if uses_stock_trigger(p)
-            and isinstance(below, dict)
+            if isinstance(below, dict)
             and type(below.get(str(p))) is int
-            and 0 < below[str(p)] <= 999999999
+            and 0 <= below[str(p)] <= 999999999
         }
-        for p in PRODUCTS:
-            if uses_stock_trigger(p):
-                self.cfg["thresholds"].pop(str(p), None)
         self.cfg.pop("ranking", None)
         self.cfg.pop("sweep", None)
         self.cfg.pop("daily", None)
@@ -744,7 +743,7 @@ class HomePage(QWidget):
         self.title = label("", "sub")
         title.addWidget(self.title)
         title.addStretch()
-        self.source = label("示例库存 · 非实时", "muted")
+        self.source = label("12 月 25 日快照 · 非实时", "muted")
         title.addWidget(self.source)
         self.refresh = QPushButton(icon("refresh"), "复核库存与空位")
         self.refresh.setToolTip(
@@ -760,7 +759,7 @@ class HomePage(QWidget):
         self.search.setPlaceholderText("搜索制品或材料")
         self.search.textChanged.connect(self.fill)
         tools.addWidget(self.search, 1)
-        self.mill_start_label = label("起做", "strong")
+        self.mill_start_label = label("统一起做", "strong")
         self.mill_start = StartAmount()
         self.mill_start.setAccessibleName("磨坊全局起做")
         self.mill_start.setRange(1, mill.MAX_BATCH)
@@ -770,11 +769,61 @@ class HomePage(QWidget):
         self.mill_start.setKeyboardTracking(False)
         self.mill_start.setValue(mill.minimum(self.cfg))
         self.mill_start.setToolTip(
-            "各品质分别判断起做份数。普通金麦先扣除保留量，再判断是否起做。"
+            "修改后统一设置全部加工品的起做份数。可在表格逐项调整。"
         )
         self.mill_start.valueChanged.connect(self.change_mill_start)
         tools.addWidget(self.mill_start_label)
         tools.addWidget(self.mill_start)
+        self.mill_below_label = label("低于起做", "strong")
+        self.mill_below = Field()
+        self.mill_below.setAccessibleName("磨坊全局低于起做")
+        self.mill_below.setRange(0, 999999999)
+        self.mill_below.setSpecialValueText("不限")
+        self.mill_below.setButtonSymbols(QSpinBox.NoButtons)
+        self.mill_below.setAlignment(Qt.AlignCenter)
+        self.mill_below.setFixedWidth(88)
+        self.mill_below.setKeyboardTracking(False)
+        self.mill_below.setValue(self.cfg["mill_below"])
+        self.mill_below.setToolTip("修改后统一设置全部加工品的库存条件。可在表格逐项调整，0 表示不限。")
+        self.mill_below.valueChanged.connect(self.change_mill_below)
+        tools.addWidget(self.mill_below_label)
+        tools.addWidget(self.mill_below)
+        self.farm_hours_label = label("目标时长", "strong")
+        self.farm_hours = QDoubleSpinBox()
+        self.farm_hours.setAccessibleName("耕作小屋目标耕种时长")
+        self.farm_hours.setRange(0, farm.MAX_HOURS)
+        self.farm_hours.setDecimals(1)
+        self.farm_hours.setSingleStep(0.5)
+        self.farm_hours.setSuffix(" 小时")
+        self.farm_hours.setSpecialValueText("自动")
+        self.farm_hours.setKeyboardTracking(False)
+        self.farm_hours.setFixedWidth(116)
+        self.farm_hours.setValue(self.cfg["farm"]["hours"])
+        self.farm_hours.setToolTip(
+            "填 0 按田数自动分批。设定时长后，含返种的预计余量低于目标一半时补到目标。"
+            "派派和红茄始终全部存入，可能超过目标。")
+        self.farm_hours.valueChanged.connect(self.change_farm_hours)
+        tools.addWidget(self.farm_hours_label)
+        tools.addWidget(self.farm_hours)
+        self.farm_below_label = label("补种触发线", "strong")
+        self.farm_below = StartAmount()
+        self.farm_below.setAccessibleName("耕作小屋补种门槛")
+        self.farm_below.setRange(0, farm.MAX_BELOW)
+        self.farm_below.setSpecialValueText("自动 · 半批")
+        self.farm_below.setSuffix(" 粒")
+        self.farm_below.setFixedWidth(132)
+        self.farm_below.setAlignment(Qt.AlignCenter)
+        self.farm_below.setButtonSymbols(QSpinBox.NoButtons)
+        self.farm_below.setKeyboardTracking(False)
+        self.farm_below.setValue(self.cfg["farm"]["below"])
+        self.farm_below.setToolTip(
+            "填 0 时，剩余不足半批才补量。每批默认按可用田数分配，正数为触发粒数，超过田数时也作为每批粒数。"
+            "设定时长后改按剩余时长触发。"
+        )
+        self.farm_below.valueChanged.connect(self.change_farm_below)
+        tools.addWidget(self.farm_below_label)
+        tools.addWidget(self.farm_below)
+        self.farm_below.setEnabled(not self.farm_hours.value())
         self.only = check(tools, "仅已选", False, self.fill)
         self.all_groups = check(tools, "跨类查看", False, self.fill)
         self.all_groups.setToolTip("显示所有分类已勾选的制品，统一调整优先顺序")
@@ -993,6 +1042,10 @@ class HomePage(QWidget):
         self.all_groups.setVisible(not special and group not in ("磨坊", "奇波餐桌"))
         self.mill_start_label.setVisible(group == "磨坊")
         self.mill_start.setVisible(group == "磨坊")
+        self.mill_below_label.setVisible(group == "磨坊")
+        self.mill_below.setVisible(group == "磨坊")
+        for widget in (self.farm_below_label, self.farm_below, self.farm_hours_label, self.farm_hours):
+            widget.setVisible(group == "耕作小屋")
         if group == "耕作小屋":
             self.farm_banner()
         self.fill()
@@ -1012,7 +1065,7 @@ class HomePage(QWidget):
             self.rotation.totals,
         )
         return sorted(
-            rows, key=lambda row: farm.crop_order(row[0], self.sowing.projected)
+            rows, key=lambda row: (row[0] not in farm.DEFAULT_CROPS, farm.crop_order(row[0], self.sowing.supply))
         )
 
     def farm_banner(self):
@@ -1043,43 +1096,26 @@ class HomePage(QWidget):
     def update_farm_banner(self):
         slots = self.inventory.seed_slots
         used = len(slots or {})
-        added = sum(s.new_slot for s in self.seed_rows)
-        qty = sum(s.quantity for s in self.seed_rows)
-        self.box_summary.setText(
-            f"已用 {used} / {farm.CAPACITY} 格" if slots is not None else "小屋未同步"
-        )
-        self.box_plan.setText(
-            f"本轮补 {qty:,} 粒  ·  新占 {added} 格"
-            if qty
-            else "本轮无需补种"
-            if slots is not None
-            else "等待复核"
-        )
-        self.box_after.setText(
-            f"补后剩 {farm.CAPACITY - used - added} 格"
-            if slots is not None
-            else "共 12 格"
-        )
-        occupied = [
-            f"{farm.crop(n)} × {q:,}" if n != "?" else "作物未识别"
-            for n, _, q in (slots or {}).values()
-        ]
-        planned = [farm.crop(s.name) for s in self.seed_rows if s.new_slot]
-        for i, segment in enumerate(self.slot_bar):
-            if slots is None:
-                color, hint = "#dce5ef", "等待同步"
-            elif i < used:
-                color, hint = "#3776d5", "已占用  " + occupied[i]
-            elif i < used + added:
-                color, hint = "#22b58d", "预计新增  " + planned[i - used]
-            else:
-                color, hint = "#dce5ef", "补种后空闲"
+        plan = self.sowing
+        self.box_summary.setText(f"已用 {used} / {farm.CAPACITY} 格" if slots is not None else "小屋未同步")
+        self.box_plan.setText(f"可耕种约 {plan.hours:.1f} 小时" if slots is not None else "等待读取")
+        self.box_after.setText(f"调后约 {plan.after_hours:.1f} 小时" if slots is not None else "")
+        for widget in (self.box_plan, self.box_after):
+            widget.setToolTip("按全部田地持续播种估算，含预计返种。右侧可对照不返种时长。")
+        for i, segment in enumerate(self.slot_bar, 1):
+            slot = (slots or {}).get(i)
+            taking = any(s.slot == i for s in self.seed_rows)
+            color = "#dce5ef"
+            hint = "空闲" if slots is not None else "等待同步"
+            if slot:
+                color = "#cc762b" if taking else "#3776d5"
+                hint = f"第 {i} 格 · {slot[0]} × {slot[2]:,}" + (" · 将撤回" if taking else "")
             segment.setStyleSheet(f"background:{color};border-radius:3px;")
             segment.setToolTip(hint)
 
     def farm_result(self, row, amount, slots, note):
         cell = self.table.item(row, 4)
-        cell.setText(f"+{amount:,}" if amount else "—")
+        cell.setText(f"{amount:+,}" if amount else "调序" if note == "撤回重排" else "—")
         plant = self.plants[row]
         supply = self.sowing.supply.get(plant)
         status = self.table.item(row, 6)
@@ -1087,7 +1123,7 @@ class HomePage(QWidget):
         if supply:
             status.setToolTip(
                 supply.explain(plant)
-                + f"\n含田间和小屋预计产出可供 {self.sowing.projected[plant].display}"
+                + f"\n加上在田作物预计可供 {self.sowing.projected[plant].display}"
             )
         spec = farm.growth(self.inventory, plant)
         time_cell = self.table.item(row, 7)
@@ -1097,7 +1133,10 @@ class HomePage(QWidget):
             time_cell.setToolTip(
                 f"预计每株 {spec.yield_per_seed:g} 个 · 普通种子升星估计 {spec.upgrade:.0%}"
             )
-        cell.setToolTip(f"{note} · 预计新增 {slots} 格" if amount else note)
+        transfers = [f"{s.name}  {s.quantity:+,}" for s in self.seed_rows if s.quantity and farm.crop(s.name) == plant]
+        if slots:
+            note += f" · 存入 {slots} 格"
+        cell.setToolTip("\n".join([note, *transfers]))
         for item in (cell, status):
             item.setForeground(QColor("#087c65" if amount else "#617895"))
             font = item.font()
@@ -1112,7 +1151,7 @@ class HomePage(QWidget):
                 "作物",
                 "种子",
                 "小屋内",
-                "本轮补",
+                "净调整",
                 "今日放入",
                 "原料可供",
                 "成熟时间",
@@ -1127,7 +1166,7 @@ class HomePage(QWidget):
             "今天由脚本确认放入的种子总数，每天清零。"
         )
         self.table.horizontalHeaderItem(6).setToolTip(
-            "每道已选料理各做一份算一轮。悬停查看作物折算、已有加工品和每轮消耗。"
+            "暖洋洋炖菜和金麦腿扒千层各一份算一轮。悬停查看已有、待磨及每轮用量。"
         )
         self.table.horizontalHeaderItem(7).setToolTip(
             "单株预计成熟时间。悬停查看预计产量和升星概率。"
@@ -1154,7 +1193,12 @@ class HomePage(QWidget):
             item.setCheckState(
                 Qt.Checked if plant in settings["selected"] else Qt.Unchecked
             )
-            item.setToolTip("允许补种" + plant)
+            if plant not in farm.DEFAULT_CROPS:
+                item.setFlags(item.flags() & ~Qt.ItemIsEnabled)
+                item.setToolTip("两道料理未使用，保留原有种子")
+            else:
+                item.setToolTip("勾选后全量放入，已存种子不会撤回" if plant in farm.PRIORITY
+                                else "允许自动放入、撤回和重新排列" + plant)
             self.farm_result(row, amount, slots, note)
             daily = self.table.item(row, 5)
             daily.setFlags(daily.flags() & ~Qt.ItemIsEditable)
@@ -1162,91 +1206,48 @@ class HomePage(QWidget):
                 f"脚本今日放入{plant}种子 {self.rotation.totals[plant]:,} 粒"
             )
         self.update_farm_banner()
-        self.legend.setText("勾选允许种植的作物 · 悬停查看每轮用量、预计产量和补种原因")
+        self.legend.setText("勾选允许自动调仓的作物 · 橙色格将撤回 · 悬停查看用量与调整明细")
 
     def farm_detail(self):
-        self.side_title.setText("本轮补种计划")
-        if self.rotation.error:
-            self.paragraph(self.rotation.error, "tag")
-        slots = self.inventory.seed_slots
-        if slots is None:
-            self.paragraph(
-                "点击「复核库存与空位」同步小屋。未读到格子时，运行中会进小屋核对。",
-                "muted",
-            )
-        else:
-            if any(n == "?" for n, _, _ in slots.values()):
-                self.paragraph("未识别的格子按已占用处理。", "tag")
-            steps = [s for s in self.seed_rows if s.quantity]
-            if steps:
-                estimates = {}
-                for seed in steps:
-                    plant = farm.crop(seed.name)
-                    spec = farm.growth(
-                        self.inventory, plant, farm.stars(seed.name) or 1
-                    )
-                    count, amount = estimates.get(plant, (0, 0))
-                    estimates[plant] = (
-                        count + seed.quantity,
-                        amount + seed.quantity * spec.yield_per_seed,
-                    )
-                self.paragraph(
-                    "\n".join(
-                        f"{plant}  {count:,} 粒  →  约 {amount:,.0f} 个"
-                        for plant, (count, amount) in estimates.items()
-                    ),
-                    "dishOdds",
-                )
-            elif not self.cfg["farm"]["selected"]:
-                self.paragraph("勾选左侧作物后可预览计划。", "muted")
-            elif len(slots) == farm.CAPACITY:
-                self.paragraph("小屋已满，腾出空格后再补。", "muted")
-            else:
-                self.paragraph("暂无可补的种子，具体原因见表格。", "muted")
-        self.paragraph(
-            f"脚本今日放入 {sum(self.rotation.totals.values()):,} 粒", "strong"
-        )
-        self.paragraph(
-            "只统计脚本确认放入的种子。手动放入、消耗、取回和自动返种均不计。", "muted"
-        )
+        self.side_title.setText("耕种时长与队列")
         plan = self.sowing
         inv = self.inventory
-        reserve = mill.wheat_reserve(self.cfg)
-        if reserve and "金麦" in self.cfg["farm"]["selected"]:
+        if self.rotation.error:
+            self.paragraph(self.rotation.error, "tag")
+        if plan.warning:
+            self.paragraph(plan.warning, "tag")
+        if inv.seed_slots is not None:
+            goal = self.farm_hours.value()
+            self.paragraph("预计耕种时长", "strong")
+            if goal:
+                self.paragraph(f"目标 {goal:g} 小时，余量低于 {goal/2:g} 小时再补种。", "hint")
+                if plan.after_hours < goal / 2 and not plan.warning:
+                    self.paragraph("现有种子或槽位不足，暂时达不到补种线。", "tag")
             self.paragraph(
-                f"普通金麦  {inv.bag[mill.WHEAT]:,} / {reserve:,} 个", "strong"
-            )
-            if not plan.wheat_gap:
-                reason = "已达到保留量，按料理需求排种。"
-            elif plan.wheat_blocked:
-                reason = (
-                    "待红茄和派派种子用完后，再额外补种金麦。"
-                    if slots is not None
-                    else "等待同步小屋种子。"
-                )
-            elif plan.wheat_extra:
-                reason = (
-                    f"还缺 {plan.wheat_gap:,} 个，本轮额外补 {plan.wheat_extra:,} 粒。"
-                )
-            else:
-                reason = (
-                    f"还缺 {plan.wheat_gap:,} 个，已考虑在田作物、小屋种子和可用空位。"
-                )
-            self.paragraph(reason, "hint")
-        self.paragraph("排种依据", "strong")
-        fields = f"{inv.fields} 块田" if inv.fields is not None else "按 48 块田估算"
-        self.paragraph(
-            f"{fields} · 按 {farm.HORIZON_HOURS} 小时排种 · 常规补种最多 {farm.ORDINARY_KINDS} 种 · 为返种留 {farm.RETURN_SLOTS} 格。",
-            "hint",
-        )
-        self.paragraph(
-            "每种勾选的料理各做一份算一轮。计入现有材料、田间作物和小屋种子后，优先补可供轮数最少的作物。同轮数优先红茄、派派。",
-            "hint",
-        )
-        self.paragraph(
-            "成熟时间与产量按基础配置和家园科技估算。升星与额外收成有随机性，实际收获后重新计算。",
-            "muted",
-        )
+                f"当前    {plan.base_hours:.1f} 小时    含返种约 {plan.hours:.1f} 小时\n"
+                f"调后    {plan.after_base:.1f} 小时    含返种约 {plan.after_hours:.1f} 小时", "dishOdds")
+            fields = inv.fields if inv.fields is not None else 48
+            self.paragraph(
+                f"按 {fields} 块田连续播种折算。在田作物仅计后续返种，未计已种作物剩余生长时间。"
+                "同星返种、升星返种均按概率估算，实际时长还受空格和收获速度影响。", "muted")
+            self.paragraph("调后顺序（已勾选作物）", "strong")
+            self.paragraph("\n".join(
+                f"{i:02d}    {name.removesuffix('种子')}    × {q:,}"
+                for i, (name, q) in enumerate(plan.target, 1)
+            ) or "没有可安排的种子。", "dishOdds")
+            if farm.priority_conflict(plan.target) and any(s.quantity for s in plan.rows):
+                self.paragraph("本次调仓会关闭游戏内的“优先播种高星种子”，避免其他作物插队。", "hint")
+            takes = [s for s in plan.rows if s.slot]
+            if takes:
+                self.paragraph(f"先撤回 {len(takes)} 格，再按顺序存入。未勾选的作物不撤回。", "hint")
+            elif not any(s.quantity for s in plan.rows):
+                self.paragraph("当前无需调整。", "muted")
+        self.paragraph("按配方补缺", "strong")
+        self.paragraph("暖洋洋炖菜、金麦腿扒千层各做一份算一轮。加工品加上待磨原料折算份数，糖心包菜直接计数。可供轮数少的先种，同作物优先高星。", "hint")
+        self.paragraph("勾选的派派、红茄各品质全部存入，已有的不撤回。两种作物的时长计入目标，超出也保留。", "hint")
+        self.paragraph(f"自动模式按田数分批。普通补种预留 {farm.RETURN_SLOTS} 格接收返种，两次进小屋至少间隔 {farm.RETRY_MINUTES} 分钟。", "muted")
+        self.paragraph(f"脚本今日放入 {sum(self.rotation.totals.values()):,} 粒", "strong")
+        self.paragraph("含撤回后重新存入的种子，不含手动存入和自动返种。", "muted")
 
     def building(self, no, enabled):
         if no == 0:
@@ -1393,13 +1394,10 @@ class HomePage(QWidget):
                     "料理" if self.group == "烹饪" and not across else "制品",
                     "库存",
                     "可制作",
-                    "触发条件"
-                    if across
-                    else "低于起做"
-                    if self.group in ("共鸣", "元素石炉")
-                    else "起做",
+                    "起做",
+                    "低于起做",
                 ],
-                [52, 86, 0, 84, 80, 88],
+                [46, 76, 0, 70, 65, 64, 82],
             )
             header = self.table.horizontalHeader()
             header.setSortIndicator(
@@ -1416,7 +1414,10 @@ class HomePage(QWidget):
                 "按背包与待收材料合计估算，不受单格上限和空位限制。"
             )
             self.table.horizontalHeaderItem(5).setToolTip(
-                "共鸣和元素石炉按成品库存低于设定值触发。其他建筑按单格能做的数量触发。"
+                "扣除材料保留量后，单格可做数量至少达到此数才开工。"
+            )
+            self.table.horizontalHeaderItem(6).setToolTip(
+                "成品库存（含待收和在制）必须低于此数。0 表示不限。两个条件同时满足才开工。"
             )
             self.table.fit()
             for pid in self.ids:
@@ -1430,11 +1431,12 @@ class HomePage(QWidget):
                         self.dish_stock(pid),
                         "—" if maximum is None else str(maximum),
                         "",
+                        "",
                     ],
                     pid,
                 )
             self.legend.setText(
-                "共鸣和元素石炉按成品库存从少到多排产 · 库存含待收 · 材料只用背包"
+                "元素石炉按成品库存从少到多排产 · 库存含待收 · 材料只用背包"
                 if self.group == "元素石炉"
                 else "可制作含待收材料 · 开工只用背包 · Ctrl + 滚轮缩放 · 同类内排序"
             )
@@ -1582,20 +1584,18 @@ class HomePage(QWidget):
         self.title.setText("磨坊 · 动态调度")
         self.only.setEnabled(True)
         self.columns(
-            ["加工", "顺位", "加工品", "成品库存", "可制作", "优先原料"],
-            [46, 42, 0, 85, 75, 92],
+            ["加工", "顺位", "加工品", "成品库存", "可加工", "起做", "低于起做"],
+            [46, 42, 0, 85, 75, 64, 82],
         )
         self.table.fit()
         mills = self.inventory.buildings.get("磨坊", [])
         self.mill_slots = sum(self.inventory.free_slots(n) for n in mills)
-        available = self.mill_cycle.stock(self.remaining)
-        stock = mill.available_stock(self.cfg, available, self.inventory)
-        total = self.inventory.total.copy()
-        total[mill.WHEAT] = max(0, total[mill.WHEAT] - mill.wheat_reserve(self.cfg))
+        available = self.remaining
+        stock = mill.available_stock(self.cfg, available, self.inventory, project=False)
         self.mill_orders = (
             []
             if self.paused or not group_enabled(self.cfg, "磨坊")
-            else mill.plan(self.cfg, available, self.mill_slots, self.inventory)
+            else self.mill_cycle.plan(self.cfg, available, self.mill_slots, self.inventory)
         )
         self.mill_batches = {base: mill.batches(base, stock) for base in mill.VARIANTS}
         order = sorted(mill.VARIANTS, key=lambda b: self.mill_batches[b][0].priority)
@@ -1603,7 +1603,7 @@ class HomePage(QWidget):
             b
             for b in order
             if b in self.cfg["mill"]
-            and self.mill_batches[b][0].count >= mill.minimum(self.cfg)
+            and self.mill_batches[b][0].count >= mill.minimum(self.cfg, b)
         ]
         term = self.search.text().strip()
         for base in order:
@@ -1628,21 +1628,31 @@ class HomePage(QWidget):
                     str(enabled.index(base) + 1) if base in enabled else "—",
                     PRODUCTS[base][1],
                     stock,
-                    str(sum(total[b.raw] // b.cost for b in batches)),
-                    f"低于 {mill.salt_limit(self.cfg)}"
-                    if base == mill.SALT and mill.salt_limit(self.cfg)
-                    else first.grade
-                    if first.count >= mill.minimum(self.cfg)
-                    else "—",
+                    str(first.amount // first.cost),
+                    "", "",
                 ],
                 base,
             )
         self.legend.setText(
-            "按可做份数从多到少加工 · 选中金麦面粉可设普通金麦门槛 · 盐可设低于起做"
+            "优先加工可做份数最多的原料 · 起做按单品质判断 · 库存合计各品质、待收和在制"
         )
+
+    def change_farm_hours(self, value):
+        self.cfg["farm"]["hours"] = value
+        self.farm_below.setEnabled(not value)
+        self.changed()
+        if self.group == "耕作小屋":
+            self.fill()
+
+    def change_farm_below(self, value):
+        self.cfg["farm"]["below"] = value
+        self.changed()
+        if self.group == "耕作小屋":
+            self.fill()
 
     def change_mill_start(self, value):
         self.cfg["mill_start"] = value
+        self.cfg["mill_starts"].clear()
         self.changed()
         self.fill()
 
@@ -1651,18 +1661,17 @@ class HomePage(QWidget):
         self.changed()
         self.fill()
 
-    def change_salt_limit(self, value):
-        if value:
-            self.cfg["below"][str(mill.SALT)] = value
-        else:
-            self.cfg["below"].pop(str(mill.SALT), None)
+    def change_mill_below(self, value):
+        self.cfg["mill_below"] = value
+        for base in mill.VARIANTS:
+            self.cfg["below"].pop(str(base), None)
         self.changed()
         self.fill()
 
     def mill_detail(self):
         self.side_title.setText("磨坊排程")
         self.paragraph(
-            f"同一品质可做至少 {mill.minimum(self.cfg)} 份才开一格，每格最多 {mill.MAX_BATCH} 份。每开一格重新判断。",
+            f"同一品质可做至少 {mill.minimum(self.cfg, self.pid)} 份，且成品库存低于设定值才开一格。每格最多 {mill.MAX_BATCH} 份。",
             "muted",
         )
         if self.pid == mill.WHEAT_FLOUR:
@@ -1685,27 +1694,17 @@ class HomePage(QWidget):
                 f"背包 {bag:,} 个 · 留用 {min(bag, reserve):,} 个 · 可磨 {max(0, bag - reserve) // mill.WHEAT_COST:,} 份",
                 "blue",
             )
-        if self.pid == mill.SALT:
-            row = line(self.detail)
-            row.addWidget(label("盐 · 低于起做", "strong"))
-            self.salt_field = Field()
-            self.salt_field.setAccessibleName("盐低于起做")
-            self.salt_field.setRange(0, 999999999)
-            self.salt_field.setSpecialValueText("不限")
-            self.salt_field.setKeyboardTracking(False)
-            self.salt_field.setValue(mill.salt_limit(self.cfg))
-            self.salt_field.valueChanged.connect(self.change_salt_limit)
-            row.addWidget(self.salt_field)
-            total = self.inventory.total["盐"]
-            queued = self.inventory.in_progress["盐"]
+        if self.pid is not None:
+            names = [PRODUCTS[p][1] for p in mill.VARIANTS[self.pid]]
+            total = sum(self.inventory.total[n] for n in names)
+            queued = sum(self.inventory.in_progress[n] for n in names)
             self.paragraph(
-                f"背包和待收 {total:,} 份，排队及在磨 {queued:,} 份。只补到设定值，填 0 不限。",
+                f"背包和待收 {total:,} 份，排队及在磨 {queued:,} 份。低于设定值按 MAX 开一格，填 0 不限。",
                 "muted",
             )
-            if mill.salt_limit(self.cfg) and total + queued >= mill.salt_limit(
-                self.cfg
-            ):
-                self.paragraph("盐已达门槛，暂停新增加工。", "blue")
+            limit = mill.stock_limit(self.cfg, self.pid)
+            if limit and total + queued >= limit:
+                self.paragraph("已达库存门槛，暂停新增加工。", "blue")
         if self.mill_cycle.note:
             self.paragraph(self.mill_cycle.note, "strong")
         self.station_panel([14])
@@ -1731,7 +1730,7 @@ class HomePage(QWidget):
             row.addWidget(label(self.inventory.text(b.raw), "muted"))
             row.addWidget(label(f"→ {b.count} 份", "blue"))
         self.paragraph(
-            "每排一格就扣除预占原料，重新比较各品质。份数相同时，原料剩余较多的优先。",
+            "按单个品质能磨的总份数排序，每开一格就重新比较最新库存。新收获的原料也能优先磨。",
             "muted",
         )
 
@@ -1825,41 +1824,36 @@ class HomePage(QWidget):
                 )
             else:
                 self.field(i, 1, pid, self.ranks.get(pid, 0), len(PRODUCTS))
-            self.field(
-                i,
-                5,
-                pid,
-                trigger(self.cfg, pid),
-                999999999 if uses_stock_trigger(pid) else PRODUCT_STATS[pid][0],
-            )
+        if pid:
+            start = mill.minimum(self.cfg, pid) if pid in mill.BASE else cook.start_count(pid, self.cfg)
+            self.field(i, 5, pid, start, PRODUCT_STATS[pid][0])
+            self.field(i, 6, pid, stock_limit(self.cfg, pid), 999999999)
 
     def field(self, row, col, pid, value, maximum):
         host = QWidget()
         box = QVBoxLayout(host)
         box.setContentsMargins(6, 0, 6, 0)
-        spin = StartAmount() if col == 5 and not uses_stock_trigger(pid) else Field()
+        spin = StartAmount() if col == 5 else Field()
         spin.setAlignment(Qt.AlignCenter)
         spin.setButtonSymbols(QSpinBox.NoButtons)
         spin.setKeyboardTracking(False)
-        low = col == 5 and uses_stock_trigger(pid)
+        low = col == 6
         spin.setRange(0 if col == 1 or low else 1, maximum)
         if low:
             spin.setSpecialValueText("不限")
-            if self.all_groups.isChecked():
-                spin.setPrefix("< ")
         if col == 1:
             spin.setSpecialValueText("-")
             if self.group not in ("孵蛋", "奇波餐桌") and self.all_groups.isChecked():
                 spin.setPrefix(PRODUCT_GROUP[pid] + " ")
         spin.setValue(value)
         spin.setStyleSheet("QSpinBox {padding:3px 2px;background:white;}")
-        spin.setToolTip(
-            "同类建筑内唯一，输入已有序号会插入该位置"
-            if col == 1
-            else "背包、待收和在制合计只补到此数，0 表示不限。元素微粒仍受 90% 停做线限制。"
-            if low
-            else f"单格至少可做此数量才开工，上限 {maximum} 份"
-        )
+        if col == 1:
+            spin.setToolTip("同类建筑内唯一，输入已有序号会插入该位置。也可拖动制品调整顺序。")
+        elif low:
+            amount = product_stock(self.cfg, self.inventory, pid)
+            spin.setToolTip(f"背包、待收和在制共 {amount:,} 份。合计低于此数且达到起做份数才开工，0 表示不限库存。")
+        else:
+            spin.setToolTip(f"单格至少可做此数量才开工，上限 {maximum} 份。还需满足库存条件。")
         spin.setAccessibleName(
             (
                 pid
@@ -1876,7 +1870,9 @@ class HomePage(QWidget):
         if col == 1:
             spin.valueChanged.connect(lambda n: self.reorder(pid, n))
         else:
-            spin.valueChanged.connect(lambda n: self.threshold(pid, n))
+            if pid == mill.SALT and low:
+                self.salt_field = spin
+            spin.valueChanged.connect(lambda n: self.threshold(pid, n, low=low))
 
     def priority_key(self, pid):
         return (self.ranks.get(pid, len(PRODUCTS) + 1), -PRODUCT_STATS[pid][2], pid)
@@ -1912,7 +1908,8 @@ class HomePage(QWidget):
                 for p in cook.targets(pid, self.cfg)
             ),
             4: capacity(PRODUCTS[pid], self.cfg, self.inventory, self.mill_cycle),
-            5: trigger(self.cfg, pid),
+            5: cook.start_count(pid, self.cfg),
+            6: stock_limit(self.cfg, pid),
         }[self.sort_col]
         return (-number if self.desc else number, rank, quality, code)
 
@@ -1923,7 +1920,7 @@ class HomePage(QWidget):
             self.fill()
             self.table.scrollToTop()
             return
-        if self.group in ("孵蛋", "磨坊") or self.table.columnCount() != 6:
+        if self.group in ("孵蛋", "磨坊", "耕作小屋") or self.table.columnCount() != 7:
             return
         self.desc = not self.desc if col == self.sort_col else col != 1
         self.sort_col = col
@@ -1954,8 +1951,8 @@ class HomePage(QWidget):
 
     def apply_order(self, pid):
         self.pid = pid
+        self.desc = self.sort_col == 1 and self.desc
         self.sort_col = 1
-        self.desc = False
         self.sync_priority()
         self.changed()
         self.fill()
@@ -1964,6 +1961,16 @@ class HomePage(QWidget):
         return (
             self.cfg["dining"]["ranks"] if self.group == "奇波餐桌" else self.egg_ranks
         )
+
+    def ranked_members(self, pid):
+        special = self.group in ("孵蛋", "奇波餐桌")
+        ranks = self.special_ranks() if special else self.ranks
+        members = ranks if special else self.local_ranks(pid).values()
+        return ranks, sorted(members, key=ranks.get)
+
+    def compact_ranks(self, pid):
+        ranks, members = self.ranked_members(pid)
+        ranks.update({member: i for i, member in enumerate(members, 1)})
 
     def save_special_order(self, pid):
         if self.group == "孵蛋":
@@ -1976,10 +1983,11 @@ class HomePage(QWidget):
         self.fill()
 
     def drag_rows(self, src, dst):
+        if src == dst or not (0 <= src < len(self.ids) and 0 <= dst < len(self.ids)):
+            return
         local_order = self.group in ("孵蛋", "奇波餐桌")
         if local_order:
             visible = self.ids.copy()
-            ranks = self.special_ranks()
         else:
             if furnace(self.ids[src]) or furnace(self.ids[dst]):
                 return
@@ -1987,32 +1995,32 @@ class HomePage(QWidget):
             if PRODUCT_GROUP[self.ids[dst]] != group:
                 return
             visible = [p for p in self.ids if PRODUCT_GROUP[p] == group]
-            ranks = self.ranks
-        src, dst = visible.index(self.ids[src]), visible.index(self.ids[dst])
-        pid = visible.pop(src)
-        visible.insert(dst, pid)
-        last = max([dst] + [i for i, x in enumerate(visible) if x in ranks])
-        prefix = visible[: last + 1]
-        slots = sorted(ranks.pop(x) for x in prefix if x in ranks)
-        reserved = set(ranks.values()) if local_order else self.local_ranks(pid)
-        # Keep unrelated priorities intact, including gaps entered by hand.
-        if len(slots) < len(prefix):
-            free = [
-                i
-                for i in range(
-                    1,
-                    (len(dining.FOODS) if self.group == "奇波餐桌" else len(PRODUCTS))
-                    + 1,
-                )
-                if i not in reserved and i not in slots
-            ]
-            start = slots[-1] if slots else 0
-            free.sort(key=lambda i: (i < start, i))
-            slots = sorted(slots + free[: len(prefix) - len(slots)])
-        ranks.update(zip(prefix, slots, strict=True))
+        descending = (self.dining_sort == (1, True) if self.group == "奇波餐桌"
+                      else not local_order and self.sort_col == 1 and self.desc)
+        pid, target = self.ids[src], self.ids[dst]
+        ranks, members = self.ranked_members(pid)
+        if descending:
+            members.reverse()
+        if pid in ranks:
+            # Moving across hidden rows must also move their relative ranks.
+            # Dropping below the ranked block leaves unselected rows alone.
+            index = members.index(target) if target in ranks else len(members)
+            members.remove(pid)
+            members.insert(index, pid)
+        elif target in ranks:
+            index = members.index(target) + int(src < dst)
+            members.insert(index, pid)
+        else:
+            # With no explicit ranks yet, a drag establishes the visible prefix.
+            start, end = visible.index(pid), visible.index(target)
+            visible.insert(end, visible.pop(start))
+            members.extend(p for p in visible[:end+1] if p not in ranks)
+        if descending:
+            members.reverse()
+        ranks.update({p: i for i, p in enumerate(members, 1)})
         if local_order:
             if self.group == "奇波餐桌":
-                self.dining_sort = (1, False)
+                self.dining_sort = (1, descending)
             self.save_special_order(pid)
         else:
             self.apply_order(pid)
@@ -2027,24 +2035,13 @@ class HomePage(QWidget):
         ):
             return
         ranks.pop(pid, None)
+        ranks, members = self.ranked_members(pid)
         if rank:
-            occupied = (
-                {n: q for q, n in ranks.items()}
-                if local_order
-                else self.local_ranks(pid)
-            )
-            gap = rank
-            while gap in occupied:
-                gap += 1
-            step = 1
-            if gap > (len(dining.FOODS) if self.group == "奇波餐桌" else len(PRODUCTS)):
-                step = -1
-                gap = rank
-                while gap in occupied:
-                    gap -= 1
-            while gap != rank:
-                ranks[occupied[gap - step]] = gap
-                gap -= step
+            members.insert(rank - 1, pid)
+        ranks.update({member: i for i, member in enumerate(members, 1)})
+        if rank > len(members):
+            # Keep an explicitly requested spare position until the next
+            # selection change, even if it is beyond the current list.
             ranks[pid] = rank
         if local_order:
             if self.group == "奇波餐桌":
@@ -2075,6 +2072,7 @@ class HomePage(QWidget):
             elif q in order:
                 order.remove(q)
                 self.egg_ranks.pop(q, None)
+            self.compact_ranks(q)
             self.save_egg_order(q)
             return
         if self.group == "奇波餐桌":
@@ -2092,6 +2090,7 @@ class HomePage(QWidget):
             elif item.checkState() != Qt.Checked and name in selected:
                 selected.remove(name)
                 ranks.pop(name, None)
+            self.compact_ranks(name)
             self.save_special_order(name)
             return
         if self.group == "耕作小屋":
@@ -2125,11 +2124,12 @@ class HomePage(QWidget):
                 if rank > len(PRODUCTS):
                     rank = next(i for i in range(1, len(PRODUCTS) + 1) if i not in used)
                 self.ranks[self.pid] = rank
-            self.sync_priority()
         else:
             order.remove(self.pid)
             self.ranks.pop(self.pid, None)
-            self.sync_priority()
+        if not furnace(self.pid):
+            self.compact_ranks(self.pid)
+        self.sync_priority()
         self.changed()
         self.fill()
 
@@ -2264,11 +2264,10 @@ class HomePage(QWidget):
                 if self.mill_cycle.note:
                     self.paragraph(self.mill_cycle.note, "blue")
             self.paragraph(cook.dish_name(pid), "sub")
-            if uses_stock_trigger(pid):
-                self.paragraph(
-                    "背包、待收和在制合计低于设定值时，只制作差额。填 0 表示不限。",
-                    "hint",
-                )
+            self.paragraph(
+                "单格可做数量达到起做值，且成品库存低于设定值才开工。库存含待收和在制，低于起做填 0 不限。",
+                "hint",
+            )
             if pid in PARTICLES:
                 limit = self.inventory.limits.get(name, 0)
                 left = self.inventory.room(name)
@@ -2289,10 +2288,6 @@ class HomePage(QWidget):
             elif pid in cook.BASE:
                 self.cooking_panel(pid)
                 costs = cook.ingredients(pid, self.current_mix(pid))
-            elif not uses_stock_trigger(pid):
-                self.paragraph(
-                    "扣除保留材料后达到起做数量且有空位时，按可用量制作。", "hint"
-                )
             self.station_panel(PRODUCTS[pid][2])
             self.outcome = label("", "green")
             self.outcome.setWordWrap(True)
@@ -2348,7 +2343,7 @@ class HomePage(QWidget):
 
     def refresh_material_totals(self):
         for total, qty in self.material_totals.values():
-            total.setText(f"共计消耗 {trigger(self.cfg, self.pid) * qty:,} 个")
+            total.setText(f"共计消耗 {cook.start_count(self.pid, self.cfg) * qty:,} 个")
 
     def current_mix(self, pid):
         return self.mixes.get(pid) or cook.selected_mix(
@@ -2509,11 +2504,12 @@ class HomePage(QWidget):
             order[order.index(old)] = new
         if old in self.ranks:
             self.ranks[new] = self.ranks.pop(old)
-        data = self.cfg["thresholds"]
-        if str(old) in data:
-            data[str(new)] = data.pop(str(old))
-        else:
-            data.pop(str(new), None)
+        for key in ("thresholds", "below"):
+            data = self.cfg[key]
+            if str(old) in data:
+                data[str(new)] = data.pop(str(old))
+            else:
+                data.pop(str(new), None)
         self.pid = new
         self.sync_priority()
         self.changed()
@@ -2605,7 +2601,7 @@ class HomePage(QWidget):
                 info.setWordWrap(True)
                 controls.addWidget(info)
         controls.addWidget(label(f"每份消耗 {qty} 个", "muted"))
-        if not uses_stock_trigger(self.pid):
+        if self.pid not in mill.BASE:
             total = label("", "muted")
             total.setToolTip("按起做数量计算，实际制作会扣除保留量后按可用材料排产。")
             self.material_totals[mat] = (total, qty)
@@ -2791,21 +2787,24 @@ class HomePage(QWidget):
             prefix + "   " + (building + " " if building else "") + note
         )
 
-    def threshold(self, pid, amount):
+    def threshold(self, pid, amount, *, low=False):
         if self.updating:
             return
-        if uses_stock_trigger(pid):
-            if amount:
+        if low:
+            if amount or (pid in mill.BASE and self.cfg.get("mill_below")):
                 self.cfg["below"][str(pid)] = amount
             else:
                 self.cfg["below"].pop(str(pid), None)
+        elif pid in mill.BASE:
+            self.cfg["mill_starts"][str(pid)] = amount
         else:
             self.cfg["thresholds"][str(pid)] = amount
         self.changed()
         self.mixes = {}
         self.plan = self.preview_plan()
         if (
-            self.sort_col == 5
+            self.sort_col in (5, 6)
+            or pid in mill.BASE
             or pid in cook.BASE
             or balance_floor(self.cfg, pid) is not None
         ):

@@ -1,8 +1,9 @@
 """Editable edges shared by the chest map, scheduler and collector."""
-from collections import defaultdict
+from collections import Counter, defaultdict
 from copy import deepcopy
 from itertools import pairwise
 
+import terrain_routes
 from following import XYZ
 from system_path import Edge, Knot
 from task_paths import TaskShape
@@ -12,22 +13,90 @@ def pair(a, b):
     return (a, b) if isinstance(a, str) else (b, a) if isinstance(b, str) else tuple(sorted((a,b)))
 
 
-def segments(board, active):
+def segments(board, active, directed=(), flown=()):
     # Include temporary global bridges only if today's actual route uses them.
     def used(path):
-        return any(frozenset(p) in active for p in pairwise(path))
+        # Several departures can share a lift or a cave mouth. A single
+        # overlapping chord cannot identify the chosen direction or route.
+        if len(path) < 2:
+            return False
+        # Prefer the complete directed route, including any actual walk.
+        # Only omit ground sections when matching an airborne relay.
+        if path in flown:
+            return 5
+        if directed and all(p in directed for p in pairwise(path)):
+            return 4
+        first, last = 0, len(path)
+        if len(path) > 2 and board.automatic:
+            walk = board.walk_gates.get(path) if board.system else None
+            if walk and walk[0] is not None:
+                first = walk[0] + 1
+            elif path[1].flat(path[0]) <= 0.02 and terrain_routes.air_gate(path[0], path[1]):
+                first += 1
+            if walk and walk[1] is not None:
+                last -= len(walk[1][1])-1
+            elif path[-2].flat(path[-1]) <= 0.02 and terrain_routes.air_gate(path[-1], path[-2]):
+                last -= 1
+        section = path[first:last] if last - first > 1 else path
+        if not all(frozenset(p) in active for p in pairwise(section)):
+            # A shared tunnel can be spliced at an interior vertex. The
+            # remaining half still needs its source edge in the editor.
+            return .5 if board.system and any(p in directed for p in pairwise(section)) else 0
+        return 2 if all(p in directed for p in pairwise(section)) else 1
 
     for n, entries in board.entries.items():
         for k, path in entries.items():
             if path in board.candidates[n] or used(path):
                 yield (f"p{n}", k), path
-    chosen = {}
+    chosen, scores = {}, {}
     for a, connections in board.network.items():
         for b,path in connections.items():
             key = pair(a,b)
-            if used(path) or (key in board.neighbors and key not in chosen):
+            score = used(path)
+            if (score or key in board.neighbors) and score > scores.get(key, -1):
                 chosen[key] = ((a,b),path)
+                scores[key] = score
     yield from chosen.values()
+
+
+def show_relay_heights(graph, active, manual):
+    """Split a displayed column at an actual overflight, without changing the flight."""
+    present = Counter(frozenset(ab) for path in graph.values() for ab in pairwise(path))
+    missing = active - present.keys()
+    relay = defaultdict(set)
+    for chord in missing:
+        if len(chord) == 2:
+            a, b = chord
+            if (a.x, a.z) == (b.x, b.z):
+                relay[a].add(b)
+                relay[b].add(a)
+    if not relay:
+        return
+    initial = len(missing)
+    for key, path in graph.items():
+        if pair(*key) in manual or len(path) < 2:
+            continue
+        result = [path[0]]
+        for a, b in pairwise(path):
+            # A shared launch can have different approach and departure heights.
+            # Never split another active leg or touch a non-vertical curve.
+            chord = frozenset((a, b))
+            if ((a.x, a.z) == (b.x, b.z) and (chord not in active or present[chord] > 1)):
+                for top in (a, b):
+                    mid = next((p for p in relay.get(top, ())
+                                if min(a.y, b.y) < p.y < max(a.y, b.y)
+                                and frozenset((top, p)) in missing), None)
+                    if mid is not None:
+                        result.append(mid)
+                        present[chord] -= 1
+                        missing.remove(frozenset((top, mid)))
+                        break
+            result.append(b)
+        if len(result) != len(path):
+            graph[key] = tuple(result)
+    if 0 < len(missing) < initial:
+        # Splitting a tall column can expose another pair of relay heights.
+        show_relay_heights(graph, active, manual)
 
 
 def install(board):
@@ -76,27 +145,44 @@ class ChestGraph(TaskShape):
 
     def __init__(self, board, legs):
         super().__init__(board.world,0,"chests",[],{},recording=({},{"schema":3}))
+        self.terrain_pairs = tuple(board.terrain_pairs.values())
+        self.chest_pins = {terrain_routes.position(p) for p in (*board.boxes.values(), *board.extra.values())}
+        self.chest_pads = {terrain_routes.position(n) for n in board.nodes.values() if n.y is not None}
         self.movable_stops = True
         self.pads = {(n.x,n.y,n.z):n.id for n in board.nodes.values()}
         self.original = {}
         self.active_paths = set()
+        directed, flown = set(), set()
         for leg in legs:
             if leg.recording:
+                flown.add(tuple(leg.recording.points))
                 for a,b in pairwise(leg.recording.points):
                     self.active_paths.add(frozenset((a,b)))
-        stations = {k:Knot(b.x,b.y,b.z,line=k) for k,b in {**board.boxes,**board.extra}.items()}
+                    directed.add((a,b))
+        stations = {}
+        self.airborne_stations = set()
+        stops = terrain_routes.hover_stops(board.world)
+        for k, box in {**board.boxes, **board.extra}.items():
+            contact = board.route_contact(k, box)
+            if stops.get(terrain_routes.position(box)) == contact:
+                self.airborne_stations.add(k)
+            stations[k] = Knot(contact.x, contact.y, contact.z, line=k)
         self.catalogue = {k:v.point() for k,v in stations.items()}
         for k,p in board.anchors.items():
             if k in stations:
                 stations[k] = Knot(p.x,p.y,p.z,line=k)
         pads = {f"p{n.id}":Knot(n.x,n.y,n.z,warp=True) for n in board.nodes.values()}
+        if board.system:
+            for key,node in pads.items():
+                contact = terrain_routes.landing(board.world,node)
+                pads[key] = Knot(contact.x,contact.y,contact.z,warp=True)
         data = self.previous = board.doc.get("network", {})
         vertices = {int(k):Knot(*v) for k,v in data.get("vertices",{}).items()}
         self.vertices = list(vertices.values())
         knots = {**stations, **pads, **vertices}
         handles = {pair(a,b):(a,l,r) for a,b,l,r in data.get("edges",[])}
         self.manual = set(handles)
-        graph = dict(segments(board,self.active_paths))
+        graph = dict(segments(board,self.active_paths,directed,flown))
         for k,edge in zip(board.boxes,board.shape.edges):
             if board.shape.changed(edge):
                 origin = f"p{board.origins[k]}" if k in board.origins else edge.knots[0].line
@@ -106,6 +192,9 @@ class ChestGraph(TaskShape):
             a,b = map(int,name.split(">"))
             graph.pop((b,a),None)
             graph[a,b] = edge.points
+        if board.automatic and board.system:
+            show_relay_heights(graph, self.active_paths, self.manual)
+        shared = {}
         for (a,b),path in graph.items():
             key = pair(a,b)
             start,end = knots[a],knots[b]
@@ -115,6 +204,16 @@ class ChestGraph(TaskShape):
                     start,end = end,start
                 start.right,end.left = tuple(left),tuple(right)
                 middle = []
+            elif board.automatic and board.system and a not in vertices and b not in vertices:
+                # Only merge a vertex on an identical segment, in either
+                # direction. Crossing lines and stacked floors stay separate.
+                middle = []
+                for prev, p, nxt in zip(path, path[1:], path[2:]):
+                    knot = shared.get((p, prev)) or shared.get((p, nxt))
+                    if knot is None:
+                        knot = Knot(p.x, p.y, p.z)
+                    shared[p, prev] = shared[p, nxt] = knot
+                    middle.append(knot)
             else:
                 middle = [Knot(p.x,p.y,p.z) for p in path[1:-1]]
             edge = Edge(key,[start,*middle,end],start.warp)
@@ -206,6 +305,7 @@ class ChestGraph(TaskShape):
                 vertices[str(ids[k])] = [k.x,k.y,k.z]
             return ids[k]
 
+        emitted = set()
         for a,b,edge,i in lines:
             if edge and edge.key not in changed:
                 continue
@@ -214,6 +314,10 @@ class ChestGraph(TaskShape):
             left,right = (a.right,b.left) if edge else self.wire_handles(a,b)
             if b.warp:
                 a,b,left,right = b,a,right,left
+            if (a,b,left,right) in emitted:
+                continue
+            emitted.add((a,b,left,right))
+            emitted.add((b,a,right,left))
             edges.append([ident(a),ident(b),left,right])
         return {"removed":sorted(removed,key=str),"vertices":vertices,"edges":edges,"anchors":anchors}
 

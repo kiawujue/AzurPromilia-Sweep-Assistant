@@ -210,6 +210,23 @@ class TestSkills(unittest.TestCase):
         self.assertIsNone(shot(2000, 4, 5))
         self.assertIsNone(shot(2050, 3, 5))
 
+    def test_travel_parries_only_inbound_shots_after_combat_and_deduplicates(self):
+        for flag in ("11:D", "11:P", ""):
+            guard = Predictor()
+            for ms, x in ((1000, 4), (1050, 3)):
+                s = decode(row(ms).strip() + f"!11,90891,500038,301004,90095,{x},1,0,{flag}")
+                guard.update(replace(s, battle=False, enemies=[]))
+            self.assertEqual(guard.sample(travelling=True, shots_only=True), "parry")
+            self.assertIsNone(guard.sample(travelling=True, shots_only=True))
+        self.guard.update(decode(row(frame=92)))
+        self.assertIsNone(self.guard.sample(travelling=True, shots_only=True))
+        self.assertEqual(self.guard.sample(travelling=True), "parry")
+
+    def test_travel_dodges_when_block_is_unavailable(self):
+        for ms, x in ((1000, 4), (1050, 3)):
+            self.guard.update(decode(row(ms).strip() + f"!11,90891,500038,301004,0,{x},1,0,11:P"))
+        self.assertEqual(self.guard.sample(travelling=True, shots_only=True, parry=False), "dodge")
+
     def test_rapid_reacquisition_keeps_defense_output_for_existing_reader(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)

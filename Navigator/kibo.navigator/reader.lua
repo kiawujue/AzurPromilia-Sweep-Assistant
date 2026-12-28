@@ -428,11 +428,30 @@ if mode=='play' then
                 if status==0 then status=-1 end
                 local cd=m.dodgeCoolDown
                 if cd and cd:Ready() and not cd:InCD() then ready=1 end
-                -- Flying mounts can touch terrain without becoming grounded.
+                -- Use the mount controller's existing state. The navigation
+                -- reader must never cast a terrain ray during route playback.
                 pcall(function()
-                    local floor=U.Physics.Raycast(player+U.Vector3(0,0.35,0),
-                        U.Vector3(0,-1,0),3.65,4097,U.QueryTriggerInteraction.Ignore)
-                    emit('MOUNT_FLOOR',floor and 1 or 0)
+                    -- On hanging mounts GetPosition() follows the attachment
+                    -- several metres above and slightly behind the foot plane.
+                    local function sole(entity)
+                        local c=entity.characterMovement.collider
+                        if not c or c.isTrigger or not c.enabled then return end
+                        local bounds=c.bounds
+                        if bounds.size.y<0.1 then return end
+                        local mid=bounds.center
+                        return U.Vector3(mid.x,bounds.min.y,mid.z)
+                    end
+                    local a,b=sole(h.entity),sole(d.mountPetEntity.entity)
+                    if a and b then
+                        local foot=a.y<b.y and a or b
+                        emit('MOUNT_FEET',foot.x,foot.y,foot.z)
+                    end
+                end)
+                pcall(function()
+                    local move=d.mountPetEntity.entity.characterMovement
+                    if move.isGrounded~=nil then
+                        emit('MOUNT_FLOOR',move.isGrounded and 1 or 0)
+                    end
                 end)
                 -- Horizontal movement only. A vertical climb is not forward progress.
                 pcall(function()

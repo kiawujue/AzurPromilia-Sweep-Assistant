@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSplitter,
     QToolTip,
     QVBoxLayout,
     QWidget,
@@ -100,6 +101,7 @@ class Chart(QWidget, RouteView):
         self.pet = None
         self.marker_image = None
         self.chest_numbers = {}
+        self.live_chest = None
         self.inactive = set()
         self.dim_paths = []
         self.landing_paths = {}
@@ -123,8 +125,13 @@ class Chart(QWidget, RouteView):
         self.ignored = set()
         self.route = []
         self.overview = None
+        self.leg_parts = []
         self.fit_pending = False
         self.expanded = None
+        self.elevation = None
+        self.compact = False
+        self.hover_knot = None
+        self.profile_markers = []
         self.press = None
         self.reset()
         self.setCursor(Qt.OpenHandCursor)
@@ -139,6 +146,8 @@ class Chart(QWidget, RouteView):
         self.xoffset = 0
         self.zoom = 1.0
         self.pan = QPointF()
+        if self.elevation:
+            self.elevation.reset()
         self.update()
 
     def set_world(self, world):
@@ -161,6 +170,62 @@ class Chart(QWidget, RouteView):
     def set_profile(self, on):
         super().set_profile(on)
         self.locate_button.setVisible(not on)
+        if self.elevation:
+            self.elevation.setVisible(not on)
+            self.sync_view(self.elevation)
+
+    def combined(self):
+        """Map and height profile are independent viewports on the same draft."""
+        if self.elevation:
+            return self.splitter
+        self.splitter = split = QSplitter(Qt.Vertical)
+        split.setChildrenCollapsible(False)
+        split.setHandleWidth(6)
+        split.setStyleSheet("QSplitter::handle:vertical { background:#b2c7de; margin:1px 0; }"
+                            "QSplitter::handle:vertical:hover { background:#4484c7; }")
+        self.setMinimumHeight(150)
+        self.elevation = lower = Chart()
+        lower.compact = True
+        lower.map_view = self
+        lower.setMinimumHeight(122)
+        lower.setAccessibleName("路径高度图")
+        lower.set_profile(True)
+        lower.picked.connect(self.picked.emit)
+        lower.edited.connect(self.profile_changed)
+        split.addWidget(self)
+        split.addWidget(lower)
+        split.setSizes([490, 176])
+        self.sync_view(lower)
+        lower.setVisible(not self.profile)
+        return split
+
+    def profile_changed(self):
+        k = self.shape.active if self.shape and self.editing else None
+        if k and not self.profile:
+            box = self.bounds()
+            pt = box.topLeft() + normalized(self.world, k.x, k.z) * box.width()
+            if not self.rect().adjusted(15, 15, -15, -15).contains(pt.toPoint()):
+                self.center_position(k.x, k.z, self.zoom)
+        # Elevation and map share the selection. Repaint even when the
+        # selected vertex was already in view underneath a station icon.
+        self.update()
+        self.edited.emit()
+
+    def highlight(self, knot):
+        peer = self.map_view if self.compact else self.elevation
+        if peer is None or knot is self.hover_knot:
+            return
+        self.hover_knot = peer.hover_knot = knot
+        self.update()
+        peer.update()
+
+    def leaveEvent(self, event):
+        self.highlight(None)
+        super().leaveEvent(event)
+
+    def dragging(self):
+        return bool(self.drag or (self.elevation and self.elevation.drag)
+                    or (self.expanded and self.expanded.dragging()))
 
     def locate_player(self):
         if self.hero is not None and not self.profile:
@@ -182,34 +247,36 @@ class Chart(QWidget, RouteView):
 
     def redraw(self):
         self.update()
+        if self.elevation:
+            self.sync_view(self.elevation)
         if self.expanded:
-            if self.expanded.world != self.world:
-                self.expanded.set_world(self.world)
-            for attr in (
-                "shape",
-                "editing",
-                "spots",
-                "selected",
-                "node",
-                "nodes",
-                "transfers",
-                "avoid_boss",
-                "include_boss",
-                "detours",
-                "tracks",
-                "trace",
-                "ignored",
-                "hero",
-                "chest_numbers", "inactive", "dim_paths", "landing_paths",
-                "route_start",
-                "marker_image",
-                "route",
-                "overview",
-                "pet",
-                "family",
-            ):
-                setattr(self.expanded, attr, getattr(self, attr))
-            self.expanded.update()
+            self.sync_view(self.expanded)
+
+    def sync_view(self, view):
+        if view.world != self.world:
+            view.set_world(self.world)
+        changed = view.editing != self.editing or view.shape is not self.shape
+        if changed:
+            view.hover_knot = self.hover_knot = None
+        for attr in (
+            "shape", "editing", "spots", "selected", "node", "nodes", "transfers",
+            "avoid_boss", "include_boss", "detours", "tracks", "trace", "ignored",
+            "hero", "chest_numbers", "inactive", "dim_paths", "landing_paths",
+            "route_start", "marker_image", "route", "overview", "leg_parts", "pet", "family",
+        ):
+            setattr(view, attr, getattr(self, attr))
+        if view.compact:
+            if changed:
+                view.set_profile(True)
+            active = self.shape.active if self.editing and self.shape else None
+            if not view.drag:
+                if active and active is not getattr(view, "last_active", None):
+                    view.focus_knot = active
+                    view.focus_line = None
+                elif self.selected and self.selected is not getattr(view, "last_selected", None):
+                    view.focus_line = self.selected.line
+            view.last_active, view.last_selected = active, self.selected
+        view.redraw()
 
     def enlarge(self):
         dlg = QDialog(dialog_parent(self))
@@ -230,7 +297,7 @@ class Chart(QWidget, RouteView):
         def switch_view(mode):
             self.expanded.set_profile(mode)
         views.idClicked.connect(switch_view)
-        for text, mode in (("俯视图", False), ("高度图", True)):
+        for text, mode in (("上下联动", False), ("放大高度图", True)):
             btn = QPushButton(text)
             btn.setCheckable(True)
             btn.setChecked(mode == self.profile)
@@ -264,7 +331,7 @@ class Chart(QWidget, RouteView):
             finish.clicked.connect(dlg.accept)
             tools.addWidget(finish)
             self.expanded.setFocus()
-        layout.addWidget(self.expanded, 1)
+        layout.addWidget(self.expanded.combined(), 1)
         layout.addWidget(
             QLabel(
                 "滚轮缩放   ·   俯视图右键或中键拖动   ·   左键双击还原   ·   Esc 关闭       底图 Azur Promilia Wiki"
@@ -448,6 +515,11 @@ class Chart(QWidget, RouteView):
             return
         if self.press is not None:
             self.pan_to(event.position())
+        elif self.compact or (self.elevation and not self.profile):
+            pos = event.position()
+            items = self.profile_markers if self.compact else self.hit_items
+            nearest = min(items, key=lambda item: (item[0]-pos).manhattanLength(), default=None)
+            self.highlight(nearest[1] if nearest and (nearest[0]-pos).manhattanLength() < 12 else None)
 
     def mouseReleaseEvent(self, event):
         if self.drag:
@@ -582,7 +654,7 @@ class Chart(QWidget, RouteView):
         detours = self.showing_detours
         alternatives = getattr(self.shape, "alternatives", {})
         running_old = set()
-        if alternatives:
+        if alternatives and not self.live_chest:
             for edge in self.shape.edges:
                 if edge.key not in alternatives:
                     continue
@@ -597,7 +669,7 @@ class Chart(QWidget, RouteView):
                 p.setOpacity(0.32)
                 self.paint_leg(p, xy, alt.points, alt.transfer)
                 p.restore()
-        if not self.editing:
+        if not self.editing and not self.live_chest:
             p.save()
             p.setPen(QPen(QColor(14, 31, 46, 148), 2.3))
             for routes in self.landing_paths.values():
@@ -607,9 +679,15 @@ class Chart(QWidget, RouteView):
             for path in self.dim_paths:
                 p.drawPolyline(QPolygonF([xy(v) for v in path]))
             p.restore()
-        if self.overview is not None:
+        pending = getattr(self.shape, "awaiting_terrain", ())
+        if self.live_chest:
+            points, transfer, waiting = self.live_chest
+            self.paint_leg(p, xy, points, transfer, pending=waiting)
+        elif self.overview is not None:
+            waiting = {id(path) for i, parts in enumerate(self.leg_parts, 1)
+                       if i in pending for path, _ in parts}
             for path, transfer, inserted in self.overview:
-                self.paint_leg(p, xy, path, transfer, mixed=inserted)
+                self.paint_leg(p, xy, path, transfer, mixed=inserted, pending=id(path) in waiting)
         elif detours:
             self.segments = []
             self.hit_items = []
@@ -617,7 +695,7 @@ class Chart(QWidget, RouteView):
                 p.save()
                 if line in running_old:
                     p.setOpacity(0.32)
-                self.paint_leg(p, xy, points, line in self.transfers)
+                self.paint_leg(p, xy, points, line in self.transfers, pending=line in pending)
                 p.restore()
         elif self.trace:
             path = QPolygonF([xy(v) for v in self.trace])
@@ -783,8 +861,12 @@ class Chart(QWidget, RouteView):
                 QPolygonF([q + QPointF(dx, dy) for dx, dy in ((0, -7), (7, 0), (0, 7), (-7, 0))])
             )
             dot(q, 2.5, "#10464f")
-        if self.shape and not detours and self.overview is None:
+        if self.shape and not self.live_chest and not detours and self.overview is None:
             self.paint_controls(p, xy)
+        if self.hover_knot and not self.drag:
+            pen("#fffac7", 2.5)
+            p.setBrush(Qt.NoBrush)
+            p.drawEllipse(xy(self.hover_knot), 11, 11)
         if self.hero:
             q = xy(self.hero)
             dot(q, 13, "#5548bfff")
@@ -802,6 +884,15 @@ class Chart(QWidget, RouteView):
                         q + facing * 18, q + facing * 9 - side_vec * 5, q + facing * 9 + side_vec * 5
                     ]))
         self.paint_marquee(p)
+        if pending:
+            p.setFont(QFont("Microsoft YaHei UI", 9))
+            note = f"橙色虚线 · {len(pending)} 段待靠近后复查"
+            rect = QRectF(8, 42, p.fontMetrics().horizontalAdvance(note) + 18, 26)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(8, 32, 41, 218))
+            p.drawRoundedRect(rect, 7, 7)
+            p.setPen(QColor("#ffd391"))
+            p.drawText(rect, Qt.AlignCenter, note)
         if offset_text:
             p.setFont(QFont("Microsoft YaHei UI", 9))
             width = p.fontMetrics().horizontalAdvance(offset_text) + 18

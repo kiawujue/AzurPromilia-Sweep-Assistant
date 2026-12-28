@@ -162,14 +162,14 @@ class MapTests(unittest.TestCase):
 class RemountTests(unittest.TestCase):
     def setUp(self):
         self.ride = Frame(10, 100, 1, 3, 10, 1920, 1080, "play", mount=1, forward=(0, 0, 1))
-        self.foot = replace(self.ride, mount=0)
+        self.foot = replace(self.ride, mount=0, grounded=True, mount_controls=True, in_battle=False)
         self.air = replace(self.ride, mount=6)
         self.end = Point(1, 3, 120, False)
         self.t = Travel(Mock(), Mock())
 
     def test_remount_only_after_confirmed_loss(self):
         with (
-            patch.object(self.t, "next", side_effect=[self.foot, self.foot, self.air]),
+            patch.object(self.t, "next", side_effect=[self.foot, self.foot, self.foot, self.air]),
             patch.object(self.t, "keys") as keys,
         ):
             self.assertEqual(self.t.restore_ride(self.foot, self.end), self.air)
@@ -207,64 +207,77 @@ class RemountTests(unittest.TestCase):
             patch.object(self.t, "next", side_effect=[self.foot, self.air]),
         ):
             self.assertEqual(self.t.mount(self.foot), self.air)
-        self.assertEqual(events, [{vk.VK_SPACE}, 0.06, set(), 0.09, {vk.VK_SPACE}, set()])
+        self.assertEqual(events, [set(), {vk.VK_SPACE}, set()])
+        self.t.d.release_inputs.assert_called_once()
 
     def test_repeat_space_stops_on_mount_or_combat(self):
         self.t.d.mount_mode = "repeat"
         for last in (self.air, replace(self.foot, in_battle=True)):
             with (
-                patch.object(self.t, "next", side_effect=[self.foot, last]),
+                patch.object(self.t, "next", side_effect=[self.foot, self.foot, last]),
                 patch.object(self.t, "keys") as keys,
             ):
                 self.assertEqual(self.t.mount(self.foot), last)
                 self.assertEqual(self.t.mount(last), last)
-                self.assertEqual(keys.call_args_list, [call({vk.VK_SPACE}), call()] * 2 + [call()])
+                self.assertEqual(keys.call_args_list, [call()] + [call({vk.VK_SPACE}), call()] * 2 + [call()])
 
     def test_repeat_taps_twice_then_holds_third_press_until_mounted(self):
         self.t.d.mount_mode = "repeat"
         airborne = replace(self.foot, grounded=False, mount_controls=False)
         with (
-            patch.object(self.t, "next", side_effect=[airborne] * 4 + [self.air]),
+            patch.object(self.t, "next", side_effect=[self.foot] + [airborne] * 4 + [self.air]),
             patch.object(self.t, "keys") as keys,
         ):
             self.assertEqual(self.t.mount(self.foot), self.air)
-        self.assertEqual(keys.call_args_list, [call({vk.VK_SPACE}), call()] * 3)
+        self.assertEqual(keys.call_args_list, [call()] + [call({vk.VK_SPACE}), call()] * 3)
         self.assertEqual(self.t.d.pause.call_args_list, [call(0.06), call(0.09)] * 2)
 
-    def test_obstacle_double_jump_needs_only_the_hold(self):
-        self.t.d.mount_mode = "repeat"
-        with (
-            patch.object(self.t, "next", return_value=self.air),
-            patch.object(self.t, "keys") as keys,
-        ):
-            self.assertEqual(self.t.mount(replace(self.foot, mount_controls=False), jumped=True), self.air)
-        self.assertEqual(keys.call_args_list, [call({vk.VK_SPACE}), call()])
+    def test_both_modes_release_direction_before_reading_ground_and_pressing_space(self):
+        for mode in ("repeat", "hold"):
+            self.t.d.mount_mode = mode
+            self.t.held = {ord("W"), ord("A"), vk.VK_SHIFT}
+            events = []
+
+            def keys(values=()):
+                self.t.held = set(values)
+                events.append(set(values))
+
+            def read(f):
+                if len(events) == 1:
+                    self.assertFalse(self.t.held)
+                    return self.foot
+                return self.air
+
+            with patch.object(self.t, "keys", side_effect=keys), patch.object(self.t, "next", side_effect=read):
+                self.assertEqual(self.t.mount(self.foot), self.air)
+            self.assertEqual(events[:2], [set(), {vk.VK_SPACE}])
+            self.assertFalse(self.t.held)
 
     def test_non_flying_ride_aborts_immediately_and_releases_space(self):
         with (
-            patch.object(self.t, "next", return_value=self.ride),
+            patch.object(self.t, "next", side_effect=[self.foot, self.ride]),
             patch.object(self.t, "keys") as keys,
         ):
             with self.assertRaisesRegex(RuntimeError, "请使用全程飞行类坐骑"):
                 self.t.mount(self.foot)
-            self.assertEqual(keys.call_args_list, [call({vk.VK_SPACE}), call(), call()])
+            self.assertEqual(keys.call_args_list, [call(), call({vk.VK_SPACE}), call()])
 
     def test_hold_continues_after_old_deadline(self):
         with (
             patch.object(self.t, "next", side_effect=[self.foot, self.foot, self.foot, self.air]),
             patch.object(self.t, "keys") as keys,
-            patch("travel.time.monotonic", side_effect=[0, 1.6, 2.4]),
+            patch("travel.time.monotonic", side_effect=[0, 0, 0, 1.6, 2.4]),
         ):
             self.assertEqual(self.t.mount(self.foot), self.air)
-        self.assertEqual(keys.call_args_list, [call({vk.VK_SPACE}), call()] * 2)
-        self.assertEqual(self.t.d.pause.call_args_list, [call(0.06), call(0.09)])
+        self.assertEqual(keys.call_args_list, [call(), call({vk.VK_SPACE}), call()])
+        self.t.d.pause.assert_not_called()
 
     def test_interrupted_hold_restarts_timer(self):
         self.t.d.interrupted = 0
-        steps = iter([self.foot, self.foot, self.air])
+        steps = iter([self.foot, self.foot, replace(self.foot, grounded=False), self.foot, self.air])
 
         def move(f):
-            # Simulate losing focus during the hold, after the initial tap.
+            # Simulate losing focus during the hold, then falling before control returns.
             if self.t.next.call_count == 2:
                 self.t.d.interrupted = 1
             return next(steps)
@@ -272,37 +285,64 @@ class RemountTests(unittest.TestCase):
         with (
             patch.object(self.t, "next", side_effect=move),
             patch.object(self.t, "keys") as keys,
-            patch("travel.time.monotonic", side_effect=[0, 6, 8.4]),
+            patch("travel.time.monotonic", side_effect=[0, 0, 0, 6, 6, 6]),
         ):
             self.assertEqual(self.t.mount(self.foot), self.air)
         self.assertEqual(keys.call_args_list, [
-            call({vk.VK_SPACE}), call(), call({vk.VK_SPACE}), call({vk.VK_SPACE}), call()
+            call(), call({vk.VK_SPACE}), call(), call({vk.VK_SPACE}), call()
         ])
 
-    def test_no_space_while_controls_unavailable(self):
-        blocked = replace(self.foot, mount_controls=False)
-        self.t.d.wait.return_value = self.air
-        with patch.object(self.t, "keys") as keys:
-            self.assertEqual(self.t.mount(blocked), self.air)
-        keys.assert_called_once_with()
-        ready = self.t.d.wait.call_args.args[0]
-        self.assertFalse(ready(replace(blocked, top_page="pageMainCity")))
-        self.assertTrue(ready(replace(blocked, top_page="pageMainCity", mount_controls=True)))
+    def test_waits_for_landing_and_control_after_knockdown(self):
+        frames = [
+            replace(self.foot, grounded=None), replace(self.foot, grounded=False),
+            replace(self.foot, mount_controls=None), replace(self.foot, mount_controls=False),
+            replace(self.foot, walk_enabled=False), self.foot, self.air,
+        ]
+        for mode in ("hold", "repeat"):
+            self.t.d.mount_mode = mode
+            with patch.object(self.t, "next", side_effect=frames) as read, patch.object(self.t, "keys") as keys:
+                presses = []
+                keys.side_effect = lambda values=(): presses.append(read.call_count) if values else None
+                self.assertEqual(self.t.mount(self.foot), self.air)
+                self.assertEqual(presses, [6])
+
+    def test_no_ground_confirmation_never_sends_space(self):
+        from travel import RetrySegment
+        with (
+            patch.object(self.t, "next", return_value=replace(self.foot, grounded=None)),
+            patch.object(self.t, "keys") as keys,
+            patch("travel.time.monotonic", side_effect=[0, 11]),
+            self.assertRaises(RetrySegment),
+        ):
+            self.t.mount(self.foot)
+        self.assertNotIn(call({vk.VK_SPACE}), keys.call_args_list)
+
+    def test_transfer_waits_then_holds_without_tapping_again(self):
+        self.t.d.mount_ready_at = 0.85
+        with (
+            patch.object(self.t, "next", side_effect=[self.foot, self.foot, self.air]),
+            patch.object(self.t, "keys") as keys,
+            patch("travel.time.monotonic", side_effect=[0, 0.85, 0.85, 0.85, 2.75]),
+        ):
+            self.assertEqual(self.t.mount(self.foot), self.air)
+        self.assertEqual(keys.call_args_list, [call(), call({vk.VK_SPACE}), call()])
+        self.t.d.pause.assert_called_once_with(0.85)
+        self.assertNotIn("mount_ready_at", vars(self.t.d))
 
     def test_hold_timeout(self):
         with (
             patch.object(self.t, "next", return_value=self.foot),
             patch.object(self.t, "keys") as keys,
-            patch("travel.time.monotonic", side_effect=[0, 0.5, 1.1, 1.6, 2.4, 3.0]),
+            patch("travel.time.monotonic", side_effect=[0, 0, 0, 0.5, 1.1, 1.6, 2.4, 3.0]),
         ):
             self.assertEqual(self.t.mount(self.foot), self.foot)
-            self.assertEqual(keys.call_args_list, [call({vk.VK_SPACE}), call()] * 2)
+            self.assertEqual(keys.call_args_list, [call(), call({vk.VK_SPACE}), call()])
 
     def test_stop_while_holding_space(self):
         self.t.next = Mock(side_effect=[self.foot, RuntimeError("Esc")])
         with patch.object(self.t, "keys") as keys, self.assertRaisesRegex(RuntimeError, "Esc"):
             self.t.mount(self.foot)
-        self.assertEqual(keys.call_args_list, [call({vk.VK_SPACE}), call()] * 2)
+        self.assertEqual(keys.call_args_list, [call(), call({vk.VK_SPACE}), call()])
 
     def test_no_unwanted_space(self):
         with (
@@ -324,7 +364,7 @@ class RemountTests(unittest.TestCase):
             patch.object(
                 self.t,
                 "next",
-                side_effect=[self.foot, self.foot, self.foot, self.air, near, done, done],
+                side_effect=[self.foot, self.foot, self.foot, self.foot, self.air, near, done, done],
             ),
             patch.object(self.t, "keys") as keys,
             patch.object(self.t, "dismount", return_value=done) as end,
@@ -360,12 +400,12 @@ class RemountTests(unittest.TestCase):
         with (
             patch.object(self.t, "keys") as keys,
             patch.object(self.t, "next", side_effect=[self.foot, self.foot, self.foot, moved, moved, self.air]),
-            patch("travel.time.monotonic", side_effect=[0, 0, 3, 4, 4, 4, 4]),
+            patch("travel.time.monotonic", side_effect=[0, 0, 0, 0, 3, 4, 4, 4, 4, 4, 4]),
         ):
             self.assertEqual(self.t.restore_ride(self.foot, self.end, initial=True), self.air)
         held = [c.args[0] for c in keys.call_args_list if c.args and c.args[0]]
-        self.assertEqual(held, [{vk.VK_SPACE}, {vk.VK_SPACE}, {ord("S")}, {vk.VK_SPACE}, {vk.VK_SPACE}])
-        keys.assert_has_calls([call({ord("S")}), call(), *[call({vk.VK_SPACE}), call()] * 2])
+        self.assertEqual(held, [{vk.VK_SPACE}, {ord("S")}, {vk.VK_SPACE}])
+        keys.assert_has_calls([call({ord("S")}), call(), call(), call({vk.VK_SPACE}), call()])
 
     def test_interrupted_backstep_releases_s_without_forward_or_second_mount(self):
         with (

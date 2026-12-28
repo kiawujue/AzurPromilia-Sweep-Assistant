@@ -38,6 +38,7 @@ class Inventory:
         self.sample_key = None
         self.seed_slots = None
         self.crop_specs = {}
+        self.seed_returns = {}
         self.growing = Counter()
         self.fields = None
         self.growth_reduction = 0
@@ -58,6 +59,7 @@ class Inventory:
             {n: 4 for n in buildings} if capacities is None else capacities
         )
         self.completed = set()
+        self.ready_eggs = set()
         self.jobs = {}
         self.cooking_inputs = {}
         self.states = defaultdict(Counter)
@@ -80,6 +82,8 @@ class Inventory:
             self.states[number][state] += 1
             self.jobs[number, guid] = (pid, finished + remaining)
             complete = state == 4 and remaining == 0 and finished > 0
+            if complete and buildings.get(number) == "孵化桩":
+                self.ready_eggs.add((number, guid))
             if complete and buildings.get(number) != "孵化桩":
                 self.completed.add(
                     ((building_ids or {}).get(number, number), guid, pid)
@@ -180,9 +184,9 @@ class Inventory:
                 level, capacity = map(int, fields[1:])
                 if capacity > 0 and 0 <= level <= capacity:
                     satiety = level, capacity
-            elif fields[0] == "Y" and len(fields) == 7:
+            elif fields[0] == "Y" and len(fields) in (7, 9):
                 _, key, name, *values = fields
-                grade, seconds, amount, upgrade = map(int, values)
+                grade, seconds, amount, upgrade, *returns = map(int, values)
                 if (
                     name
                     and 1 <= grade <= 5
@@ -190,7 +194,7 @@ class Inventory:
                     and amount > 0
                     and 0 <= upgrade <= 10000
                 ):
-                    crops[key] = ((name, grade), (seconds, amount, upgrade))
+                    crops[key] = ((name, grade), (seconds, amount, upgrade), returns)
             elif fields[0] == "G" and len(fields) == 3:
                 growing[fields[1]] = int(fields[2])
             elif fields[0] == "F" and len(fields) == 4:
@@ -243,7 +247,9 @@ class Inventory:
         snapshot.seed_slots = seed_slots
         if farm and 0 <= farm[1] < 10000 and min(farm) >= 0:
             snapshot.fields, snapshot.growth_reduction, snapshot.extra_yield = farm
-            for key, (plant, spec) in crops.items():
+            for key, (plant, spec, returns) in crops.items():
+                if returns and min(returns) >= 0 and sum(returns) < 10000:
+                    snapshot.seed_returns[plant] = tuple(returns)
                 snapshot.crop_specs[plant] = spec
                 if growing.get(key, 0) > 0:
                     snapshot.growing[plant] += growing[key]

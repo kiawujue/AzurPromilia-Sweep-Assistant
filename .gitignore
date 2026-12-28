@@ -34,3 +34,7 @@ __pycache__/
 /Navigator/home_farm_daily/
 /Navigator/home_mill_cycle.json
 /Navigator/mixed-*.json
+/Navigator/combat-*.json
+/Navigator/capture-*.json
+/Navigator/chest-overview.json
+/Navigator/validation/*.csv

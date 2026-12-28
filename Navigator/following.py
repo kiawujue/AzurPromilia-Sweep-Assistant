@@ -13,11 +13,14 @@ EDITED_TURN_RADIUS = 3.0
 PLUNGE_HEIGHT = 30.0
 PLUNGE_RADIUS = 7.0
 FLOOR_TOLERANCE = 6.0
+FOOT_RADIUS = 1.0
+FOOT_HEIGHT = 0.50
 
 
 def floor_limited(frame, height):
     # Allow for the rider's offset above terrain, never a different floor far below.
-    return bool(getattr(frame, "mount_floor", False) and 0 <= frame.y - height <= FLOOR_TOLERANCE)
+    return bool(not getattr(frame, "tracking_feet", False)
+                and getattr(frame, "mount_floor", False) and 0 <= frame.y - height <= FLOOR_TOLERANCE)
 
 
 @dataclass(frozen=True)
@@ -132,6 +135,7 @@ class Path:
         self.edited = edited
         self.points = distinct(samples) if preserve else simplify(samples)
         self.gates = set()
+        self.hover_stops = ()
         if strict and vertices:
             def key(p):
                 return round(p.x, 3), round(p.y, 3), round(p.z, 3)
@@ -160,7 +164,15 @@ class Path:
             return True
         return bend(a, b, c) > math.radians(48)
 
+    def near_hover(self, p):
+        return any(stop.distance(p) < 12 for stop in self.hover_stops)
+
     def at_turn(self, p, f, tolerance=1.5):
+        if self.near_hover(p):
+            # Consecutive knots in a covered entrance can be <1 m apart.
+            return p.flat(f) <= 0.30 and (abs(p.y-f.y) <= 0.20 or floor_limited(f, p.y))
+        if getattr(f, "tracking_feet", False):
+            return p.flat(f) <= FOOT_RADIUS and abs(p.y-f.y) <= min(FOOT_HEIGHT, self.strict_height)
         if self.strict:
             radius = EDITED_TURN_RADIUS if self.edited else tolerance
             return p.flat(f) <= radius and (abs(p.y - f.y) <= self.strict_height or floor_limited(f, p.y))
@@ -183,9 +195,68 @@ class Path:
             (s - self.marks[i]) / (self.marks[i + 1] - self.marks[i]),
         )
 
+    def forward_contact(self, f, s, *, stop_at=None, include_current=False, previous=None):
+        """Return progress on a segment actually occupied by the rider.
+
+        Prefer the first matching segment at a crossing. Extending the old
+        tangent or passing over another floor does not establish contact.
+        """
+        start = self.segment(s)
+        end = len(self.points)-1 if stop_at is None else stop_at
+        if start >= end or (start+1 == end and not include_current):
+            return None
+        feet = getattr(f, "tracking_feet", False)
+        tolerance = min(self.strict_height, FOOT_HEIGHT if feet else 1.1)
+        hit = self._line_contact(f, start, end, tolerance)
+        # At sprint speed both frames can lie outside the line's radius.
+        # Interpolate only short, continuous samples of the same actor.
+        if (hit is None and previous is not None and previous.motion_ms is not None
+                and f.motion_ms is not None and 0 < f.motion_ms-previous.motion_ms <= 260
+                and previous.world == f.world and previous.current == f.current
+                and previous.mount == f.mount and previous.mount_entity == f.mount_entity
+                and not (previous.in_battle or f.in_battle)):
+            distance = math.dist((previous.x,previous.y,previous.z),(f.x,f.y,f.z))
+            if .4 < distance <= .036*(f.motion_ms-previous.motion_ms):
+                steps = math.ceil(distance/.3)
+                for j in range(steps-1,0,-1):
+                    hit = self._line_contact(mix(previous,f,j/steps), start, end, tolerance)
+                    if hit is not None:
+                        break
+        if hit is None or (not include_current and hit <= self.marks[start+1]):
+            return None
+        return max(s,hit)
+
+    def _line_contact(self, f, start, end, tolerance):
+        for i in range(start, end):
+            a, b = self.points[i:i+2]
+            # Most samples are on the current segment. Reject distant
+            # segments cheaply when recovering from a sideways detour.
+            if (not min(a.x,b.x)-FOOT_RADIUS <= f.x <= max(a.x,b.x)+FOOT_RADIUS
+                    or not min(a.z,b.z)-FOOT_RADIUS <= f.z <= max(a.z,b.z)+FOOT_RADIUS
+                    or not min(a.y,b.y)-tolerance <= f.y <= max(a.y,b.y)+tolerance):
+                continue
+            t = project(a, b, f)
+            point = mix(a, b, t)
+            tight = self.near_hover(point)
+            if (point.flat(f) > (.30 if tight else FOOT_RADIUS)
+                    or abs(point.y-f.y) > (min(.20,tolerance) if tight else tolerance)):
+                continue
+            return self.marks[i] + t * (self.marks[i+1]-self.marks[i])
+        return None
+
     def nearest_flat(self, f, minimum=0.0):
         """Project onto this leg in XZ, retaining the first station at a crossing."""
         best = min(self.length, max(0.0, minimum))
+        if self.strict and getattr(f, "tracking_feet", False) and len(self.points) > 1:
+            # A nearby return branch can be on the far side of a wall.
+            # Resume on the current checked edge until its end is reached.
+            i = self.segment(best)
+            a, b = self.points[i:i+2]
+            mark = self.marks[i+1]
+            station = self.marks[i] + project(a,b,f) * (mark-self.marks[i])
+            if self.corner(i+1) and not self.at_turn(b, f):
+                station = min(station, math.nextafter(mark, 0))
+            return max(best, station)
         distance = self.at(best).flat(f)
         for i, (a, b) in enumerate(pairwise(self.points)):
             if self.marks[i + 1] <= minimum:
@@ -203,12 +274,15 @@ class Path:
                 best = self.marks[i] + t * (self.marks[i + 1] - self.marks[i])
         return best
 
-    def locate(self, f, s, joining=False):
-        """Advance monotonically in a local window. Never jump across bends or stacked floors."""
-        best = s
-        dist = self.deviation(self.at(s), f)
+    def locate(self, f, s, joining=False, *, stop_at=None, previous=None):
+        """Reacquire an occupied line, otherwise track locally in route order."""
         limit = s + (16 if joining else 7)
         start = self.segment(s)
+        contact = self.forward_contact(f, s, stop_at=stop_at, include_current=True, previous=previous)
+        if contact is not None and (contact > limit or self.segment(contact) > start):
+            return contact
+        best = s
+        dist = self.deviation(self.at(s), f)
         for i in range(start, len(self.points) - 1):
             if self.marks[i] >= limit:
                 break
@@ -220,8 +294,7 @@ class Path:
                 self.marks[i]
                 + project(a, b, f, cruise=self.cruise) * (self.marks[i + 1] - self.marks[i]),
             )
-            # A rider drifting beyond the tangent must return to the turn
-            # before looking ahead on the outgoing edge.
+            # Without an actual line contact keep the upcoming turn active.
             if candidate >= self.marks[i + 1] and self.corner(i + 1) and not self.at_turn(b, f, 1.6):
                 candidate = math.nextafter(self.marks[i + 1], 0)
             if candidate < s:
@@ -259,26 +332,32 @@ class Path:
     def elevation(self, s, y, span=12):
         return max(abs(p.y - y) for _, p in self.ahead(s, span))
 
-    def straight(self, s):
-        """Usable run-up before braking for a turn or a vertical section."""
+    def straight(self, s, *, airborne=False):
+        """Available runway until a bend, a landing column or a steep ramp."""
         start = self.at(s)
         course = None
+        previous = start
         for station, p in self.ahead(s, 55):
-            if abs(p.y - start.y) > 2.8:
+            # A steady grade can be flown under boost, even when the
+            # overall height change exceeds a ground dash's tolerance.
+            if airborne and abs(p.y - previous.y) > 0.4 * p.flat(previous) + 0.03:
+                return previous.flat(start)
+            previous = p
+            if not airborne and abs(p.y - start.y) > 2.8:
                 return min(station - s, 2.8 * (station - s) / abs(p.y - start.y))
             i = bisect_right(self.marks, station) - 1
             if (
                 station == self.marks[i]
                 and 0 < i < len(self.points) - 1
-                and bend(*self.points[i - 1 : i + 2]) > math.radians(12 if self.preserve else 28)
+                and bend(*self.points[i - 1 : i + 2]) > math.radians(12 if airborne or self.preserve else 28)
             ):
-                return station - s
+                return start.flat(p) if airborne else station - s
             yaw = bearing(start, p)
             if course is None:
                 course = yaw
             elif yaw is None or abs(math.remainder(yaw - course, math.tau)) > 0.38:
-                return station - s
-        return min(55, self.length - s)
+                return start.flat(p) if airborne else station - s
+        return start.flat(previous) if airborne else min(55, self.length - s)
 
     def target(self, f, s, air):
         """Pure pursuit with shorter lookahead off-track and a hard corner gate."""

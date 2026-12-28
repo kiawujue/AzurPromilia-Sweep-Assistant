@@ -133,7 +133,9 @@ local function farmData()
                     local grade=math.max(1,t.cropStar)
                     local upgrade=t.harvestUpgrade and t.harvestUpgrade[1] and t.corpUpgrade[1] or 0
                     types[id]=true
-                    rows[#rows+1]=table.concat({'Y',id,name,grade,seconds,reward.minValue,upgrade},'~')
+                    local same=t.homeDropSeedId and t.homeDropSeedId[1] and t.corpUpgrade and t.corpUpgrade[2] or 0
+                    local higher=t.homeDropNextSeedId and t.homeDropNextSeedId[1] and upgrade or 0
+                    rows[#rows+1]=table.concat({'Y',id,name,grade,seconds,reward.minValue,upgrade,same,higher},'~')
                 end
             end
         end

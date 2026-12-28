@@ -7,12 +7,18 @@ from time import strftime
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QFrame, QHBoxLayout, QLabel, QPushButton, QTextEdit, QVBoxLayout,
+    QApplication,
+    QCheckBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QTextEdit,
+    QVBoxLayout,
 )
 
 from launch import LOG
 from theme import icon
-
 
 COLORS = {
     "任务": "#235fb7", "进度": "#235fb7", "传送": "#235fb7", "战斗": "#235fb7",
@@ -23,6 +29,14 @@ COLORS = {
 
 def important(text):
     """Whitelist high-level events. Keep the original diagnostics on disk."""
+    if text.startswith("特技结束"):
+        return "成功", text
+    if text.startswith("特技施放"):
+        return "战斗", text
+    if text.startswith("特技恢复"):
+        return "恢复", text
+    if text.startswith(("特技选宠", "特技挑战", "特技进度", "特技换队")):
+        return "进度", text
     if text.startswith(("混合扫荡", "串点复核")):
         return "进度", text
     if text.startswith(("停止 · ", "停止  ·  ")):
@@ -216,7 +230,7 @@ class RunLog(QFrame):
         if message and not (self.last and self.last[1] in message):
             self.add("错误" if failed else "任务", message)
         elif not message and self.last and self.last[0] != "错误" and "停止" not in self.last[1] and (
-            failed or not self.last[1].startswith(("扫荡结束", "路径测试完成", "扫荡测试结束", "两图宝箱扫荡结束", "防御测试结束"))
+            failed or not self.last[1].startswith(("扫荡结束", "路径测试完成", "扫荡测试结束", "两图宝箱扫荡结束", "防御测试结束", "特技结束"))
         ):
             self.add("错误" if failed else "任务", "运行异常结束" if failed else "运行结束")
         self.active = False

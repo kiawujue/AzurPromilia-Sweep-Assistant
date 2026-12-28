@@ -80,7 +80,9 @@ class MotionTests(TestCase):
                 t.replay(edge, start)
             self.assertEqual(launch.call_count, int(mount == 0))
             commands = [call.args[0] for call in keys.call_args_list]
-            self.assertEqual(commands[0], {vk.VK_SPACE})
+            # This departure has horizontal runway. Start climbing and
+            # moving in one state instead of hovering over the old pin.
+            self.assertEqual(commands[0], {ord("W"), vk.VK_SPACE})
             self.assertIn(ord("W"), commands[1])
             self.assertTrue(all(vk.VK_CONTROL not in command for command in commands))
             self.assertEqual(edge.points, original)
@@ -146,7 +148,7 @@ class MotionTests(TestCase):
         t = travel.Travel(Mock(), Mock())
         with patch.object(t, "keys") as keys:
             for i, z in enumerate((0, 4, 2, 5)):
-                f = replace(state(), seq=i, forward=(0, 0, 1), x=0, y=0, z=z)
+                f = replace(state(), seq=i, forward=(0, 0, 1), x=0, y=0, z=z, locked=0)
                 target, yaw = b.target(f, b.locate(f, 0), False)
                 self.assertEqual(yaw, None if z == 5 else 0)
                 self.assertIs(t.follow_view(f, target, yaw), f)
@@ -157,25 +159,23 @@ class MotionTests(TestCase):
             keys.assert_not_called()
 
     @patch.object(travel.background, "enabled", True)
-    def test_background_curves_do_not_pan_while_moving(self):
-        t = travel.Travel(Mock(), Mock())
+    def test_background_curves_keep_panning_without_releasing_w(self):
         target = XYZ(4, 0, 12)
-        with patch.object(t, "align_route") as align, patch.object(t, "keys") as keys:
-            for mount in (0, 6):
-                f = replace(state(), forward=(0, 0, 1), mount=mount)
-                t.held = {ord("W")}
-                for angle in (12, 30, -45, 59):
-                    self.assertIs(t.follow_view(f, target, math.radians(angle)), f)
-                t.d.turn.assert_not_called()
-                keys.assert_not_called()
-                align.assert_not_called()
-                t.follow_view(f, target, math.radians(90))
-                align.assert_called_once()
-                align.reset_mock()
-                t.held.clear()
-                t.follow_view(f, target, math.radians(30))
-                align.assert_called_once()
-                align.reset_mock()
+        for mount in (0, 6):
+            t = travel.Travel(Mock(), Mock())
+            t.held = {ord("W")}
+            t.keys = Mock()
+            t.align_route = Mock()
+            for seq,angle in enumerate((12,30,-45,59,90,-6)):
+                f = replace(state(), seq=seq, forward=(0,0,1), locked=0, mount=mount)
+                with patch("travel.time.monotonic",return_value=seq*.2):
+                    for _ in range(2):
+                        self.assertIs(t.follow_view(f, target, math.radians(angle)), f)
+                self.assertEqual(t.d.turn.call_count,seq+1)
+                self.assertGreater(t.d.turn.call_args.args[0]*angle,0)
+            t.keys.assert_not_called()
+            t.align_route.assert_not_called()
+            self.assertEqual(t.held,{ord("W")})
 
     def test_hairpin_does_not_jump_to_return_leg(self):
         path = Path([XYZ(x, 0, 0) for x in [0, 1, 2, 15, 14, 4, 0]])
@@ -184,6 +184,48 @@ class MotionTests(TestCase):
         self.assertEqual(path.locate(XYZ(14, 0, 0), 12), 15)
         self.assertEqual(path.target(XYZ(12, 0, 0), 12, True)[0], XYZ(15, 0, 0))
         self.assertEqual(path.target(XYZ(15, 0, 0), 15, True)[1], -math.pi / 2)
+
+    def test_line_contact_can_advance_over_multiple_gates_without_visiting_them(self):
+        points = [XYZ(0,10,0),XYZ(0,10,10),XYZ(15,10,10),XYZ(15,20,30)]
+        path = Path(points,preserve=True,strict=True,vertices=points)
+        station = path.locate(XYZ(15,15,20), 4)
+        self.assertAlmostEqual(station,25+math.hypot(5,10))
+        self.assertLess(path.locate(XYZ(15,22,20),4),path.marks[1])
+        self.assertLess(path.locate(XYZ(0,10,18),4),path.marks[1])
+        self.assertLess(path.locate(XYZ(15,15,20),4,stop_at=2),path.marks[1])
+        self.assertIsNone(path.forward_contact(XYZ(0,10,3),station))
+
+    def test_line_contact_on_vertical_leg_uses_actual_height(self):
+        points = [XYZ(0,10,0),XYZ(0,10,10),XYZ(0,30,10),XYZ(12,30,10)]
+        path = Path(points,strict=True,preserve=True,vertices=points)
+        self.assertAlmostEqual(path.locate(XYZ(.1,19,10),6),19)
+        self.assertAlmostEqual(path.locate(XYZ(8,30,10),19),38)
+        self.assertIsNone(path.forward_contact(XYZ(8,10,10),6))
+
+    def test_sprint_contact_between_readings_does_not_bridge_a_teleport(self):
+        points = [XYZ(0,10,0),XYZ(0,10,10),XYZ(15,10,10)]
+        path = Path(points,strict=True,preserve=True,vertices=points)
+        a = replace(state(),x=6,y=10,z=8,mount=6,in_battle=False,motion_ms=1500)
+        b = replace(a,z=12,motion_ms=1660)
+        self.assertEqual(path.locate(b,7,previous=a),16)
+        for invalid in (replace(a,motion_ms=1000), replace(a,motion_ms=1655),
+                        replace(a,current=9), replace(a,mount=0), replace(a,world=-1)):
+            self.assertIsNone(path.forward_contact(b,7,previous=invalid))
+
+    def test_repeated_pans_follow_changed_pitch_on_same_edge_without_dropping_w(self):
+        t = travel.Travel(Mock(),Mock(),transit=True)
+        t.held = {87}
+        t.keys = Mock()
+        points = [XYZ(0,10,0),XYZ(0,50,40)]
+        for i in range(7):
+            f = replace(state(),mount=6,x=0,y=10+i,z=i,forward=(0,0,1),seq=i,locked=0)
+            t.pan_route(f,0.,i*.2,points=points)
+        self.assertEqual(t.d.turn.call_count,7)
+        for cmd in t.d.turn.call_args_list:
+            self.assertLess(cmd.args[1],-350)
+        t.pan_route(replace(f,locked=9,seq=10),0.,2,points=points)
+        self.assertEqual(t.d.turn.call_count,7)
+        t.keys.assert_not_called()
 
     def test_short_steep_climb_summons_even_if_recorded_on_foot(self):
         start = replace(state(), x=0, y=100, z=0, forward=(0, 0, 1))
@@ -205,7 +247,7 @@ class MotionTests(TestCase):
     def test_battle_rejoin_uses_nearest_segment_even_after_a_turn(self):
         path = Path([XYZ(0, 100, 0), XYZ(6, 100, 0), XYZ(6, 100, 10), XYZ(0, 100, 10)])
         f = replace(state(), x=3, y=100, z=10, in_battle=False)
-        self.assertEqual(path.locate(f, 0, joining=True), 3)
+        self.assertEqual(path.locate(f, 0, joining=True), 19)
         upper = Path([XYZ(0, 100, 0), XYZ(1, 115, 0)])
         self.assertEqual(upper.locate(replace(f, y=115), 0, joining=True), 0)
         t = travel.Travel(Mock(), Mock(), transit=True, after_battle=True)
@@ -405,6 +447,50 @@ class MotionTests(TestCase):
             self.assertEqual(t.replay(routes.Route(1, pts), f), end)
         self.assertIn({ord("S")}, [c.args[0] for c in keys.call_args_list if c.args])
         t.d.turn.assert_not_called()
+
+    def test_rejoin_remount_does_not_dive_back_to_ground_pin(self):
+        ground = replace(state(), x=0, y=10, z=-2.7, mount=0, in_battle=False, forward=(0, 0, 1))
+        rider = replace(ground, mount=6, y=13.7, mount_floor=False)
+        gate, goal = XYZ(0, 13.75, 6), XYZ(0, 15.5, 24)
+        route = safe_route.Flight([XYZ(0, 10, 0), gate, goal], False)
+        t = travel.Travel(Mock(), Mock(), transit=True, after_battle=True)
+        t.auto_terrain = True
+        with (patch.object(t, "rejoin", return_value=(0, rider)),
+              patch.object(t, "next", side_effect=StopIteration),
+              patch.object(t, "replay_speed") as steer, self.assertRaises(StopIteration)):
+            t.follow_leg(ground, goal, route)
+        self.assertIn(ord("W"), steer.call_args.args[1])
+        self.assertNotIn(vk.VK_CONTROL, steer.call_args.args[1])
+
+    def test_mounted_rejoin_can_boost_a_shorter_straight_but_not_at_the_line(self):
+        t = travel.Travel(Mock(), Mock(), transit=True)
+        f = replace(state(), mount=6, forward=(0, 0, 1), boost_ready=True, sprint_duration=2.0)
+        with patch.object(t, "keys"):
+            t.replay_speed(f, {ord("W")}, 6, 0, rejoining=True)
+            t.replay_speed(f, {ord("W")}, 14, 1)
+            t.d.key.assert_not_called()
+            t.replay_speed(f, {ord("W")}, 14, 2, rejoining=True)
+        t.d.key.assert_called_once_with(vk.VK_SHIFT)
+
+    def test_mounted_boost_uses_all_directions_and_keeps_pitch(self):
+        f = replace(state(), mount=6, forward=(0, -0.5, 0.866), boost_ready=True)
+        for direction in travel.DIRECTIONS:
+            with self.subTest(direction=direction):
+                t = travel.Travel(Mock(), Mock(), transit=True)
+                chord = set(map(ord, direction)) | {vk.VK_SPACE}
+                with patch.object(t, "keys") as keys:
+                    t.replay_speed(f, {vk.VK_SPACE}, 60, 0)
+                    t.d.key.assert_not_called()
+                    t.replay_speed(f, chord, 23, 1)
+                    keys.assert_called_with(chord)
+                    t.d.key.assert_called_once_with(vk.VK_SHIFT)
+
+    def test_air_runway_ends_before_steep_dive_or_sharp_turn(self):
+        points = [XYZ(0, 30, 0), XYZ(0, 27, 10), XYZ(0, 20, 32)]
+        for stop in (XYZ(0, 9, 32), XYZ(0, 10, 36), XYZ(35, 20, 32)):
+            path = Path([*points, stop], preserve=True)
+            self.assertAlmostEqual(path.straight(0, airborne=True), 32)
+            self.assertLess(path.straight(0), 10)
 
     def test_boost_and_corner_braking(self):
         t = travel.Travel(Mock(), Mock())

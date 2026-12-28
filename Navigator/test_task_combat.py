@@ -1,0 +1,345 @@
+"""Scheduled and mixed sweeps must agree on every combat participant."""
+
+from contextlib import ExitStack
+from dataclasses import replace
+from functools import partial
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+import launch
+import model
+import rotation
+import tasks
+import tracker
+import travel
+from mixed_sweep import Stop
+from sweep_progress import slot_of
+from test_combat import default_plan_book, state
+
+
+class TaskCombatTests(TestCase):
+    def setUp(self):
+        self.enterContext(default_plan_book())
+        self.enterContext(patch.object(tracker, "log"))
+        self.enterContext(patch.object(tracker.catch_rules, "load", return_value=[]))
+        self.enterContext(patch("home_idle.checkpoint", return_value=None))
+        self.catalog = model.spawn_groups()
+        by_id = {p.object_id: p for p in self.catalog.values() if p.world == 100}
+        self.start, self.pair, self.other = (by_id[i] for i in (6101581, 6101682, 6101586))
+        self.rows = [(self.pair.line, self.pair.pet, False, True)]
+        self.regular = list(tracker.resolve_stops(self.rows, self.catalog))
+        self.targets = tracker.SweepTargets(self.regular)
+        self.driver = Mock(spot=self.start, pet=self.start.pet, capture_only=False,
+                           mixed=None, departing=False, scheduled_stops=self.regular)
+        self.driver.sweep_progress = tracker.SweepProgress(
+            100, {6101581, 6101682}, Mock(), targets=self.targets
+        )
+        self.driver.prepare_opener.side_effect = lambda plan, f, **kwargs: f
+        self.frame = replace(
+            state(), x=self.start.x, y=self.start.y, z=self.start.z, world=100,
+            forward=(0, 0, 1), scanned=True, in_battle=True, locked=94715,
+            attackers={94715, 94722, 99},
+            groups={6101581: (5024, "0", "L"), 6101682: (5184, "11", "L"),
+                    6101586: (5024, "1", "L")},
+            foes={94715: slot_of(self.pair.sites[0]), 94722: slot_of(self.pair.sites[1]),
+                  99: slot_of(self.other)},
+            monsters={e: model.Monster(e, 500093, self.start.x + d, self.start.y, self.start.z)
+                      for e, d in ((94715, 4.5), (94722, 5.1), (99, 1))},
+        )
+
+    def departure(self):
+        check = partial(tracker.finish_combat, self.driver, rotation.DEFAULT, [], set())
+        return tracker.DepartureBattle(self.driver, check, tracker.RotationProgress())
+
+    def after(self, *dead):
+        f = self.frame
+        bits = "".join("0" if i in dead else "1" for i in (94715, 94722))
+        return replace(f, seq=f.seq + len(dead), locked=99, attackers={99},
+                       groups={**f.groups, 6101682: (5184, bits, "L")},
+                       monsters={e: m for e, m in f.monsters.items() if e not in dead},
+                       foes={e: k for e, k in f.foes.items() if e not in dead})
+
+    def test_scheduled_and_mixed_clear_both_actors_before_departing(self):
+        for mixed in (False, True):
+            with self.subTest(mixed=mixed), patch.object(tracker, "Travel") as mover:
+                d = self.driver
+                d.reset_mock()
+                d.departing = False
+                d.spot = self.start
+                f = self.frame
+                current = replace(
+                    f, locked=0, in_battle=False, attackers=set(),
+                    groups={**f.groups, 6101581: (5024, "1", "L")},
+                    foes={**f.foes, 94714: slot_of(self.start)},
+                    monsters={**f.monsters, 94714: model.Monster(
+                        94714, self.start.pet, self.start.x, self.start.y, self.start.z
+                    )},
+                )
+                events = []
+                d.wait.side_effect = lambda *args, **kwargs: current
+                d.release_lock.side_effect = lambda: events.append("unlock")
+                d.transfer.return_value = current
+
+                def fight(battle):
+                    nonlocal current
+                    self.assertFalse(d.departing)
+                    events.append(battle.attacker)
+                    if not battle.attacker:
+                        battle.progress.on_scan(f)
+                        current = replace(f, attackers={99})
+                        battle.cleared = True
+                    elif battle.attacker == 94715:
+                        current = self.after(94715)
+                    elif battle.attacker == 94722:
+                        current = self.after(94715, 94722)
+                    else:
+                        self.fail("同种但未选入任务的近处敌人不应被攻击")
+
+                with patch.object(tracker.Battle, "run", fight):
+                    if mixed:
+                        d.mixed = object.__new__(tracker.MixedSweep)
+                        d.mixed.targets = self.targets
+                        d.mixed.by_line = {area.line: (area, form, groups)
+                                           for area, form, groups in self.regular}
+                        d.mixed.completed = set()
+                        d.sweep_progress = None
+                        stop = Stop("奇波扫荡", self.start, self.start.line, self.start.pet, False)
+                        d.mixed.encounter(d, current, stop, Mock(), False)
+                    else:
+                        tracker.Driver.run_sweep(d, [self.start.line], self.start.pet,
+                                                 scheduled=True)
+                self.assertEqual(events, [0, 94715, 94722, "unlock"])
+                self.assertTrue(d.departing)
+                self.assertEqual(d.spot, self.start)
+                mover.return_value.mount.assert_not_called()
+
+    def test_only_exact_live_scheduled_slots_count(self):
+        f = self.frame
+        for frame in (
+            replace(f, attackers={99}, locked=99),
+            replace(f, foes={94715: (6101682, 5184, 2)}),
+            replace(f, foes={94715: (6101682, 999, 0)}),
+            replace(f, enemy_hp={94715: 0, 94722: 0}),
+            replace(f, world=101),
+            replace(f, mount=6),
+            replace(f, monsters={94715: replace(f.monsters[94715], pet=500001)}),
+        ):
+            self.assertFalse(self.departure().needs_check(frame))
+        self.assertEqual(self.departure().choose(replace(f, attackers=set()))[0], 94715)
+
+    def test_scan_gap_and_lost_aggro_cannot_complete_the_fight(self):
+        check = self.departure()
+        check.observe(self.frame)
+        gap = replace(self.frame, monsters={}, attackers=set(), locked=0, foes={})
+        self.assertTrue(check.needs_check(gap))
+        self.assertIsNone(check.choose(gap))
+        self.assertEqual(check.choose(self.after(94715))[0], 94722)
+        self.assertFalse(check.needs_check(self.after(94715, 94722)))
+
+    def test_new_arrival_during_cleanup_is_also_required(self):
+        check = self.departure()
+        f = replace(self.frame, attackers={94715})
+        check.observe(f)
+        self.assertEqual(list(check.pending.values()), [94715])
+        followup = replace(self.after(94715), attackers={94722, 99})
+        self.assertEqual(check.choose(followup)[0], 94722)
+        self.assertEqual(list(check.pending.values()), [94722])
+        self.assertFalse(check.needs_check(replace(followup, enemy_hp={94722: 0})))
+
+    def test_unknown_actor_requires_confirmation_before_moving(self):
+        f = self.frame
+        gap = replace(f, seq=f.seq + 1, attackers=set(), locked=0, monsters={}, foes={})
+        check = self.departure()
+        check.observe(f)
+        self.driver.wait.side_effect = [gap, self.after(94715), self.after(94715, 94722)]
+        with patch.object(tracker.Battle, "run") as fight:
+            tracker.leave_cleared_station(self.driver, gap, check)
+        fight.assert_called_once()
+        self.assertTrue(self.driver.departing)
+        self.assertFalse(check.pending)
+
+    def test_unconfirmed_task_cannot_be_counted_as_complete(self):
+        check = self.departure()
+        check.observe(self.frame)
+        gap = replace(self.frame, attackers=set(), locked=0, monsters={}, foes={})
+        self.driver.wait.return_value = gap
+        with patch.object(tracker.time, "monotonic", side_effect=[0, 1, 5, 6]):
+            with self.assertRaisesRegex(tracker.CombatStalled, "未完成"):
+                tracker.leave_cleared_station(self.driver, gap, check)
+        self.assertFalse(self.driver.departing)
+
+    def test_ignored_station_and_unselected_sibling_are_not_tasks(self):
+        area, form, groups = self.regular[0]
+        targets = self.driver.sweep_progress.targets = tracker.SweepTargets()
+        targets.add(area, form, groups, {area.line})
+        self.assertFalse(self.departure().needs_check(self.frame))
+        targets.add(model.singles(area)[1], form, groups)
+        self.assertEqual(self.departure().choose(self.frame)[0], 94722)
+
+    def test_late_task_arrival_interrupts_takeoff(self):
+        d = self.driver
+        mover = travel.Travel(d, Mock(), transit=True)
+        mover.sweep_leg = True
+        mover.keys = Mock()
+        mover.next = Mock(return_value=self.frame)
+        check = self.departure()
+        idle = replace(self.frame, attackers={99}, locked=0)
+        tracker.leave_cleared_station(d, idle, check)
+        self.assertFalse(mover.needs_battle(idle))
+        self.assertIs(mover.mount(idle), self.frame)
+        self.assertTrue(mover.needs_battle(self.frame))
+        self.assertTrue(mover.combat_blocks_mount(self.frame))
+        self.assertFalse(any(c.args and c.args[0] for c in mover.keys.call_args_list))
+
+    def test_distant_queued_station_is_combat_only_even_without_mixing(self):
+        a, b = self.other, self.pair
+        items = [[100, 0, a.pet, None], [100, 0, b.pet, None]]
+        combat = []
+        with patch.object(tasks, "resolve_task", return_value={
+            "sweep": [b.line], "pet": b.pet, "family": False,
+        }):
+            shared = tasks.shared_targets(Mock(catalog=self.catalog), items, 0,
+                                          {"sweep": [a.line]}, combat=combat)
+        self.assertEqual(shared, [])
+        self.assertEqual(combat, self.rows)
+
+    def test_launcher_passes_full_roster_to_both_worker_modes(self):
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(launch, "DATA", Path(tmp)),
+            patch.object(tracker, "DATA", Path(tmp)),
+            patch.object(launch, "game_pid", return_value=1),
+            patch.object(launch, "CANCEL"),
+            patch("route_preview.reset_navigation"),
+            patch.object(launch.shell, "ShellExecuteEx", return_value={"hProcess": 1}) as start,
+        ):
+            for mixed in (None, {"round": [1, 1], "radius": 10, "stops": []}):
+                with self.subTest(mixed=bool(mixed)):
+                    launch.start(self.start.line, scheduled=True, combat_targets=self.rows,
+                                 mixed=mixed, task_started=1)
+                    flags = start.call_args.kwargs["lpParameters"].split()
+                    d = Mock()
+                    with patch("sys.argv", flags), tracker.sweep_session(d, scheduled=True):
+                        self.assertEqual(d.scheduled_stops[0][0], self.pair)
+                        if mixed:
+                            self.assertTrue(d.mixed.targets(self.frame, 94715, self.frame.monsters[94715]))
+                    self.assertFalse(list(Path(tmp).glob("*.json")))
+
+
+class MixedChainArrivalTests(TestCase):
+    """The 6 → 10 segment of the light-element sweep has three intermediate fights."""
+
+    def setUp(self):
+        self.enterContext(patch.object(tracker, "log"))
+        self.enterContext(patch.object(tracker, "DATA", Path(self.enterContext(TemporaryDirectory()))))
+        catalog = model.spawn_groups()
+        areas = {(s.object_id, s.group_id): s for s in catalog.values() if s.world == 100}
+        self.points = [areas[key] for key in (
+            (6101682, 5184), (6101586, 5024), (6101597, 5046), (6101263, 5239), (6101679, 5184)
+        )]
+        self.other = areas[6101263, 5047]
+        self.steps = [(s.line, str(i)) for i, s in enumerate(self.points[1:], 7)]
+        config = {
+            "round": [1, 1], "radius": 100, "avoid": False,
+            "stops": [(s.line, None, False, True) for s in self.points[1:]],
+            "planned_paths": {str(i): [[s.x, s.y, s.z] for s in (a, b)]
+                              for i, (a, b) in enumerate(zip(self.points, self.points[1:]), 7)},
+        }
+        self.mix = tracker.MixedSweep(config, self.enterContext(ExitStack()))
+        self.frame = replace(
+            state(), seq=20, world=100, mount=6, locked=0, scanned=True, in_battle=False,
+            groups={6101679: (5184, "11", "L")}, foes={}, monsters={},
+        )
+
+    def test_unknown_or_cached_stops_are_not_collapsed_into_ten(self):
+        for mask in (None, "0", "?"):
+            with self.subTest(mask=mask):
+                groups = dict(self.frame.groups)
+                if mask:
+                    groups.update({s.object_id: (s.group_id, mask, "C") for s in self.points[1:4]})
+                links = list(self.mix.chain_links(self.steps, replace(self.frame, groups=groups)))
+                self.assertEqual([l.key for l in links], ["7", "8", "9", "10"])
+                self.assertTrue(all(len(l.points) == 2 for l in links))
+
+    def test_loaded_empty_stop_still_skips_and_protected_stop_is_not_attacked(self):
+        groups = {**self.frame.groups, 6101586: (5024, "0", "L")}
+        rare = self.points[2]
+        protected = Stop("特殊奇波捕捉", rare, rare.object_id, None, False)
+        with patch.object(self.mix, "available", return_value=[protected]):
+            links = list(self.mix.chain_links(self.steps, replace(self.frame, groups=groups)))
+        self.assertEqual([l.key for l in links], ["9", "10"])
+
+    def test_full_chain_dismounts_and_fights_each_live_stop_in_order(self):
+        current = self.frame
+        driver = Mock(spot=self.points[0], mixed=self.mix, capture_only=False,
+                      deadline=10, sweep_progress=None, departing=False)
+        driver.wait.side_effect = lambda *args, **kwargs: current
+        mover = travel.Travel(driver, Mock(), transit=True)
+        mover.sweep_leg = True
+        events = []
+
+        def arrive(approach, flight):
+            nonlocal current
+            point = approach.spot
+            active = self.other if point.object_id == self.other.object_id else point
+            actor = model.Monster(88, active.pet, active.x, active.y, active.z)
+            current = replace(
+                current, seq=current.seq + 10, x=active.x, y=active.y, z=active.z,
+                mount=6, groups={active.object_id: (active.group_id, "1" * active.capacity, "L")},
+                monsters={88: actor}, foes={88: slot_of(active)},
+            )
+            self.assertFalse(approach.scan_station(current))
+
+        def land(*args, **kwargs):
+            nonlocal current
+            current = replace(current, mount=0)
+            return current
+
+        def fight(battle):
+            nonlocal current
+            self.assertEqual(current.mount, 0)
+            point = battle.spot
+            self.assertEqual(slot_of(point), current.foes[88])
+            events.append(point.object_id)
+            battle.cleared = True
+            current = replace(current, monsters={}, foes={},
+                              groups={point.object_id: (point.group_id, "0" * point.capacity, "L")})
+
+        with (
+            default_plan_book(),
+            patch("home_idle.checkpoint", return_value=None),
+            patch.object(tracker.catch_rules, "load", return_value=[]),
+            patch.object(travel.Travel, "run", arrive),
+            patch.object(travel.Travel, "keys"),
+            patch.object(travel.Travel, "dismount", land),
+            patch.object(tracker.Battle, "run", fight),
+        ):
+            links = self.mix.chain_links(self.steps, current)
+            self.mix.fly_links(mover, current, links, None, False)
+        self.assertEqual(events, [6101586, 6101597, 6101263, 6101679])
+
+    def test_number_nine_keeps_route_id_and_rebinds_live_variant(self):
+        planned = self.points[3]
+        groups = {**self.frame.groups, planned.object_id: (self.other.group_id, "1", "C")}
+        f = replace(self.frame, groups=groups, x=planned.x, y=planned.y, z=planned.z)
+        stop = next(link.stop for link in self.mix.chain_links(self.steps, f) if link.key == "9")
+        self.assertEqual(stop.ident, planned.line)
+        self.assertEqual(stop.point.group_id, self.other.group_id)
+        stale = replace(f, groups={planned.object_id: (self.other.group_id, "0", "C")})
+        scan = tracker.StationScan(stop.point, local_only=True)
+        self.assertFalse(any(scan(replace(stale, seq=i)) for i in range(20, 24)))
+        actor = model.Monster(88, planned.pet, planned.x, planned.y, planned.z)
+        current = replace(f, seq=35, foes={88: slot_of(planned)}, monsters={88: actor},
+                          groups={planned.object_id: (planned.group_id, "1", "L")})
+
+        def wait(ready, **kwargs):
+            self.assertFalse(ready(replace(stale, seq=21)))
+            self.assertTrue(ready(current))
+            return current
+
+        station, latest = self.mix.verify_stop(Mock(wait=wait), stop, stale)
+        self.assertIs(latest, current)
+        self.assertEqual(slot_of(station), slot_of(planned))
+        self.assertEqual(station.pet, planned.pet)

@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from itertools import pairwise
 
 import sweep
+import terrain_routes
 from following import XYZ, mix, simplify
 from model import MAPS
 
@@ -124,15 +125,21 @@ class Shape:
         self.file = None if recording else filename(world, pet, mode)
         self.movable_stops = mode != "chests"
         self.originals = {}
+        self.generated_lines = set()
         self.recorded = False
         if recording:
             tracks, document = recording
             self.recorded = document["schema"] == 2
             for line, track in tracks.items():
                 # Reduce each F7 interval separately. Never simplify across a stop.
-                points = simplify(track.points)
+                if getattr(track, "generated", False):
+                    self.generated_lines.add(line)
+                    points = track.points
+                else:
+                    points = simplify(track.points)
                 self.originals[line] = points
         self.world = world
+        self.system = recording is None and mode in (0, 3)
         self.history = []
         self.active = None
         self.error = ""
@@ -188,9 +195,16 @@ class Shape:
         self.edges = []
         self.base = {}
         self.defaults = {}
+        self.high_exits = set()
         self.selection = set()
         heights, curves = data.get("heights", {}), data.get("curves", {})
         anchors = data.get("anchors", {})
+        # An older hand-edited file was drawn against straight defaults.
+        # Keep that exact baseline, even for the parts it didn't serialize.
+        self.automatic = self.system and (
+            data.get("air_routes") == terrain_routes.VERSION or not (heights or curves or anchors)
+        )
+        generate = self.automatic and not terrain_routes.DISABLED.is_file()
         prev = None
         if self.start is not None:
             p = self.start
@@ -199,6 +213,8 @@ class Shape:
         for s in stops:
             original = self.originals.get(s.line)
             default = original[-1] if original else s
+            if generate:
+                default = terrain_routes.landing(self.world, s)
             self.base[s.line] = (default.x, default.y, default.z, (0, 0), (0, 0))
             x, z, left, right = anchors.get(
                 str(s.line), (default.x, default.z, (0, 0), (0, 0))
@@ -238,6 +254,12 @@ class Shape:
                     (p.x, p.y, p.z, (0, 0), (0, 0))
                     for p in original[int(bool(skip)) : -1]
                 ]
+            elif generate:
+                a = self.catalogue.get(prev.line, prev)
+                defaults = [
+                    (p.x, p.y, p.z, (0, 0), (0, 0))
+                    for p in terrain_routes.points(self.world, a, s)
+                ]
             self.defaults[key] = defaults
             vertices = [
                 Knot(x, y, z, tuple(l), tuple(r))
@@ -248,8 +270,17 @@ class Shape:
             )
             edge.rebuild()
             self.edges.append(edge)
+            if (generate or s.line in self.generated_lines) and terrain_routes.high_exit(edge.knots):
+                self.high_exits.add(s.line)
             prev = end
         self.active = None
+
+    @property
+    def awaiting_terrain(self):
+        if not self.high_exits:
+            return set()
+        return {e.knots[-1].line for e in self.edges
+                if e.knots[-1].line in self.high_exits and not self.changed(e)}
 
     def validate(self):
         _, cx, cz, size = MAPS[self.world]
@@ -343,12 +374,17 @@ class Shape:
         if self.error:
             raise ValueError(self.error)
         data = {} if current_only else deepcopy(self.data)
+        if self.automatic and not current_only:
+            data["air_routes"] = terrain_routes.VERSION
         heights = data.setdefault("heights", {})
         anchors = data.setdefault("anchors", {})
         curves = data.setdefault("curves", {})
         for e in self.edges:
             k = e.knots[-1]
             x, y, z, left, right = self.base[k.line]
+            if current_only and self.system:
+                pin = self.catalogue[k.line]
+                x, y, z = pin.x, pin.y, pin.z
             if (k.x, k.z, k.left, k.right) == (x, z, left, right):
                 anchors.pop(str(k.line), None)
             else:
@@ -358,7 +394,10 @@ class Shape:
             else:
                 heights[str(k.line)] = k.y
             vertices = [v.geometry() for v in e.knots[1:-1]]
-            if vertices == self.defaults[e.key]:
+            # Freeze the knots beside a moved station. A later background
+            # survey of another route sharing the pair must not alter them.
+            explicit = self.automatic and self.changed(e)
+            if vertices == self.defaults[e.key] and not (self.system and vertices and (current_only or explicit)):
                 curves.pop(e.key, None)
             else:
                 curves[e.key] = vertices

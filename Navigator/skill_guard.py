@@ -145,15 +145,23 @@ class Predictor:
             if not last or (b.owner, b.skill) != (last.owner, last.skill):
                 continue
             action = response(b.damage)
-            if not action or b.target not in (0, s.hero):
+            if b.target not in (0, s.hero):
                 continue
             eta = intercept(last, b, (s.ms - old.ms) / 1000)
             if eta is not None:
                 reason = f"弹道 {b.skill} · 弹体 #{b.entity} · 来源 #{b.owner} · 预计 {eta:.2f} 秒"
                 self.pending.append((eta, action, key, reason))
 
-    def sample(self, *, dodge=True, parry=True):
-        options = [v for v in self.pending if v[2] not in self.used]
+    def sample(self, *, dodge=True, parry=True, travelling=False, shots_only=False):
+        options = []
+        for eta, action, key, reason in self.pending:
+            if key in self.used or (shots_only and key[0] != "shot"):
+                continue
+            if travelling and key[0] == "shot":
+                # An incoming projectile can outlive its caster and combat flag.
+                action = "parry" if parry else "dodge"
+            if action:
+                options.append((eta, action, key, reason))
         if not dodge:
             options = [v for v in options if parry and v[1] == "parry"]
         s = self.previous
@@ -275,6 +283,16 @@ class Watch:
             if now >= self.warn_at:
                 self.log("Lua 敌方技能采样不可用，暂停自动防御")
                 self.warn_at = now + 8
+
+    def travel_key(self, f):
+        now = time.monotonic()
+        if not self.observe(now, f):
+            return
+        cue = self.predictor.sample(dodge=self.dodge, parry=self.parry,
+                                    travelling=True, shots_only=not self.ready)
+        if cue:
+            self.log("赶路防御 · " + self.predictor.reason)
+            return "right" if cue == "parry" and self.parry else "dodge"
 
     def sample(self, now):
         if self.ready:

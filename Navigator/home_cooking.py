@@ -204,7 +204,8 @@ def targets(pid, cfg):
 
 def start_count(pid, cfg):
     owner = cfg.get("dish_targets", {}).get(str(BASE.get(pid)), pid)
-    return cfg["thresholds"].get(str(owner), 1)
+    value = cfg.get("thresholds", {}).get(str(owner), 1)
+    return max(1, min(PRODUCT_STATS[pid][0], value)) if type(value) is int else 1
 
 
 def forecast(pid, cfg, stock):

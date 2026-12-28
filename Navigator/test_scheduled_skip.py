@@ -167,6 +167,59 @@ class ScheduledRoutes(TestCase):
         self.assertEqual(self.fight.call_count, 3)
         self.driver.transfer.assert_called_once()
 
+    def test_failed_remount_after_cleared_station_replays_mixed_tail_from_planned_pad(self):
+        from contextlib import ExitStack
+        from travel import Travel
+
+        first, main, done, pending = self.spots
+        self.lines = [first.line, main.line]
+        self.nodes = [1000011, None]
+        for i in range(4):
+            self.spawn(i)
+        self.driver.capture_only = False
+        self.driver.transfer.return_value = self.frame
+        self.driver.prepare_opener.return_value = self.frame
+        self.driver.prepare_segment_retry.return_value = self.frame
+        xyz = lambda s: [s.x, s.y, s.z]
+        bend = [main.x + 10, main.y + 6, main.z]
+        config = {
+            "radius": 10, "round": [1, 1], "avoid": False,
+            "stops": [[s.line, None, False, True] for s in (done, pending)],
+            "chains": {str(main.line): {
+                "node": None, "previous": first.line, "before": [[main.line, "main"]],
+                "after": [[done.line, "done"], [pending.line, "pending"]], "departures": [],
+            }},
+            "planned_paths": {
+                "main": [xyz(first), xyz(main)], "done": [xyz(main), bend, xyz(done)],
+                "pending": [xyz(done), xyz(pending)],
+            },
+        }
+        mixed = self.driver.mixed = tracker.MixedSweep(config, self.enterContext(ExitStack()))
+        mixed.insert = Mock(return_value=self.frame)
+
+        def navigate(mover, route):
+            self.visits.append(mover.spot.line)
+            if mover.spot.line == pending.line:
+                if self.visits.count(pending.line) == 1:
+                    for s in (first, main):
+                        self.frame.groups[s.object_id] = (s.group_id, "0" * s.capacity, "L")
+                    raise tracker.MountUnavailable("连续两次召唤失败")
+                self.assertFalse(route.transfer)
+                self.assertIn(tracker.XYZ(*bend), route.points)
+                self.assertEqual(route.points[0], tracker.XYZ(*xyz(main)))
+
+        with (
+            patch("tracker.Travel", Travel),
+            patch.object(Travel, "navigate", autospec=True, side_effect=navigate),
+            patch.object(Travel, "keys"),
+            patch.object(Travel, "restart_leg", side_effect=AssertionError("不能临时选点")),
+        ):
+            self.sweep(system=True)
+        self.assertEqual([c.args[2] for c in self.driver.transfer.call_args_list], [1000011] * 2)
+        self.assertEqual(self.visits, self.lines + [done.line, pending.line] + self.lines + [pending.line])
+        self.assertEqual([c.args[2].ident for c in mixed.insert.call_args_list], [done.line, pending.line])
+        self.assertEqual(self.fight.call_count, 2)
+
     def test_capture_timeout_skips_station_without_attacking_or_replaying(self):
         self.spawn(0)
         self.spawn(1)

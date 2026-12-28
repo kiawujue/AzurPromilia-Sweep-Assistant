@@ -4,11 +4,20 @@ local GROUP_PARTS, SLOT_PARTS = 4, 8
 local playWorld, cachedNodes, cachedGroups, groups, slots
 local playTime, nextNodes, nextSlots, lastWarning = 0, 0, {}, -100
 local source = require('reader')
-local function read(ctx, refresh, scan, groupPart, slotPart)
-    local g = ctx.game
+local pendingPath=false
+local function environment(g)
     local manager = assert(g.find('Lens.Gameplay.Managers','LuaShitManager'))
     local player = assert(g.invoke(manager,'get_PlayerManager',{}))
-    local env = assert(g.get(player,'luaEnv'))
+    return assert(g.get(player,'luaEnv'))
+end
+local function pathSlice(g)
+    local code="local s=rawget(_G,'KiboAirPath'); if s and s.advance then s.advance() end"
+    g.invoke(environment(g),'DoString',{'System.String','System.String','XLua.LuaTable'},
+             code,'@AzurLua/kibo.navigator.path',nil)
+end
+local function read(ctx, refresh, scan, groupPart, slotPart)
+    local g = ctx.game
+    local env = environment(g)
     local args = 'local refresh,scan,groupPart,groupParts,slotPart,slotParts='..
         tostring(refresh)..','..tostring(scan)..','..groupPart..','..GROUP_PARTS..','..
         slotPart..','..SLOT_PARTS..'\n'
@@ -73,7 +82,13 @@ end
 function M.on_tick(ctx, dt)
     elapsed = elapsed + dt
     if playWorld then playTime=playTime+dt end
-    if elapsed < 0.1 then return end
+    if elapsed < 0.1 then
+        -- The reader runs at most ten times a second. Collision work has
+        -- its own per-frame budget and needs no additional entity scans.
+        if pendingPath and ctx.world_ready() then pcall(pathSlice,ctx.game) end
+        return
+    end
+    pendingPath=false
     elapsed = 0
     seq = seq + 1
     if not ctx.world_ready() then
@@ -99,6 +114,7 @@ function M.on_tick(ctx, dt)
         and (slots and #slots+1 or 1) or 0
     local ok,s = pcall(read,ctx,refresh,scan,groupPart,slotPart)
     if ok and type(s)=='string' then
+        pendingPath=s:find('\nAIRPATH\t%x+ WAIT\n')~=nil
         local world=s:match('^P\t(%d+)\t')
         if (world=='100' or world=='101') and s:match('^P\t[^\n]*\tplay\n') then
             if world~=playWorld then reset(world) end
@@ -130,12 +146,13 @@ function M.on_tick(ctx, dt)
     pcall(ctx.write_state,'nav.txt',ok and (seq..'\n'..s) or ('ERROR '..tostring(s)))
 end
 function M.on_stop(ctx)
+    pendingPath=false
     pcall(function()
         local g=ctx.game
         local manager=g.find('Lens.Gameplay.Managers','LuaShitManager')
         local env=g.get(g.invoke(manager,'get_PlayerManager',{}),'luaEnv')
         g.invoke(env,'DoString',{'System.String','System.String','XLua.LuaTable'},
-            "local v=rawget(_G,'KiboRoutePreview'); if v then v.dispose() end",
+            "rawset(_G,'KiboAirPath',nil); local v=rawget(_G,'KiboRoutePreview'); if v then v.dispose() end",
             '@AzurLua/kibo.navigator.stop',nil)
     end)
     pcall(ctx.write_state,'nav.txt','STOP')

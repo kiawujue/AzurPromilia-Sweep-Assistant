@@ -3,6 +3,7 @@
 import math
 import time
 import water
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
@@ -35,9 +36,7 @@ from travel import (
     RetrySegment,
     Travel,
     WalkWatch,
-    ForwardRun,
     jump_past_obstacle,
-    moved_along,
     require_flight,
     toward,
 )
@@ -131,6 +130,7 @@ class RotationProgress:
     last_damage_at: float | None = None
     timed_out: bool = False
     paused_at: float | None = None
+    on_scan: Callable[[model.Frame], None] | None = None
 
     def pause_clock(self):
         if self.paused_at is None:
@@ -441,6 +441,8 @@ class Battle:
         self.log = log
         self.plan = rot.validate(steps)
         self.aim = Aim()
+        self.aiming = False
+        self.last_skill_release = None
         self.enemy = 0
         self.need_approach = False
         self.relock_pending = False
@@ -474,7 +476,7 @@ class Battle:
         self.restart_after_pause = False
         self.interruption = getattr(driver, "interrupted", 0)
         self.inputs = inputs or Inputs(driver)
-        self.watch = None
+        self.watch = vars(driver).get("travel_watch") if self.plan.defend else None
         self.skill_sample = None
         self.counter_window = None
         self.capture_target = capture_target
@@ -553,6 +555,8 @@ class Battle:
         if frame is not None:
             self.frame = frame
             self.version = version
+            if self.progress.on_scan and (frame.scanned or frame.target_hp):
+                self.progress.on_scan(frame)
         if retries:
             self.log(f"Lua 数据已恢复 · 重读 {retries} 次")
             self.driver.guard()
@@ -642,6 +646,10 @@ class Battle:
         if self.middle_release_at is not None and now >= self.middle_release_at:
             self.inputs.release("middle")
             self.middle_release_at = None
+        if self.aiming and not f.locked:
+            # face_target owns camera feedback for this frame. A second
+            # pan in poll() can consume every new sample before it sees it.
+            return
         optional = self.free_aim() and self.unlocked
         if optional and (self.enemy == self.avoid_relock or self.defer_lock or f.grounded is False):
             return
@@ -817,7 +825,7 @@ class Battle:
         if temporary:
             from skill_guard import Watch
 
-            self.watch = Watch(self.log)
+            self.watch = vars(self.driver).get("travel_watch") or Watch(self.log)
         try:
             while f.in_battle and f.mode == "play" and f.world == self.world and f.mount == 0:
                 if f.locked == entity or (f.scanned and entity not in f.monsters):
@@ -832,7 +840,8 @@ class Battle:
                     self.protect(f)
         finally:
             if temporary:
-                self.watch.close()
+                if self.watch is not vars(self.driver).get("travel_watch"):
+                    self.watch.close()
                 self.watch = None
         self.progress.rage_locks = RageLocks()
         self.log(f"BOSS #{entity} 结束狂暴防御等待，重新核对目标")
@@ -1176,10 +1185,8 @@ class Battle:
         started_locked = bool(f.locked)
         stop = self.reach(opening) if started_locked else LOCK_APPROACH
         forward_since = None
-        forward_actor = forward_seq = None
+        forward_actor = None
         direction = frozenset()
-        forward_distance = 0
-        forward_run = ForwardRun()
         forward_x = forward_z = 0
         walk = WalkWatch()
         try:
@@ -1276,9 +1283,9 @@ class Battle:
                     self.driver.pause(0.02)
                     f = self.poll(defense=not opening)
                     continue
-                if self.spot is not None and not self.boss_station and walk.check(
-                    f, now, walking, chasing=True
-                ):
+                stalled = self.spot is not None and not self.boss_station and walk.check(
+                    f, now, walking, chasing=True)
+                if stalled:
                     f = self.jump_obstacle(f, direction, entity, opening)
                     self.stop_movement()
                     forward_since = None
@@ -1289,35 +1296,20 @@ class Battle:
                     self.retry_at = now + 2
                     self.log(f"追敌未能靠近 · 剩余 {distance:.1f} m · 暂停追击 2 秒")
                     return f
-                can_dash = forward_run.ready(f, now, desired, self.inputs.held)
-                # Re-establish directional input before dashing after a turn or role change.
+                # Submit direction first so Shift cannot become a stationary dodge.
+                # Brake inside the attack radius. Keep tiny re-lock corrections short.
                 if not desired:
                     forward_since = None
-                elif (
-                    forward_since is None
-                    or direction != desired
-                    or not direction.issubset(self.inputs.held)
-                    or forward_actor != f.current
-                ):
+                elif (forward_since is None or direction != desired
+                      or not direction.issubset(self.inputs.held) or forward_actor != f.current):
                     direction = frozenset(desired)
-                    forward_since, forward_distance = now, distance
-                    forward_actor, forward_seq = f.current, f.seq
+                    forward_since = now
+                    forward_actor = f.current
                     forward_x, forward_z = f.x, f.z
-                elif (
-                    not relock
-                    and (can_dash or (vk.VK_SHIFT in self.inputs.held and ord("W") in desired))
-                    and (
-                        distance > max(8.0, stop + 1)
-                        or (started_locked and distance > stop + 1.2 and now - progress >= 0.45)
-                    )
-                    and moved_along(f, direction, forward_x, forward_z) >= 0.45
-                    and now - forward_since >= 0.20
-                    and f.seq != forward_seq
-                    and (
-                        forward_distance - distance >= 0.45
-                        or (started_locked and advancing and now - progress >= 0.45)
-                    )
-                ):
+                if (desired and f.mount == 0 and f.grounded is not False
+                        and f.walk_enabled is not False and not hero.q_active and hero.skill <= 0
+                        and distance > stop + (0.6 if vk.VK_SHIFT in self.inputs.held else 1.5)
+                        and (not relock or distance - stop > 3)):
                     desired.add(vk.VK_SHIFT)
                 for key in reversed(MOVE_KEYS):
                     if key not in desired:
@@ -1583,6 +1575,8 @@ class Battle:
             self.strike_sent = True
             self.defer_lock = False
         self.hold_key(key, duration, defense=defense)
+        if key in (ord("Q"), ord("E"), ord("R")):
+            self.last_skill_release = time.monotonic()
         return before
 
     def hold_key(self, key, duration, *, defense=False):
@@ -1636,10 +1630,21 @@ class Battle:
         # Turn toward the same live entity used for walking. A timeout must
         # never be interpreted as a successful turn during a sweep.
         started = time.monotonic()
+        initial = rot.active(f)
+        actor, target = f.current, self.enemy
+        initial_skill = initial.skill if initial else -1
+        self.aiming = True
         try:
             while not f.locked:
                 mob = self.live_target(f)
                 deadline = started + (2.5 if background.enabled and mob else 1.0)
+                # Entry skills sometimes own the camera longer than the
+                # switch delay. Allow that animation to finish, only with
+                # fresh evidence of the same actor and ordinary opponent.
+                if (initial_skill > 0 and self.entered and self.unlocked and self.free_aim()
+                        and f.in_battle and actor == f.current and mob and self.pursuit_verified
+                        and target == self.enemy == mob.entity and self.in_range(f, mob)):
+                    deadline = max(deadline, started + 2.2)
                 if before_approach and self.needs_air_chase(f, mob):
                     break
                 if mob and self.aim.aligned(f, mob, self.inputs.turn, self.log):
@@ -1655,6 +1660,7 @@ class Battle:
                 )
             return f
         finally:
+            self.aiming = False
             self.aim.reset()
 
     def lock_once(self, f, radius=None):
@@ -1701,7 +1707,7 @@ class Battle:
                 if self.attacker else f"锁定 #{old} 已超过 {LOCK_RANGE:g} 米，转向 {LOCK_APPROACH:g} 米内任务目标"
             )
         else:
-            self.log(f"锁定 #{old} 不属于本站任务目标，取消后步行靠近目标")
+            self.log(f"锁定 #{old} 不属于本站任务目标，取消后靠近目标")
         self.inputs.press("middle")
         try:
             self.wait(LOCK_TAP, defense=False)
@@ -1871,8 +1877,20 @@ class Battle:
                             raise NoTarget("靠近目标后仍在下落，落地后重新核对")
                 if self.unlocked:
                     if not self.within_unlocked_reach(f, opening):
-                        raise NoTarget("无锁定转身后目标已变化")
-                    return f
+                        # The turn tap changes our position as well as our heading.
+                        # The same live actor may now be just outside the yaw band.
+                        mob = self.live_target(f)
+                        if (not f.locked and mob and mob.entity == self.enemy
+                                and self.pursuit_verified and not self.site_empty(f)):
+                            if math.hypot(mob.x - f.x, mob.z - f.z) > self.reach(opening):
+                                f = self.pursue(f, opening=True, lock_radius=self.reach(opening))
+                            if not f.locked and not self.within_unlocked_reach(f, opening):
+                                f = self.face_target(f)
+                        if self.unlocked and not self.within_unlocked_reach(f, opening):
+                            self.need_approach = True
+                            raise NoTarget("转身后未确认本站目标的朝向或距离，重新核对")
+                    if self.unlocked:
+                        return f
         if not f.locked or not self.live_target(f):
             f = self.wait(
                 0.4, defense=not opening, until=lambda v: v.locked and self.live_target(v)
@@ -2152,13 +2170,15 @@ class Battle:
             return False
         if action == "q":
             return self.cast_q(frame)
-        seq, actor, target = frame.seq, frame.current, frame.locked
+        seq, actor, target = frame.seq, frame.current, frame.locked or self.enemy
+        misses, breaks = self.missed_parries, self.break_count
         self.tap(ord(action.upper()))
         self.log(f"{rot.name(hero.role)} 已发送 {action.upper()}")
         if (
             action == "e"
             and self.spot is not None
-            and frame.locked
+            and target and not self.capture_target
+            and (frame.locked or (self.unlocked and self.within_unlocked_reach(frame, False)))
             and frame.skill_cooldowns.get(frame.current, {}).get("e") == 0
             and (hero.q_active or hero.skill > 0)
         ):
@@ -2167,17 +2187,25 @@ class Battle:
             def changed(f):
                 return (
                     f.current != actor
-                    or f.locked != target
+                    or (f.locked or (self.unlocked and self.enemy)) != target
+                    or self.missed_parries != misses or self.break_count != breaks
                     or not rot.active(f).e
                     or f.skill_cooldowns.get(f.current, {}).get("e") != 0
                 )
 
             fresh = self.wait(0.38, until=changed)
+            # An entry or dodge can still be playing after 380 ms. Spending
+            # the only retry inside that same action loses both inputs.
+            if (not changed(fresh) and hero.skill > 0 and rot.active(fresh).skill == hero.skill
+                    and fresh.seq > seq and self.entered):
+                fresh = self.wait(0.62, until=lambda v: (
+                    changed(v) or rot.active(v).skill != hero.skill
+                ))
             if (
                 fresh.seq > seq
                 and not changed(fresh)
-                and self.within_reach(fresh)
-                and not self.capture_target
+                and ((fresh.locked == target and self.within_reach(fresh))
+                     or (self.unlocked and self.within_unlocked_reach(fresh, False)))
                 and not rot.active(fresh).switching
             ):
                 self.log("E 仍就绪且未进入冷却，已复核角色和目标，补按一次")
@@ -2221,12 +2249,15 @@ class Battle:
         interruption = self.interruption
         entity = None
         request_time = None
+        idle_samples = 0
+        requested = None
         while True:
             now = time.monotonic()
             if self.interruption != interruption:
                 interruption = self.interruption
                 deadline = now - self.lua_paused + SWITCH_TIMEOUT
                 entity = None
+                idle_samples, requested = 0, None
             fresh = f.seq > last_seq
             if fresh:
                 last_seq, updated = f.seq, now
@@ -2250,6 +2281,7 @@ class Battle:
                 raise RetrySegment(reason)
             interval = 0.012
             if hero.role == role and f.current == target.entity and not hero.switching:
+                idle_samples = 0
                 # Two distinct post-input frames must agree on the active
                 # entity. Rollback or a new entity restarts the delay as well.
                 if entity != f.current:
@@ -2271,6 +2303,19 @@ class Battle:
                     return f
             else:
                 entity = None
+                # A missed number key while the old actor is idle can be
+                # retried early. Never infer a missed switch from stale data,
+                # an active animation, defense or a changing party slot.
+                if fresh and attempt == 1:
+                    idle = (self.enemy and self.spot is not None and not self.capture_target
+                            and not self.boss_station and not self.countering and not self.breaking
+                            and not hero.switching and not target.switching and hero.skill <= 0
+                            and not hero.q_active
+                            and requested == (f.current, target.entity, target.slot)
+                            and time.monotonic() >= self.defense_until)
+                    idle_samples = idle_samples + 1 if idle else 0
+                    if idle_samples >= 3 and now - request_time >= 0.40:
+                        retry_at = now
                 if (
                     not hero.switching
                     and not target.switching
@@ -2281,6 +2326,7 @@ class Battle:
                     if request_time is None:
                         request_time = now
                     sent_seq, retry_at = f.seq, now + SWITCH_RETRY
+                    requested = f.current, target.entity, target.slot
                     self.log(f"切换到 {target.slot} 号位 · {name} · 第 {attempt} 次")
                     if entry_only and delay:
                         ready = f.entry_ready.get(target.entity)
@@ -2299,12 +2345,17 @@ class Battle:
             self.switch(s.role, s.switch_delay, s.entry_only)
         if s.action in ("q", "e", "r"):
             misses = self.missed_parries
+            self.last_skill_release = None
             if not self.cast(s.action):
                 return
             # A missed parry can interrupt the cast confirmation or a long
             # recovery delay. Don't return to the old timer after defending.
             if self.missed_parries == misses:
-                self.wait(s.delay, until=lambda _: self.missed_parries != misses)
+                # Confirmation is already part of the configured recovery
+                # after key-up. A real retry starts that interval again.
+                elapsed = (0 if self.last_skill_release is None
+                           else time.monotonic() - self.last_skill_release)
+                self.wait(max(0, s.delay-elapsed), until=lambda _: self.missed_parries != misses)
             return
         while True:
             self.attacking = True

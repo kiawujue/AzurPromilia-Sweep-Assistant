@@ -218,6 +218,68 @@ class BackgroundTests(TestCase):
             d.guard()
             beat.assert_called_once()
 
+    def test_motion_heartbeat_waits_for_new_position_without_replaying_keys(self):
+        from travel import Travel
+
+        d = self.background_driver()
+        d.h, d.deadline, d.spot, d.reset_at = 1230, float("inf"), SimpleNamespace(world=100), None
+        d.check_stop = Mock()
+        mover = Travel(d, Mock())
+        mover.keys({87, 17})
+        del d.guard
+        self.channel.last -= 1
+        self.reply = " old"
+        original = self.channel.bind
+
+        def resume(pid):
+            original(pid)
+            self.reply = " OK"
+
+        stale = SimpleNamespace(seq=2, top_page="pageMainCity", world=100)
+        current = SimpleNamespace(seq=3, top_page="pageMainCity", world=100)
+        with (patch.object(tracker.win32process, "GetWindowThreadProcessId", return_value=(10, 123)),
+              patch.object(self.channel, "bind", resume),
+              patch.object(tracker, "read", side_effect=[stale, stale, current]),
+              patch.object(tracker.water, "observe")):
+            result = d.wait(after=1)
+        self.assertIs(result, current)
+        self.assertFalse(mover.held)
+        self.assertEqual(d.interrupted, 1)
+        self.assertFalse(self.channel.failed)
+        self.assertEqual([r[3:5] for r in self.rows], [
+            ["buttons", "LeftCtrl,W"], ["buttons", "LeftCtrl,W"], ["probe", "-"]])
+
+    def test_motion_disconnect_stays_disarmed_if_stopped_or_window_replaced(self):
+        d = self.background_driver()
+        d.h, d.deadline = 1230, float("inf")
+        d.check_stop = Mock()
+        self.channel.held = {87}
+        self.channel.last = -2
+        self.reply = " old"
+        with self.assertRaises(background.MotionLeaseTimeout) as timeout:
+            self.channel.heartbeat()
+        with patch.object(tracker.win32process, "GetWindowThreadProcessId", return_value=(10, 456)):
+            with self.assertRaisesRegex(RuntimeError, "游戏窗口已变化"):
+                d.reconnect_motion(timeout.exception)
+        d.check_stop.side_effect = RuntimeError("用户已停止")
+        with self.assertRaisesRegex(RuntimeError, "用户已停止"):
+            d.reconnect_motion(timeout.exception)
+        self.assertTrue(self.channel.failed)
+        self.assertEqual(len(self.rows), 1)
+
+    def test_chord_or_click_heartbeat_timeout_must_abort(self):
+        self.background_driver()
+        self.reply = " old"
+        for code in (27, 70, 16, "left", "mapdrag"):
+            self.channel.bind(123)
+            self.channel.held = {code, 87}
+            self.channel.last = -2
+            with self.assertRaises(background.InputTimeout) as timeout:
+                self.channel.heartbeat()
+            self.assertNotIsInstance(timeout.exception, background.MotionLeaseTimeout)
+            self.assertTrue(self.channel.failed)
+        self.assertEqual(len(self.rows), 5)
+
     def test_only_ctrl_f5_stops_background(self):
         keys = background.win32con
         with patch.object(background,"enabled",True), patch.object(background.win32api, "GetAsyncKeyState") as key:

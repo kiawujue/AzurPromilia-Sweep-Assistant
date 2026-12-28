@@ -3,9 +3,9 @@ do
     local folder=__PROFILE__
     local name='KiboBackground'
     local b=rawget(_G,name)
-    if b and (b.folder~=folder or not b.homeQuantity) then b.dispose(); b=nil end
+    if b and (b.folder~=folder or not b.homeQuantity or not b.retryAck) then b.dispose(); b=nil end
     if not b then
-        b={folder=folder,physical={},cameraReset=true,homeQuantity=true}
+        b={folder=folder,physical={},cameraReset=true,homeQuantity=true,retryAck=true}
         local file=S.IO.File
         local cmd,ack=folder..'bg.cmd',folder..'bg.ack'
         local input,keyboard,mouse,submitKeyboard,submitMouse
@@ -285,6 +285,11 @@ do
             end
             b.untilTime=U.Time.realtimeSinceStartup+0.9
         end
+        -- The Windows reader can briefly hold the acknowledgement file
+        -- open. Retry only the reply, never a click or a key transition.
+        local function acknowledge()
+            if b.reply and pcall(file.WriteAllText,ack,b.reply) then b.reply=nil end
+        end
         local function poll()
             local now=U.Time.realtimeSinceStartup
             if now-b.seen>1.5 then b.dispose(); return end
@@ -296,8 +301,9 @@ do
             if not file.Exists(cmd) then return end
             local line=file.ReadAllText(cmd)
             local tag,pid,stamp,op,keys,rest=line:match('^(%x+) (%d+) (%d+) (%a+) ([%w,%-]+) *(.*)$')
-            if not tag or tag==b.tag then return end
-            b.tag=tag
+            if not tag then return end
+            if tag==b.tag then acknowledge(); return end
+            b.tag,b.reply=tag,nil
             local ok,err=pcall(function()
                 b.pid=b.pid or S.Diagnostics.Process.GetCurrentProcess().Id
                 assert(tonumber(pid)==b.pid,'Wrong process')
@@ -308,7 +314,8 @@ do
                 apply(op,keys,args[1],args[2],args[3],args[4])
             end)
             if not ok then release() end
-            file.WriteAllText(ack,tag..(ok and ' OK' or ' ERR '..tostring(err):sub(1,360)..'\n'))
+            b.reply=tag..(ok and ' OK' or ' ERR '..tostring(err):sub(1,360)..'\n')
+            acknowledge()
         end
         function b.tick()
             local ok=pcall(poll)

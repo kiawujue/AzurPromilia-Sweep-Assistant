@@ -59,15 +59,16 @@ def linked_root(folder):
     return None
 
 
-def locate(folder):
+def runtime_dirs(folder):
+    """All local layouts, including multiple side-by-side portable installs."""
     for path in (folder, folder / "AzurPromilia_Game"):
-        linked = linked_root(path)
-        if linked:
-            return linked
-    return next(
-        (p for p in (folder, folder / "AzurLua", folder / "data/AzurLua", folder / "AzurLuaModLoader")
-         if valid(p)), None
-    )
+        if root := linked_root(path):
+            yield root
+    yield from (folder, folder / "AzurLua", folder / "data/AzurLua", folder / "AzurLuaModLoader")
+
+
+def locate(folder):
+    return next((path for path in runtime_dirs(folder) if valid(path)), None)
 
 
 def saved_root():
@@ -81,14 +82,26 @@ def saved_root():
     return None
 
 
+def runtime_status(root):
+    """Read a status document. Callers still have to match the game process."""
+    if not valid(root):
+        return None
+    file = root / "status.json"
+    with file.open("rb") as stream:
+        # The same file may be replaced while we read it. Use its own timestamp.
+        stat = os.fstat(stream.fileno())
+        if stat.st_size > 4 * 1024 * 1024:
+            return None
+        data = json.loads(stream.read(4 * 1024 * 1024 + 1).decode("utf-8-sig"))
+        return (data, stat.st_mtime) if isinstance(data, dict) else None
+
+
 def live_status(root, pid):
     """Never bind a running game to another installation's cached status."""
     try:
-        if not valid(root):
-            return None
-        data = json.loads((root / "status.json").read_text("utf-8-sig"))
-        if isinstance(data, dict) and str(data.get("pid")) == str(pid):
-            return data
+        result = runtime_status(root)
+        if result and str(result[0].get("pid")) == str(pid):
+            return result[0]
     except (OSError, ValueError):
         pass
     return None
@@ -153,14 +166,18 @@ def check():
         import editor
         import model
         import tasks
+        import terrain_routes
         import tracker
+        import trick_run
+        import tricks
 
         q = QApplication([])
         assert model.spawn_groups() and model.transfer_nodes(100)
+        assert all(terrain_routes.atlas(w) for w in model.WORLDS)
         assert model.ROOT == root / "data/AzurLua"
         assert all(
             Path(m.__file__).resolve().is_relative_to(HOME)
-            for m in (app, tracker, chest_page, tasks, editor, catch_page, model)
+            for m in (app, tracker, chest_page, tasks, editor, catch_page, model, tricks, trick_run)
         )
         assert q and milp
         assert not any((HOME / "Navigator" / name).exists() for name in (
@@ -178,10 +195,18 @@ def check():
         window = app.ScaledWindow(content)
         window.show()
         assert window.windowTitle() == "蓝色星原·扫荡助手"
-        for page in (1, 2, 3, 4, 5, 6, 0):
+        for page in (1, 2, 3, 4, 5, 6, 7, 0):
             content.switch_page(page)
             q.processEvents()
             assert content.stack.currentIndex() == page
+            if page == app.TRICK_PAGE:
+                from icons import portrait
+
+                assert content.pages.button(page).text() == "奇波特技"
+                assert content.trick_page.table.columnCount() == 5
+                assert all(not portrait(pet).isNull() for pet in tricks.DEX_NUMBERS)
+                assert not content.trick_page.start.isEnabled()
+                assert content.pages.button(page + 1).text() == "运行日志"
             if page == 3:
                 for picker in (catch_page.Targets, catch_page.Cards):
                     dialog = picker(content.catch_page, ())
@@ -215,8 +240,16 @@ def check():
                 assert (session.folder / "mod.ini").read_bytes() == session.manifest
                 reader = (session.folder / "reader.lua").read_bytes()
                 assert (b"local name='KiboBackground'" in reader) == background
+                assert b"airpath.request" in reader and b"P.SphereCast" in reader
+                assert b"-- AIR_QUERY" not in reader
                 assert b"__PROFILE__" not in reader
                 assert not (lua / "mods/kibo.navigator").exists()
+                feed = tricks.Feed(lua)
+                try:
+                    assert b"13081" in (feed.endpoint.folder / "main.lua").read_bytes()
+                finally:
+                    feed.close()
+                assert not feed.endpoint.folder.exists()
             finally:
                 session.close()
             assert not session.folder.exists()

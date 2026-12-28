@@ -12,6 +12,7 @@ from following import XYZ
 from mixed_sweep import connections, distance_to_leg, seconds, timed_legs
 from model import MAPS, NODE_LANDINGS, waypoints
 from system_path import Edge, Knot, Shape
+import terrain_routes
 
 TAGS = {"奇波扫荡": "k", "特殊奇波捕捉": "r", "野生宝箱": "c", "一键扫图": "m"}
 
@@ -28,6 +29,7 @@ class Link:
     node: object
     mixed: bool
     planned: bool = False
+    generated: bool = False
 
 
 # Saved task keys use the original map marker, even when the actual flight
@@ -247,7 +249,7 @@ def optimized_routes(links, origins, owners, fixed, radius, nodes, originals, le
             yield link
 
 
-def layout(groups, radius, pins=None, snapshot=None, *, single=False, nodes=None, edits=None):
+def _layout(groups, radius, pins=None, snapshot=None, *, single=False, nodes=None, edits=None):
     links = list(_insertions(groups, radius, pins, snapshot))
     legacy = None
     if radius and edits and nodes:
@@ -290,7 +292,32 @@ def layout(groups, radius, pins=None, snapshot=None, *, single=False, nodes=None
     yield from optimized_routes(links, origins, owners, fixed, radius, nodes, originals, legacy)
 
 
-def bypass_finished(parts, *, keep_through=False):
+def layout(groups, radius, pins=None, snapshot=None, *, single=False, nodes=None, edits=None):
+    """A mixed optimization can create new pairs not in either original route."""
+    enabled = not terrain_routes.DISABLED.is_file()
+    eligible = {id(leg.stop) for group in groups for leg in group if getattr(leg, "automatic", False)}
+    for link in _layout(groups, radius, pins, snapshot, single=single, nodes=nodes, edits=edits):
+        if enabled and id(link.stop) in eligible and link.key not in (edits or {}) and len(link.points) >= 2:
+            path = link.points
+            a, b = path[0], path[-1]
+            if len(path) == 2 or (link.mixed and link.planned):
+                world = link.stop.point.world
+                bends = terrain_routes.points(world, a, b)
+                if bends:
+                    path = [a, *bends, b]
+                    if link.stop.avoid:
+                        import safe_route
+
+                        zones = None
+                        if link.stop.kind == "野生宝箱":
+                            import chests
+                            zones = chests.approach_zones(link.stop.point)
+                        path = safe_route.guide([_point(p) for p in path], world, zones=zones)
+            link = replace(link, points=path, generated=True)
+        yield link
+
+
+def bypass_finished(parts, *, keep_through=False, cruise=False):
     """Cancel only matching outbound/return segments across skipped stops."""
     path = []
     shortened = False
@@ -299,6 +326,8 @@ def bypass_finished(parts, *, keep_through=False):
             return None
         if path and path[-1].distance(part[0]) > 0.001:
             return None
+        if cruise and (joined := terrain_routes.connect_gates(path, part)):
+            path, part = joined
         for point in part:
             p = _point(point)
             if path and path[-1].distance(p) <= 0.001:
@@ -572,15 +601,15 @@ class TaskShape(Shape):
         self.notice = "已添加顶点，切换到线编辑连接端点"
         return knot
 
-    def wire_handles(self, a, b):
+    def wire_sides(self, a, b):
         # A junction already has tangents on its original curve. Only use
         # free handles for new segments; pick the same sides on a reverse walk.
         def handle(k, other):
             if k in self.vertices:
                 neighbours = [v if u is k else u for u, v in self.wires if k in (u, v)]
                 if len(neighbours) == 1:
-                    return k.right if k is a else k.left
-                return k.left if neighbours[0] is other else k.right
+                    return "right" if k is a else "left"
+                return "left" if neighbours[0] is other else "right"
             if not k.warp:
                 left = right = False
                 for edge in self.edges:
@@ -589,12 +618,16 @@ class TaskShape(Shape):
                             left |= v is k
                             right |= u is k
                 if not left and (right or k is b):
-                    return k.left
+                    return "left"
                 if not right:
-                    return k.right
-            return (0, 0)
+                    return "right"
+            return None
 
         return handle(a, b), handle(b, a)
+
+    def wire_handles(self, a, b):
+        left, right = self.wire_sides(a, b)
+        return getattr(a, left) if left else (0, 0), getattr(b, right) if right else (0, 0)
 
     def wire_curve(self, index):
         a, b = self.wires[index]
@@ -930,7 +963,7 @@ def shape_for(world, links, edits, nodes=None, *, single=False):
         prev = links[i - 2].points[-1] if i > 1 else None
         if link.node or prev is None or (prev.x, prev.y, prev.z) != (start.x, start.y, start.z):
             origins[i] = link.node.id if link.node else 1
-        tracks[i] = SimpleNamespace(points=link.points)
+        tracks[i] = SimpleNamespace(points=link.points, generated=link.generated)
     shape = TaskShape(world, 0, 0, spots, origins, recording=(tracks, {"schema": 3}), single=single)
     shape.keys = {i: link.key for i, link in enumerate(links, 1)}
     shape.pads = {e.knots[0].geometry()[:3]: link.node.id for link, e in zip(links, shape.edges) if link.node}

@@ -14,6 +14,7 @@ class Flight:
     preserve: bool = True
     knots: tuple = ()  # Use the system flight controller on a computed diversion.
     edited: bool = False
+    pending_terrain: bool = False
 
 
 def departure_targets(route, origin=None):

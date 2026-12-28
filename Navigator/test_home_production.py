@@ -12,6 +12,24 @@ from home_page import defaults
 
 
 class WorkshopTests(TestCase):
+    def test_leave_hatchery_with_changing_queue_labels(self):
+        import home_idle
+        driver = Mock()
+        visit = home_idle.Visit(driver, None, Mock())
+        ui = p.Workshop(visit)
+        sample = SimpleNamespace(top_page=p.PRODUCT, in_battle=False)
+        target = SimpleNamespace(top_page=p.MANAGER, in_battle=False)
+        visit.labels_now = Mock(side_effect=[
+            ("1", p.PRODUCT, [("@back", 20, 10), ("egg1", 55, 70)]),
+            ("2", p.PRODUCT, [("@back", 24, 10), ("egg2", 55, 71)]),
+            ("3", p.PRODUCT, [("@back", 24, 10), ("egg3", 55, 73)]),
+            ("4", p.MANAGER, [("@grid", 20, 35)]),
+        ])
+        with patch.object(home_idle, "read", side_effect=[sample, sample, sample, target]):
+            ui.close_page(p.PRODUCT, p.MANAGER)
+        driver.key.assert_called_once_with(p.win32con.VK_ESCAPE)
+        self.assertEqual(visit.labels_now.call_count, 4)
+
     def test_background_quantity_uses_focused_editor_and_checks_result(self):
         visit = Mock()
         ui = p.Workshop(visit)
@@ -71,6 +89,57 @@ class WorkshopTests(TestCase):
             f, (943, 966), 595, horizontal=True
         )
         ui.v.click.assert_called_once_with(f, (513, 966), delay=0.1)
+
+    def test_seed_adjust_withdraws_then_redeposits_and_stops(self):
+        a, b = "普通红茄种子", "卓越金麦种子"
+        cfg = dict(defaults(), master=True, buildings=[0])
+
+        def stock(placed):
+            bag = {a: 2, b: 20, "普通金麦面粉": 600}
+            for name, qty in placed:
+                bag[name] -= qty
+            inv = Inventory(bag, [], {})
+            inv.fields = 16
+            inv.seed_slots = {i: (n, p.farm.stars(n), q)
+                              for i, (n, q) in enumerate(placed, 1)}
+            return inv
+
+        old = stock([(b, 4), (a, 2)])
+        taken = stock([(a, 2)])
+        final = stock([(a, 2), (b, 16)])
+        ui = Mock()
+        ui.v.stock.side_effect = [old, old, taken, taken, taken, final, final]
+        key = "@take1:3:4=" + b
+        labels = ["@highOn", "@highOff", key]
+
+        def observe(accept, **kwargs):
+            rows = [(labels.pop(0), 5, 6)]
+            self.assertTrue(accept("pageHomeCropBox", rows))
+            return None, rows
+
+        ui.v.observe.side_effect = observe
+        ui.view.return_value = (None, [("=" + b, 1, 1), ("x16", 2, 2), ("@deposit", 3, 3)])
+        rot = p.farm.Rotation()
+        with patch.object(p.farm, "open_seed", return_value=True), patch.object(p.background, "enabled", True):
+            p.farm.adjust(ui, cfg, rot)
+        self.assertFalse(labels)
+        self.assertEqual(ui.v.click.call_count, 3)
+        ui.background_count.assert_called_once_with("pageHomeCropBox", 16, "@deposit")
+        self.assertEqual(rot.totals, {"金麦": 16})
+        self.assertIsNone(p.farm.next_seed(lambda: final, cfg, rot))
+
+    def test_changed_stack_never_clicks_minus(self):
+        ui = Mock()
+        inv = Inventory({}, [], {})
+        inv.seed_slots = {1: ("普通派派种子", 1, 7)}
+        ui.v.stock.return_value = inv
+        step = p.farm.Seed("普通派派种子", 0, 8, "撤回", -8, slot=1)
+        self.assertFalse(p.farm.withdraw(ui, "pageHomeCropBox", step, lambda: True))
+        ui.v.stock.assert_not_called()
+        inv.seed_slots[1] = ("普通金麦种子", 1, 7)
+        step = p.farm.Seed("普通金麦种子", 0, 8, "撤回", -8, slot=1)
+        self.assertIsNone(p.farm.withdraw(ui, "pageHomeCropBox", step, lambda: True))
+        ui.v.click.assert_not_called()
 
     def test_replenish_four_in_one_visit(self):
         pg = "pageHomeCropBox"
@@ -170,7 +239,7 @@ class WorkshopTests(TestCase):
         self.assertEqual(inv.in_progress["优质狼椒粉"], 299)
         self.assertIsNone(p.next_job(cfg, inv, p.mill.Cycle(), set(), set()))
 
-    def test_hatch_double_click_once_per_confirmed_first_slot_reward(self):
+    def test_hatch_clicks_each_reward_on_open_then_advances_only_after_queue_change(self):
         ui = Mock()
 
         def frame(page):
@@ -220,7 +289,7 @@ class WorkshopTests(TestCase):
         def pending():
             if clock < 0.3:
                 return 2
-            return 1 if len(times) < 4 or clock < times[3] + 0.3 else 0
+            return 1 if len(times) < 5 or clock < times[4] + 0.3 else 0
 
         ui.v.reader.read.side_effect = lambda: stock(pending())
         ui.v.labels_now.side_effect = lambda: (
@@ -243,16 +312,20 @@ class WorkshopTests(TestCase):
             result = p.hatch.run(ui, stock(2), {"order": [2]}, lambda: True)
         self.assertEqual(result.free_slots(11), 4)
         clicks = ui.v.driver.click.call_args_list
-        self.assertEqual(len(clicks), 4)
-        self.assertEqual(clicks[1].args[0].top_page, "pageExclusive")
-        self.assertEqual(clicks[2].args[0].top_page, p.PRODUCT)
-        self.assertAlmostEqual(times[1] - times[0], 0.10)
-        self.assertAlmostEqual(times[3] - times[2], 0.10)
-        self.assertGreater(times[2], 1.8)
+        self.assertEqual(
+            [c.args[0].top_page for c in clicks],
+            [p.PRODUCT, "pageExclusive", "pageGetPet", "pageGetPet", p.PRODUCT],
+        )
+        self.assertLess(times[1] - 0.14, 0.05)
+        self.assertLess(times[2] - 0.58, 0.05)
+        self.assertGreaterEqual(times[3] - times[2], p.hatch.REWARD_RETRY)
+        self.assertGreaterEqual(times[4], 1.8)
+        self.assertLess(times[4] - 1.8, 0.06)
         ui.v.driver.key.assert_called_once_with(p.hatch.win32con.VK_ESCAPE)
         for c in clicks:
-            self.assertEqual(c.args[1], (438, 567))
-            self.assertTrue(c.kwargs["rapid"])
+            expected = (438, 567) if c.args[0].top_page == p.PRODUCT else (960, 1015)
+            self.assertEqual(c.args[1], expected)
+            self.assertEqual(c.kwargs["rapid"], c.args[0].top_page != p.PRODUCT)
         ui.v.stock.assert_called_once()
         ui.tap.assert_not_called()
 
@@ -308,7 +381,7 @@ class WorkshopTests(TestCase):
             p.hatch.collect_first(ui, product, rows, 11, before, lambda: True)
         self.assertEqual(ui.v.driver.click.call_count, 1)
 
-        # No acknowledgement must not cause another pair of clicks.
+        # A slow acknowledgement must never repeat a slot click.
         ui.v.driver.click.reset_mock()
         ui.v.labels_now.side_effect = lambda: (str(clock), p.PRODUCT, rows)
         ui.v.reader.read.side_effect = lambda: before
@@ -318,7 +391,7 @@ class WorkshopTests(TestCase):
             self.assertRaisesRegex(RuntimeError, "未确认领取完成"),
         ):
             p.hatch.collect_first(ui, product, rows, 11, before, lambda: True)
-        self.assertEqual(ui.v.driver.click.call_count, 2)
+        self.assertEqual(ui.v.driver.click.call_count, 1)
 
         # A confirmation dialog between presses must never receive the second click.
         ui.v.driver.click.reset_mock()
@@ -333,6 +406,65 @@ class WorkshopTests(TestCase):
             p.hatch.collect_first(ui, product, rows, 11, before, lambda: True)
         self.assertEqual(ui.v.driver.click.call_count, 1)
         ui.v.driver.key.assert_not_called()
+
+    def test_missed_hatch_click_reopens_same_station_once_before_retry(self):
+        product = SimpleNamespace(top_page=p.PRODUCT, in_battle=False, width=1920, height=1080)
+        rows = [("@building9228", 2, 3), ("@firstBasket", 438, 567)]
+        done = (11, 3, 710021, 1, 0, 4)
+        running = (11, 4, 710021, 0, 1, 3)
+
+        def stock(*items):
+            return Inventory({}, items, {11: "孵化桩"}, building_ids={11: 9228})
+
+        before, after = stock(done, running), stock(running)
+        for receipt in ("second", "late", "never", "changed", "other_changed", "late_after_reopen"):
+            with self.subTest(receipt=receipt):
+                ui = Mock()
+                clock = 0
+                clicks = []
+
+                def pause(seconds):
+                    nonlocal clock
+                    clock += seconds
+
+                def click(f, point, **kwargs):
+                    self.assertTrue(kwargs["verify"](f))
+                    self.assertFalse(kwargs["rapid"])
+                    clicks.append((clock, ui.manager.call_count))
+                    return True
+
+                def snapshot():
+                    if receipt == "second" and len(clicks) == 2:
+                        return after
+                    if ui.manager.called and receipt == "late":
+                        return after
+                    if ui.manager.called and receipt == "changed":
+                        return stock((11, 4, 710021, 1, 0, 4))
+                    if ui.manager.called and receipt == "other_changed":
+                        return stock(done, (11, 5, 710021, 0, 1, 3))
+                    if ui.v.observe.call_count == 2 and receipt == "late_after_reopen":
+                        return after
+                    return before
+
+                ui.v.observe.return_value = product, rows
+                ui.v.driver.pause.side_effect = pause
+                ui.v.driver.click.side_effect = click
+                ui.v.labels_now.side_effect = lambda: (
+                    str(clock), p.PRODUCT, rows[:1] if snapshot() is after else rows
+                )
+                ui.v.reader.read.side_effect = snapshot
+                ui.v.stock.side_effect = snapshot
+                with (patch.object(p.hatch, "read", return_value=product),
+                      patch.object(p.hatch.time, "monotonic", side_effect=lambda: clock)):
+                    result, confirmed = p.hatch.claim_ready(ui, 11, before, lambda: True)
+                ui.manager.assert_called_once()
+                ui.locate.assert_called_once_with("PageHomeBuildingManager", "#11", "@grid")
+                self.assertEqual(confirmed, receipt in ("late", "second", "late_after_reopen"))
+                self.assertEqual(result.slots[11][1], 0 if confirmed else 1)
+                self.assertLess(clock, 10)
+                self.assertEqual([n for _, n in clicks], [0, 1] if receipt in ("second", "never") else [0])
+                if len(clicks) == 2:
+                    self.assertGreaterEqual(clicks[1][0] - clicks[0][0], p.hatch.CLAIM_ACK_SECONDS)
 
     def test_no_hatch_without_white_card(self):
         ui = Mock()
@@ -550,6 +682,35 @@ class WorkshopTests(TestCase):
         ui.collect_slots(Inventory({}, [(1, 3, 302001, 4, 0, 4)], {1: "工作台"}))
         visit.claim.assert_not_called()
 
+    def test_building_grid_tracks_visible_rows_and_sweeps_in_one_direction(self):
+        grid = p.BuildingGrid()
+        stock = SimpleNamespace(capacities=dict.fromkeys(range(1, 29), 4))
+        def rows(first):
+            return [(f"#{first+i}", 80 * (i % 4), 100 * (i // 4)) for i in range(8)]
+        grid.observe(list(reversed(rows(1))))
+        self.assertEqual(grid.order(stock), list(range(1, 29)))
+        grid.observe(rows(5))
+        self.assertEqual(grid.order(stock, 10, [1])[:3], [10, 5, 6])
+        self.assertLess(grid.order(stock).index(28), grid.order(stock).index(1))
+        grid.observe(rows(13))
+        grid.observe(rows(9))
+        order = grid.order(stock)
+        self.assertEqual(order[:8], list(range(9, 17)))
+        self.assertLess(order.index(8), order.index(17))
+        self.assertEqual(sorted(order), list(range(1, 29)))
+
+    def test_grid_prefers_visible_recipe_but_never_spends_an_earlier_reservation(self):
+        cfg = dict(defaults(), master=True, priority=[306001, 302001])
+        inv = Inventory({"尘石": 1500, "软木": 3000}, [], {28: "熔炼铺", 1: "工作台"})
+        grid = p.BuildingGrid()
+        grid.observe([("#1", 1, 1)])
+        job = p.next_job(cfg, inv, p.mill.Cycle(), set(), set(), grid.order(inv))
+        self.assertEqual((job.station, job.pid), (1, 302001))
+        cfg["priority"] = [302001, 301002]
+        inv = Inventory({"软木": 1501}, [], {1: "熔炉", 28: "工作台"})
+        job = p.next_job(cfg, inv, p.mill.Cycle(), set(), set(), grid.order(inv))
+        self.assertEqual((job.station, job.pid), (28, 302001))
+
     def test_fill_active_smelter_before_switching_to_furnace(self):
         cfg = dict(defaults(), master=True, priority=[306001])
         cycle = p.mill.Cycle()
@@ -586,6 +747,20 @@ class WorkshopTests(TestCase):
                 p.Job(306001, 28, 1, {"尘石": 3}), free
             )
             visit.click.assert_called_once()
+
+    def test_largest_new_harvest_replaces_pending_slot_across_workers(self):
+        cfg = dict(defaults(), master=True, wait_mill=True, mill=[400301, 400601],
+                   mill_start=20, priority=[9101005])
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "cycle.json"
+            p.mill.Cycle(path).update(cfg, Inventory({"普通狼椒": 141}, [], {14: "磨坊"}))
+            inv = Inventory({"普通狼椒": 141, "普通派派": 589}, [], {14: "磨坊"})
+            cycle = p.mill.Cycle(path)
+            job = p.next_job(cfg, inv, cycle, set(), set())
+            self.assertEqual((job.pid, job.count), (400601, 196))
+            self.assertEqual(cycle.slots_left, 1)
+            new = Inventory({"普通狼椒": 141, "普通派派": 1}, [(14, 7, 400601, 0, 196, 1)], {14: "磨坊"})
+            self.assertIsNone(p.next_job(cfg, new, p.mill.Cycle(path), set(), set()))
 
     def test_mill_cutoff_survives_new_worker(self):
         cfg = dict(defaults(), priority=[9100101], mill=[400101], wait_mill=True)
@@ -683,7 +858,40 @@ class WorkshopTests(TestCase):
         self.assertEqual(batches[301002], (9, 40, {"硬木": 1}))
         self.assertEqual(batches[9100101], (27, 5, {"普通金麦面粉": 6}))
         self.assertEqual(p.cook.servings(9100101, cfg, inv.bag), 5)
-        self.assertEqual(batches[501001][1], 5)
+        self.assertEqual(batches[501001][1], 50)
+
+    def test_low_star_card_starts_max_instead_of_typing_the_difference(self):
+        pid = 501009
+        cfg = dict(defaults(), master=True, priority=[pid], below={str(pid): 200})
+        bag = {"无瑕的星结卡": 199, "细碎的星结之辉": 2000, "云棉布": 150, "镜铁锭": 100}
+        rows = [(k, 1, 1) for k in ("=无瑕的星结卡", "@start", "x1", "@max")]
+        ui = p.Workshop(Mock())
+        ui.station = 4
+        ui.view = Mock(return_value=("frame", rows))
+        ui.enter_count = Mock(return_value=True)
+
+        def plan(queues=()):
+            inv = Inventory(bag, queues, {4: "共鸣石台"})
+            return inv, p.next_job(cfg, inv, p.mill.Cycle(), set(), set())
+
+        inv, job = plan()
+        self.assertEqual(job.count, 50)
+        self.assertTrue(ui.prepare(job, inv))
+        ui.v.click.assert_called_once()
+        ui.enter_count.assert_not_called()
+        self.assertIsNone(plan([(4, 1, pid, 0, 1)])[1])
+        self.assertIsNone(plan([(4, 1, pid, 1, 0)])[1])
+        # A retry of a missed MAX must not fall back to typing.
+        self.assertTrue(ui.set_count(job, inv, "frame", rows))
+        self.assertFalse(ui.set_count(job, inv, "frame", rows[:-1]))
+        ui.enter_count.assert_not_called()
+        cfg["material_limits"] = {str(pid): {"镜铁锭": 10}}
+        inv, gated = plan()
+        self.assertEqual(gated.count, 45)
+        self.assertTrue(ui.prepare(gated, inv))
+        ui.enter_count.assert_called_once_with(gated, rows)
+        bag["无瑕的星结卡"] = 200
+        self.assertIsNone(plan()[1])
 
     def test_mill_enters_only_surplus_wheat_even_for_orders(self):
         from home_idle import work_reason

@@ -45,6 +45,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+import airpath
+import terrain_routes
+from terrain_editor import TerrainEditor, Regeneration
 import background
 import rotation
 import route_book as book
@@ -104,6 +107,7 @@ from theme import (
     ASSETS,
     HOME_PAGE,
     LOG_PAGE,
+    TRICK_PAGE,
     STYLE,
     ComboBox,
     icon,
@@ -247,6 +251,8 @@ class App(QWidget):
         self.session = Session()
         self.isolation = background.RunIsolation()
         self.route_publisher = route_preview.Publisher()
+        self.terrain = TerrainEditor()
+        self.survey = Regeneration()
         self.connect_started = None
         self.frame = None
         self.live = {}
@@ -283,8 +289,8 @@ class App(QWidget):
         self.pages = QButtonGroup(self)
         for index, (title, glyph) in enumerate(
             zip(
-                ("奇波扫荡", "战斗方案", "定时任务", "自动捕捉", "野生宝箱", "家园中枢", "运行日志"),
-                ("compass", "swords", "clock", "target", "chest", "home", "list"),
+                ("奇波扫荡", "战斗方案", "定时任务", "自动捕捉", "野生宝箱", "家园中枢", "奇波特技", "运行日志"),
+                ("compass", "swords", "clock", "target", "chest", "home", "star", "list"),
             )
         ):
             tab = QPushButton(nav_icon(glyph), title)
@@ -302,6 +308,7 @@ class App(QWidget):
         self.catch_page = None
         self.chest_page = None
         self.home_page = None
+        self.trick_page = None
         self.refresh_deadline = None
         self.stack = QStackedWidget()
         outer.addWidget(self.stack, 1)
@@ -542,7 +549,7 @@ class App(QWidget):
         tools = line(right)
         tools.setSpacing(5)
         self.map_views = QButtonGroup(self)
-        for i, title in enumerate(("俯视图", "高度图")):
+        for i, title in enumerate(("上下联动", "放大高度")):
             view = QPushButton(nav_icon("mountain" if i else "map"), title)
             view.setStyleSheet("padding:6px 8px;")
             view.setCheckable(True)
@@ -571,7 +578,7 @@ class App(QWidget):
         expand.setToolTip("放大地图")
         expand.setStyleSheet("padding:7px;")
         self.chart.edited.connect(self.update_system_edit)
-        right.addWidget(self.chart, 1)
+        right.addWidget(self.chart.combined(), 1)
         self.pen_bar = QWidget()
         self.pen_bar.setStyleSheet("QPushButton {padding:7px 6px;}")
         pen_tools = QHBoxLayout(self.pen_bar)
@@ -603,6 +610,29 @@ class App(QWidget):
         self.system.setChecked(True)
         self.system.toggled.connect(self.preview)
         options.addStretch()
+        self.terrain_check = QCheckBox("自动避障")
+        self.terrain_check.setChecked(not airpath.DISABLED.is_file())
+        self.terrain_check.setCursor(Qt.PointingHandCursor)
+        self.terrain_check.setToolTip(
+            "在生成或编辑路径时检查地形，自动添加绕行顶点、抬高或降低。"
+            "任务执行时仅跟随已生成的路线，不再检查净空。"
+            "Ctrl+Z 可同时撤销编辑和自动修正。已生成的路线保持不变，需要更新时点击重新生成。"
+        )
+        self.terrain_check.clicked.connect(self.toggle_terrain)
+        toggle = self.overview.terrain_check
+        toggle.setChecked(self.terrain_check.isChecked())
+        toggle.setToolTip(self.terrain_check.toolTip())
+        self.terrain_check.toggled.connect(toggle.setChecked)
+        toggle.toggled.connect(self.terrain_check.setChecked)
+        toggle.clicked.connect(self.toggle_terrain)
+        options.addWidget(self.terrain_check)
+        self.regenerate_button = button(options, "重新生成", self.regenerate_path)
+        self.regenerate_button.setToolTip("使用当前地图已加载的地形重新生成附近的系统路径。覆盖前会提示。")
+        self.generate_button = button(options, "生成绕行", self.generate_detour)
+        hint = "选择终点，或默认从离角色最近的起点计算。预览后可应用到草稿，支持撤销。"
+        self.generate_button.setToolTip(hint)
+        self.generate_button.hide()
+        self.overview.generate_button.setToolTip(hint)
         self.record_button = button(options, "录制路径", self.start_capture)
         self.record_button.setIcon(icon("record", "#275db7"))
         self.record_button.setToolTip("沿实地轨迹录制新路径，按 F7 标记到站")
@@ -1354,6 +1384,13 @@ class App(QWidget):
             if shape.drawing
             else "单击加点 · 拖空白框选 · 退格键删点 · Ctrl 单侧手柄 · Shift 对称手柄"
         )
+        note, checking = self.terrain.observe(self.chart, self.frame, self.terrain_check.isChecked())
+        if note:
+            self.route_note.setText(note)
+        if checking:
+            self.save_system_button.setEnabled(False)
+            self.save_system_button.setToolTip(note)
+        self.generate_button.setEnabled(not checking)
         self.chart.redraw()
         self.queue_preview()
 
@@ -1374,6 +1411,7 @@ class App(QWidget):
         )
 
     def cancel_system(self):
+        self.terrain.close()
         self.chart.editing = False
         self.save_system_button.setEnabled(False)
         self.chart.set_profile(self.chart.profile)
@@ -1384,6 +1422,9 @@ class App(QWidget):
 
     def save_system(self):
         if not self.chart.editing:
+            return
+        if self.terrain.busy(self.chart, self.frame):
+            self.message.setText("正在检查地形，请在自动修正完成后保存。")
             return
         shape = self.chart.shape
         if not self.finish_wiring():
@@ -1412,11 +1453,14 @@ class App(QWidget):
             return
         if not custom and not shape.originals:
             self.shapes.pop((self.world, self.pet, self.mode), None)
+        warning = self.terrain.saved(self.chart)
         if custom:
             self.load_user_path(select=True)
         self.cancel_system()
         self.message.setText(f"已保存并选中用户路径「{name}」，定时任务可选择此路径。" if custom
                              else "路径已保存，一键扫荡和定时任务均会使用。")
+        if warning:
+            self.message.setText(warning)
 
     def pick(self, i):
         if 0 <= i < len(self.chart.spots):
@@ -1909,6 +1953,15 @@ class App(QWidget):
             self.chest_page.disconnect_feed()
         if index == HOME_PAGE:
             self.ensure_home()
+        if index == TRICK_PAGE:
+            if self.trick_page is None:
+                from trick_page import TrickPage
+
+                self.trick_page = TrickPage(self)
+                page.layout().addWidget(self.trick_page)
+            self.trick_page.tick()
+        elif self.trick_page and not self.trick_page.running:
+            self.trick_page.disconnect_feed()
         self.stack.setCurrentIndex(index)
         self.overview.attach(index)
         self.pages.button(index).setChecked(True)
@@ -2032,6 +2085,8 @@ class App(QWidget):
             self.route_publisher.close()
             if self.chest_page:
                 self.chest_page.disconnect_feed()
+            if self.trick_page:
+                self.trick_page.disconnect_feed(reset=True)
             self.session.close()
         except OSError as exc:
             self.message.setText(f"断开时清理会话失败 · {exc}")
@@ -2169,6 +2224,9 @@ class App(QWidget):
         self.message.setText(f"正在{self.go.text()}…")
 
     def running(self, on):
+        if on:
+            self.survey.cancel()
+            self.terrain.cancel_request()
         if on and self.chest_page and self.chest_page.running:
             self.begin_run(4, "野生宝箱 · 两图扫荡")
         self.strict_check.setEnabled(not on)
@@ -2204,6 +2262,8 @@ class App(QWidget):
         self.go.setVisible(on)
         self.actions.setVisible(self.draft is not None)
         self.record_button.setVisible(not editing)
+        self.generate_button.setVisible(self.chart.editing and self.system.isChecked())
+        self.terrain_check.setVisible(self.draft is None)
         self.saved_panel.setVisible(not editing and bool(self.picker.count()))
         self.mark_button.setVisible(bool(self.capture))
 
@@ -2256,6 +2316,88 @@ class App(QWidget):
         except OSError as exc:
             self.strict_check.setChecked(not enabled)
             self.message.setText(f"无法保存精密导航设置 · {exc}")
+
+    def toggle_terrain(self, enabled):
+        try:
+            if enabled:
+                airpath.DISABLED.unlink(missing_ok=True)
+            else:
+                route_preview.write(airpath.DISABLED, "1")
+        except OSError as exc:
+            self.terrain_check.setChecked(not enabled)
+            self.message.setText(f"无法保存自动避障设置 · {exc}")
+            return
+        for world in WORLDS:
+            if any(terrain_routes.passages(world).values()):
+                self.precompute([world])
+        self.shapes.clear()
+        self.overview.game_cache.clear()
+        if self.chest_page:
+            self.chest_page.signature = None
+            if self.chest_page.chart.editing:
+                self.chest_page.changed()
+            elif self.stack.currentIndex() == 4:
+                self.chest_page.render()
+        if self.chart.editing:
+            self.update_system_edit()
+        elif self.overview.chart.editing:
+            self.overview.changed()
+        else:
+            self.preview()
+            self.overview.queue()
+        self.queue_preview()
+
+    def generation_page(self):
+        page = self.stack.currentIndex()
+        if page == 4 and self.chest_page:
+            return self.chest_page.chart, self.chest_page.status
+        if page == 2:
+            return self.overview.chart, self.overview.status
+        return self.chart, self.route_note
+
+    def regenerate_path(self):
+        chart, status = self.generation_page()
+        if self.survey.owner is not None:
+            status.setText("正在重新生成，请等待本次完成")
+            return
+        if (self.worker or (self.tasks and self.tasks.active) or self.draft is not None
+                or chart.editing or (self.chest_page and (self.chest_page.running or self.chest_page.busy()))):
+            status.setText("请先结束任务、录制或路径编辑")
+            return
+        if not self.terrain_check.isChecked():
+            status.setText("请先开启自动避障")
+            return
+        try:
+            jobs = self.survey.prepare(chart, self.frame)
+        except (ValueError, OSError) as exc:
+            status.setText(str(exc))
+            return
+        existing = sum(terrain_routes.known(chart.world, a, b) for _, _, a, b, _ in jobs)
+        if existing and QMessageBox.question(
+            dialog_parent(self), "确认覆盖系统路径",
+            f"将重新生成附近 {len(jobs)} 段系统路径，其中 {existing} 段已有路径可能被覆盖。"
+            "只保存通过检测的结果。确认碰撞且无法绕行的系统路段将停用。保留手动编辑和录制路径。是否继续？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) != QMessageBox.Yes:
+            status.setText("已取消，原路径未修改")
+            return
+        self.survey.begin(chart, jobs)
+        status.setText(f"正在重新生成附近 {len(jobs)} 段路径")
+
+    def generate_detour(self, *, schedule=False):
+        from flight_preview import generate
+
+        chart = self.overview.chart if schedule else self.chart
+        status = self.overview.status if schedule else self.route_note
+        if not chart.editing or self.worker or (self.tasks and self.tasks.active):
+            return
+        try:
+            message = generate(self, chart, schedule=schedule)
+            if message:
+                chart.edited.emit()
+                status.setText(message)
+        except (OSError, ValueError) as exc:
+            status.setText(f"无法生成绕行 · {exc}")
 
     def queue_preview(self):
         # Throttle without postponing updates until a drag ends.
@@ -2361,6 +2503,38 @@ class App(QWidget):
                 self.message.setText(str(e))
         self.kibo.observe(self.frame)
         self.overview.observe(self.frame)
+        executing = (self.worker or (self.tasks and self.tasks.active)
+                     or (self.chest_page and self.chest_page.running))
+        # Navigation and idle previews only read saved geometry.
+        if self.survey.owner is not None:
+            chart, status = self.generation_page()
+            if (executing or not self.terrain_check.isChecked() or self.draft is not None
+                    or self.chart.editing or self.overview.chart.editing
+                    or (self.chest_page and self.chest_page.busy())):
+                self.survey.cancel()
+            elif self.survey.tick(chart, self.frame):
+                if self.survey.changed or self.survey.collisions:
+                    self.precompute([chart.world])
+                    self.shapes.clear()
+                    self.overview.game_cache.clear()
+                    if self.chest_page:
+                        self.chest_page.signature = None
+                        if self.stack.currentIndex() == 4:
+                            self.chest_page.render()
+                    if self.stack.currentIndex() == 0:
+                        self.preview()
+                    self.overview.queue()
+                    self.queue_preview()
+                status.setText(f"重新生成完成，更新 {self.survey.changed}/{self.survey.total} 段。"
+                               f"因碰撞停用 {len(self.survey.collisions)} 条系统路径。")
+            elif self.survey.owner is not None:
+                status.setText(f"正在重新生成路径 {self.survey.total - len(self.survey.queue)}/{self.survey.total}")
+            else:
+                status.setText("重新生成已停止，请在同一地图保持连接并脱战")
+        if executing:
+            self.terrain.cancel_request()
+        else:
+            self.terrain.tick(self.frame)
         cached = self.kibo.by_world.get(self.frame.world) if self.frame else None
         self.live = cached.nodes if cached else {}
         self.history.observe(self.kibo.current)
@@ -2398,6 +2572,10 @@ class App(QWidget):
                     self.message.setText(self.run_log.recent[-1])
                 self.running(False)
 
+        if self.trick_page and (self.stack.currentIndex() == TRICK_PAGE or self.trick_page.running):
+            self.trick_page.tick()
+            if self.stack.currentIndex() != TRICK_PAGE and not self.trick_page.running:
+                self.trick_page.disconnect_feed()
         if self.editor and self.stack.currentIndex() == 1:
             self.editor.set_frame(self.frame)
         if self.catch_page and self.stack.currentIndex() == 3:
@@ -2477,9 +2655,13 @@ class App(QWidget):
         self.isolation.close()
         if self.home_page:
             self.home_page.stop_reader()
+        if self.trick_page:
+            self.trick_page.disconnect_feed()
         self.hotkey.stop()
         self.timer.stop()
         self.preview_timer.stop()
+        self.survey.close()
+        self.terrain.close()
         self.route_publisher.close()
         QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
         self.history.flush()

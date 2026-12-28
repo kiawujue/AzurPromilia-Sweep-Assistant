@@ -101,6 +101,8 @@ local function timeline(m,skill)
     return table.concat(out,';')
 end
 local hasBulletAPI,bulletMethod=pcall(function() return typeof(E):GetMethod('GetALLBullets',flags) end)
+-- Keep attribution while a defeated caster's last shots are still in flight.
+local recentOwners,lastWorld={},nil
 local function bullets(owners,p)
     local out={}
     if not hasBulletAPI or not bulletMethod then return '' end
@@ -167,6 +169,12 @@ return function()
     for i=0,all.Count-1 do
         local good,row=pcall(mobrow,all[i],p,tracks,owners)
         if good and row then rows[#rows+1]=row elseif not good then failures=failures+1 end
+    end
+    if world~=lastWorld then recentOwners={} lastWorld=world end
+    local now=stamp.realtimeSinceStartup
+    for owner,pet in pairs(owners) do recentOwners[owner]={pet,now} end
+    for owner,entry in pairs(recentOwners) do
+        if now-entry[2]>5 then recentOwners[owner]=nil else owners[owner]=entry[1] end
     end
     local got,shots=pcall(bullets,owners,p)
     if not got then failures=failures+1 end

@@ -1,4 +1,4 @@
-"""Crop-box planning uses only visible seed slots, never crafting claim estimates."""
+"""Balance recipe coverage and reconcile the sowing queue against fresh inventory."""
 
 import json
 import time
@@ -20,8 +20,10 @@ ROTATION = ("丰盈玉米", "金麦", "新月薯", "糖心包菜", "狼椒")
 CAPACITY = 12
 DEFAULT_CROPS = PRIORITY + ROTATION
 RETURN_SLOTS = 4
-ORDINARY_KINDS = 4
-HORIZON_HOURS = 6
+DISHES = (9101001, 9101801)  # 暖洋洋炖菜、金麦腿扒千层
+MAX_BELOW = 99999
+MAX_HOURS = 168
+RETRY_MINUTES = 15
 # Offline defaults from HomeSeedsTpl. Live snapshots override each seed grade.
 BASE_MINUTES = {
     "金麦": 15,
@@ -40,12 +42,17 @@ BASE_MINUTES = {
 
 
 def settings(raw):
-    """Only the crop selection is user controlled, including for legacy saves."""
+    """A positive threshold overrides the default half-batch refill trigger."""
     raw = raw if isinstance(raw, dict) else {}
     names = raw.get("selected")
     if not isinstance(names, list) or not all(isinstance(n, str) and n for n in names):
         names = DEFAULT_CROPS
-    return {"selected": list(dict.fromkeys(names))}
+    below = raw.get("below", 0)
+    hours = raw.get("hours", 0)
+    if type(hours) not in (int, float) or not 0 <= hours <= MAX_HOURS:
+        hours = 0
+    return {"selected": list(dict.fromkeys(names)), "hours": round(hours, 1),
+            "below": min(MAX_BELOW, max(0, below)) if type(below) is int else 0}
 
 
 def crop(name):
@@ -70,6 +77,11 @@ class Seed:
     action: str
     quantity: int = 0
     new_slot: bool = False
+    slot: int = 0  # A nonzero index identifies a whole stack to withdraw.
+
+    @property
+    def minus(self):
+        return f"@take{self.slot}:{stars(self.name) or 1}:{self.stored}={self.name}"
 
 
 @dataclass(frozen=True)
@@ -77,6 +89,8 @@ class Growth:
     seconds: int
     yield_per_seed: float
     upgrade: float
+    returned: float
+    promoted: float
 
     @property
     def same_grade(self):
@@ -95,10 +109,14 @@ def growth(inv, plant, grade=1):
         )
         spec = (BASE_MINUTES[plant] * 60, 4, chance)
     seconds, count, upgrade = spec
+    same, higher = inv.seed_returns.get(
+        (plant, grade), (2500 if grade >= 4 or plant in ("月麻", "云棉") else 2000, upgrade)
+    )
     return Growth(
         max(1, round(seconds * (10000 - inv.growth_reduction) / 10000)),
         count + inv.extra_yield / 10000,
         upgrade / 10000 if grade < 5 else 0,
+        same / 10000, higher / 10000 if grade < 5 else 0,
     )
 
 
@@ -142,7 +160,7 @@ class Supply:
         lines = [f"{plant}可用 {self.raw:,} 个"]
         if self.product:
             lines.append(
-                f"{self.product}现有 {self.processed:,} 份，按品质分别可磨 {self.convertible:,} 份，合计 {self.units:,} 份"
+                f"{self.product}已有和在磨 {self.processed:,} 份，待磨 {self.convertible:,} 份，合计 {self.units:,} 份"
             )
         costs = []
         if self.raw_cost:
@@ -152,18 +170,15 @@ class Supply:
         lines.append(
             "每轮消耗 " + "、".join(costs)
             if costs
-            else "未用于所选料理，按折算库存排序"
+            else "两道料理无需此作物"
         )
         return "\n".join(lines)
 
 
 def supplies(inv, cfg, expected=None):
     """Estimate each crop's coverage independently of other ingredients."""
-    dishes = {cook.BASE[p] for p in cfg.get("priority", ()) if p in cook.BASE}
-    if "烹饪" in cfg.get("disabled_groups", ()):
-        dishes.clear()
     demand = Counter()
-    for pid in dishes:
+    for pid in DISHES:
         for name, qty in cook.RECIPES_BY_ID[pid][6].items():
             demand[crop(name)] += qty
 
@@ -188,7 +203,7 @@ def supplies(inv, cfg, expected=None):
             if name == mill.WHEAT:
                 amount = max(0, amount - mill.wheat_reserve(cfg))
             raw += amount
-            processed += stock[recipe[1]]
+            processed += stock[recipe[1]] + inv.in_progress[recipe[1]]
             convertible += amount // cost * recipe[4]
         result[plant] = Supply(
             raw, product, processed, convertible, ratio, demand[plant], demand[product]
@@ -254,6 +269,25 @@ class Rotation:
                 self.error = "今日记录读取失败，已保留原文件"
         return True
 
+    def cooling(self, cfg):
+        if not self.folder:
+            return False
+        try:
+            last = json.loads((self.folder / "last_visit.json").read_text("utf8"))
+            return (last["rule"] == settings(cfg.get("farm"))
+                    and 0 <= time.time() - last["time"] < RETRY_MINUTES * 60)
+        except (OSError, KeyError, TypeError, ValueError):
+            return False
+
+    def start_visit(self, cfg):
+        if self.folder:
+            try:
+                self.folder.mkdir(parents=True, exist_ok=True)
+                write_json(self.folder / "last_visit.json",
+                           {"rule": settings(cfg.get("farm")), "time": time.time()})
+            except OSError:
+                self.error = "补种间隔记录写入失败"
+
     def record(self, seed, after):
         # Called only after the script presses deposit. A seed may be consumed
         # immediately, so validate the bag debit rather than the box increase.
@@ -289,178 +323,225 @@ class Schedule:
     supply: dict
     projected: dict
     rows: list
-    wheat_gap: int
-    wheat_blocked: bool
-    wheat_extra: int
+    target: list
+    hours: float
+    after_hours: float
+    base_hours: float
+    after_base: float
+    warning: str = ""
 
 
-def schedule(inv, cfg, skipped=()):
-    """Plan all deposits together. Re-run after each confirmed transfer."""
-    selected = set(settings(cfg.get("farm"))["selected"])
-    cells = inv.seed_slots
-    current = stored(inv)
-    free = CAPACITY - len(cells or {})
-    active = sum(g == 1 for _, g, _ in (cells or {}).values())
-    supply = supplies(inv, cfg)
-    forecast = Counter()
-    # A field occupied by a tree is excluded from the Lua field count.
-    fields = inv.fields if inv.fields is not None else 48
-    budget = fields * HORIZON_HOURS * 3600
+def seed_seconds(inv, plant, grade):
+    """Lifetime of one seed, including later generations of returned seeds."""
+    lifetime = 0
+    for level in range(5, grade - 1, -1):
+        g = growth(inv, plant, level)
+        if g:
+            lifetime = (g.seconds + g.promoted * lifetime) / (1 - g.returned)
+    return lifetime
 
-    def account(plant, grade, qty):
-        nonlocal budget
+
+def duration(inv, amounts, fields):
+    """Full-field equivalent hours, without and with successive seed returns."""
+    if not fields:
+        return 0.0, 0.0
+    base = expected = 0
+    for key in amounts.keys() | inv.growing.keys():
+        plant, grade = key
         spec = growth(inv, plant, grade)
         if not spec:
-            return
-        budget -= spec.seconds * qty
-        forecast[GRADES[grade - 1] + plant] += spec.same_grade * qty
-        if grade < 5:
-            forecast[GRADES[grade] + plant] += spec.yield_per_seed * spec.upgrade * qty
-
-    for (plant, grade), qty in (current + inv.growing).items():
-        account(plant, grade, qty)
-
-    rows = []
-    candidates = []
-    seeds = [(n, q) for n, q in inv.seeds if n not in skipped and q > 0]
-    # Returned seeds can fill their own reserved slots, including while all
-    # ordinary seed types are occupied. Merging never uses a new slot.
-    seeds.sort(
-        key=lambda item: (
-            not bool(current[crop(item[0]), stars(item[0])]),
-            crop_order(crop(item[0]), supply),
-            -stars(item[0]),
-        )
-    )
-    for name, qty in seeds:
-        plant, grade = crop(name), stars(name) or 1
-        count = current[plant, grade]
-        if plant not in selected:
-            note = "未选择"
-        elif cells is None:
-            note = "待复核"
-        elif not growth(inv, plant, grade):
-            note = "未读到作物参数"
-        elif not count and free <= 0:
-            note = "等待空位"
-        elif grade > 1:
-            rows.append(
-                Seed(
-                    name,
-                    qty,
-                    count,
-                    "合并返种" if count else "补回返种",
-                    qty,
-                    not count,
-                )
-            )
-            free -= int(not count)
-            account(plant, grade, qty)
             continue
-        else:
-            candidates.append((name, qty))
-            continue
-        rows.append(Seed(name, qty, count, note))
+        lifetime = seed_seconds(inv, plant, grade)
+        base += amounts[key] * spec.seconds
+        expected += amounts[key] * lifetime
+        expected += inv.growing[key] * (lifetime - spec.seconds)
+    return base / fields / 3600, expected / fields / 3600
 
-    projected = supplies(inv, cfg, forecast)
-    candidates.sort(key=lambda item: crop_order(crop(item[0]), projected))
-    slots = max(0, min(ORDINARY_KINDS - active, free - RETURN_SLOTS))
-    eligible = [crop(n) for n, _ in candidates if not current[crop(n), 1]][:slots]
-    # Allocate one seed at a time to the scarcest ingredient. Reconsider the
-    # ranking after every allocation, and charge its own plot-seconds. This
-    # levels supply across recipes even if their costs or grow times differ.
-    quantities = Counter()
-    pending = {}
-    for name, qty in candidates:
+
+def allocate(inv, levels, available, limit, room, seconds=None):
+    """Allocate a finite batch by recipe coverage. Grade breaks ties within a crop."""
+    pools = {}
+    for name, qty in available.items():
         plant = crop(name)
-        if plant not in eligible:
+        if qty > 0 and plant in DEFAULT_CROPS and stars(name):
+            pools.setdefault(plant, []).append(name)
+    for pool in pools.values():
+        pool.sort(key=stars, reverse=True)
+    counts, extra = Counter(), Counter()
+    planned = {}
+    cap = ceil(limit / 2) if len(pools) > 1 else limit
+    elapsed = Counter()
+    times = {n: seed_seconds(inv, crop(n), stars(n)) for names in pools.values() for n in names}
+    remaining = seconds
+
+    def rank(plant):
+        s = levels[plant]
+        cost = s.raw_cost or s.product_cost * s.ratio
+        return (s.units / (s.raw_cost or s.product_cost) + extra[plant] / cost,
+                -stars(pools[plant][0]), DEFAULT_CROPS.index(plant))
+
+    for _ in range(limit):
+        if remaining is not None and remaining <= 1e-6:
+            break
+        candidates = [p for p, names in pools.items() if names
+                      and (names[0] in planned or len(planned) < room)]
+        if seconds is None:
+            candidates = [p for p in candidates if counts[p] < cap]
+        else:
+            # Share the time budget, then use spare capacity if another crop ran out.
+            candidates = [p for p in candidates if elapsed[p] < seconds / 2] or candidates
+        if not candidates:
+            break
+        plant = min(candidates, key=rank)
+        name = pools[plant][0]
+        planned[name] = planned.get(name, 0) + 1
+        counts[plant] += 1
+        if remaining is not None:
+            elapsed[plant] += times[name]
+            remaining -= times[name]
+        extra[plant] += growth(inv, plant, stars(name)).yield_per_seed
+        if available[name] == planned[name]:
+            pools[plant].pop(0)
+    return list(planned.items())
+
+
+def changes(inv, target, managed):
+    """Keep the longest usable prefix in place. New stacks append at the tail."""
+    keep = {}
+    remove = []
+    for slot, (name, grade, qty) in sorted(inv.seed_slots.items()):
+        if crop(name) not in managed:
             continue
-        level = projected[plant]
-        per_round = level.raw_cost + level.product_cost * level.ratio or level.ratio
-        raw = level.raw + level.processed * level.ratio
-        spec = growth(inv, plant)
-        pending[name] = (qty, level.raw_cost, level.raw, per_round, raw, spec)
+        i = len(keep)
+        if crop(name) in PRIORITY or (
+                i < len(target) and name == target[i][0] and qty <= target[i][1]):
+            keep[name] = qty
+        else:
+            remove.append(Seed(name, inv.bag[name], qty, "撤回调序", -qty, slot=slot))
+    # Remove from the back so remaining slot indices stay valid.
+    rows = remove[::-1]
+    for name, qty in target:
+        count = keep.get(name, 0)
+        if qty > count:
+            action = "全部放入" if crop(name) in PRIORITY else "原格补种" if count else "按缺口放入"
+            rows.append(Seed(name, inv.bag[name], count, action,
+                             qty - count, not count))
+    return rows
+
+
+def refill_target(inv, managed, active, fixed, levels, fields, rule, skipped):
+    """Keep existing protected stacks in place, then fit the rest of the queue."""
+    available = Counter({n: q for n, q in inv.seeds if crop(n) in managed and n not in skipped})
+    available.update(dict(active))
+    keep = [(n, available.pop(n)) for n, _ in active if crop(n) in PRIORITY]
+    pinned = len(keep)
 
     def rank(name):
-        _, direct_cost, direct, cost, stock, spec = pending[name]
-        extra = quantities[name] * spec.yield_per_seed
-        coverage = (stock + extra) / cost
-        if direct_cost:
-            coverage = min(coverage, (direct + extra) / direct_cost)
-        return coverage
+        return levels[crop(name)].rounds, -stars(name), DEFAULT_CROPS.index(crop(name))
 
-    while pending:
-        name = min(pending, key=rank)
-        qty, *_, spec = pending[name]
-        if spec.seconds > budget:
-            del pending[name]
-            continue
-        quantities[name] += 1
-        account(crop(name), 1, 1)
-        if quantities[name] == qty:
-            del pending[name]
+    new = sorted((n for n in available if crop(n) in PRIORITY), key=rank)
+    for name in new:
+        qty = available.pop(name)
+        if len(fixed) + len(keep) < CAPACITY:
+            keep.append((name, qty))
+    # Full deposits can use the return reserve when all grades are present.
+    room = CAPACITY - RETURN_SLOTS - len(fixed) - len(keep)
+    if room <= 0:
+        # Only clear other stacks when a protected deposit actually needs space.
+        space = CAPACITY - len(fixed) - len(keep)
+        others = [(n, q) for n, q in active if crop(n) not in PRIORITY]
+        return keep + others[:space]
+    limit = max(fields, rule["below"])
+    seconds = None
+    if rule["hours"]:
+        reserved = Counter()
+        for n, q in fixed + keep:
+            reserved[crop(n), stars(n) or 1] += q
+        _, taken = duration(inv, reserved, fields)
+        seconds = (rule["hours"] - taken) * fields * 3600
+        # A forecast of returns alone cannot plant an empty field today.
+        if not reserved:
+            seconds = max(1, seconds)
+        limit = sum(available.values())
+    other = allocate(inv, levels, available, limit, room, seconds)
+    return keep[:pinned] + sorted(keep[pinned:] + other, key=lambda row: rank(row[0]))
 
-    for name, qty in candidates:
-        plant = crop(name)
-        count = current[plant, 1]
-        add = quantities[name]
-        if add:
-            note = "按料理缺口补种"
-            free -= 1
-        elif count:
-            note = "小屋已有种子"
-        elif free <= RETURN_SLOTS:
-            note = "为返种留格"
-        elif plant not in eligible:
-            note = "等下一批轮换"
+
+def schedule(inv, cfg, skipped=(), *, filling=False):
+    rule = settings(cfg.get("farm"))
+    managed = set(rule["selected"]).intersection(DEFAULT_CROPS)
+    cells = inv.seed_slots
+    fields = inv.fields if inv.fields is not None else 48
+    supply = supplies(inv, cfg)
+    forecast = Counter()
+    for (plant, grade), qty in inv.growing.items():
+        if spec := growth(inv, plant, grade):
+            forecast[GRADES[grade-1] + plant] += qty * spec.same_grade
+            if grade < 5:
+                forecast[GRADES[grade] + plant] += qty * spec.yield_per_seed * spec.upgrade
+    levels = supplies(inv, cfg, forecast)
+    current = stored(inv)
+    base, hours = duration(inv, current, fields)
+    warning = ""
+    if cells is None:
+        warning = "小屋未同步"
+    elif not fields:
+        warning = "没有可用田地"
+    elif any(n == "?" or (stars(n) or 1) != g for n, g, q in cells.values()):
+        warning = "种子格未识别，暂不调仓"
+    elif len({n for n, _, _ in cells.values()}) != len(cells):
+        warning = "存在重复种子格，等待复核"
+    placed = [(n, q) for _, (n, _, q) in sorted((cells or {}).items())]
+    fixed = [(n, q) for n, q in placed if crop(n) not in managed]
+    active = [(n, q) for n, q in placed if crop(n) in managed]
+    target = active
+    actions = []
+    count = sum(q for _, q in active)
+    if rule["hours"]:
+        low = not count or hours < rule["hours"] / 2
+    else:
+        low = count < (rule["below"] or ceil(fields / 2))
+    if managed and not warning:
+        if filling or low:
+            target = refill_target(inv, managed, active, fixed, levels, fields, rule, skipped)
         else:
-            note = "本批田地优先补其他缺口"
-        rows.append(Seed(name, qty, count, note, add, bool(add)))
-
-    # The low-priority top-up is based on actual ordinary wheat. A forecast
-    # only limits the next deposit; it never credits crops to the bag.
-    gap = max(0, mill.wheat_reserve(cfg) - inv.bag[mill.WHEAT])
-    blocked = (
-        any(crop(n) in PRIORITY and q for n, q in inv.seeds)
-        or any(plant in PRIORITY and q for (plant, _), q in current.items())
-        or any(n == "?" for n, _, _ in (cells or {}).values())
-    )
-    extra = 0
-    if gap and not blocked and "金麦" in selected and cells is not None and fields:
-        for idx, row in enumerate(rows):
-            if row.name != mill.WHEAT + "种子":
-                continue
-            new = not row.stored and not row.quantity
-            if new and free <= RETURN_SLOTS:
-                break
-            same = growth(inv, "金麦").same_grade
-            if same > 0:
-                needed = max(0, gap - forecast[mill.WHEAT])
-                extra = min(row.bag - row.quantity, ceil(needed / same - 1e-9))
-            if extra:
-                rows.pop(idx)
-                rows.append(
-                    Seed(
-                        row.name,
-                        row.bag,
-                        row.stored,
-                        "补普通金麦储备",
-                        row.quantity + extra,
-                        not row.stored,
-                    )
-                )
-            break
-    return Schedule(supply, projected, rows, gap, bool(blocked), extra)
+            # No reordering on every return/harvest. Only merge or append protected seeds.
+            target = dict(active)
+            for n, q in sorted(inv.seeds, key=lambda row: -stars(row[0])):
+                if (crop(n) in PRIORITY and crop(n) in managed and n not in skipped
+                        and (n in target or len(target) + len(fixed) < CAPACITY)):
+                    target[n] = target.get(n, 0) + q
+            target = list(target.items())
+        actions = changes(inv, target, managed)
+        # Reordering by itself must never wake the scheduler.
+        if not any(s.quantity > 0 and s.bag for s in actions):
+            actions, target = [], active
+        if len(fixed) >= CAPACITY - RETURN_SLOTS and not actions and not active:
+            warning = "未勾选的种子已占用可用槽位"
+    names = {s.name for s in actions}
+    for name, qty in inv.seeds:
+        if name in names:
+            continue
+        note = ("配方无需" if crop(name) not in DEFAULT_CROPS else "未选择"
+                if crop(name) not in managed else warning or "本批无需调整")
+        actions.append(Seed(name, qty, current[crop(name), stars(name) or 1], note))
+    final = Counter()
+    for name, qty in fixed + target:
+        final[crop(name), stars(name) or 1] += qty
+    after_base, after = duration(inv, final, fields)
+    return Schedule(supply, levels, actions, target, hours, after, base, after_base, warning)
 
 
-def next_seed(read_box, cfg, rotation, skipped=()):
+def next_seed(read_box, cfg, rotation, skipped=(), *, filling=False):
     """Request exactly one step. Each subsequent choice requires a new grid read."""
     if not cfg.get("master") or 0 not in cfg.get("buildings", []):
+        return None
+    if rotation and not filling and rotation.cooling(cfg):
         return None
     inv = read_box()
     if inv is None or inv.seed_slots is None:
         return None
-    return next((s for s in schedule(inv, cfg, skipped).rows if s.quantity), None)
+    return next((s for s in schedule(inv, cfg, skipped, filling=filling).rows if s.quantity), None)
 
 
 def grouped(inv, rows, selected, history=()):
@@ -476,12 +557,12 @@ def grouped(inv, rows, selected, history=()):
     for plant in order:
         parts = [r for r in rows if crop(r.name) == plant]
         qty = sum(r.quantity for r in parts)
-        bag = sum(r.bag for r in parts)
+        bag = sum(q for n, q in inv.seeds if crop(n) == plant)
         note = "未勾选" if plant not in selected else "背包无种"
         if plant in selected and parts:
             note = next((r.action for r in parts if r.quantity), parts[0].action)
-            if qty and any(not r.quantity for r in parts):
-                note = "部分补入"
+            if any(r.slot for r in parts):
+                note = "撤回重排"
         yield plant, bag, amounts[plant], qty, sum(r.new_slot for r in parts), note
 
 
@@ -510,11 +591,172 @@ def open_seed(ui, pg, seed):
     return False
 
 
+def withdraw(ui, pg, seed, active):
+    """The minus button returns the entire stack. Never retry an unconfirmed click."""
+    from home_idle import button
+
+    v = ui.v
+    if crop(seed.name) in PRIORITY:
+        return False
+    before = v.stock()
+    expected = (seed.name, stars(seed.name) or 1, seed.stored)
+    if (before.seed_slots or {}).get(seed.slot) != expected or before.bag[seed.name] != seed.bag:
+        return None
+    try:
+        f, rows = v.observe(lambda top, r: top == pg and button(r, seed.minus)
+                            and not button(r, "@deposit"), timeout=2)
+    except TimeoutError:
+        return None
+    if not active():
+        return False
+    v.click(f, button(rows, seed.minus))
+    end = time.monotonic() + 3
+    while True:
+        after = v.stock()
+        if (after.seed_slots is not None and after.bag[seed.name] == seed.bag + seed.stored
+                and not any(n == seed.name for n, _, _ in after.seed_slots.values())):
+            v.log(f"小屋 · 已撤回第 {seed.slot} 格 {seed.name} × {seed.stored}")
+            return True
+        if time.monotonic() >= end:
+            v.log(f"小屋 · 未确认 {seed.name} 撤回，停止本次调整")
+            return False
+
+
+def priority_conflict(target):
+    """The game's global star sort can move a less urgent crop ahead."""
+    lowest = 5
+    for name, _ in target:
+        if stars(name) > lowest:
+            return True
+        lowest = min(lowest, stars(name))
+    return False
+
+
+def use_queue_order(ui, pg, active):
+    from home_idle import button
+
+    v = ui.v
+    try:
+        frame, rows = v.observe(
+            lambda top, r: top == pg and not button(r, "@deposit")
+            and (button(r, "@highOn") or button(r, "@highOff")), timeout=2
+        )
+        if button(rows, "@highOff"):
+            return True
+        if not active():
+            return False
+        v.click(frame, button(rows, "@highOn"))
+        v.observe(lambda top, r: top == pg and button(r, "@highOff"), timeout=2)
+    except TimeoutError:
+        v.log("小屋 · 无法确认播种优先级，暂停调仓")
+        return False
+    v.log("小屋 · 已关闭游戏内优先播种高星种子，按材料缺口排队")
+    return True
+
+
+def adjust(ui, cfg, rotation, active=lambda: True):
+    """Freeze a batch across withdrawals so a harvest cannot cause a reorder loop."""
+    from home_idle import button
+
+    pg = "pageHomeCropBox"
+    v = ui.v
+    failed = Counter()
+    managed = set(settings(cfg.get("farm"))["selected"]).intersection(DEFAULT_CROPS)
+    target = None
+    depositing = False
+    completed = set()
+    for _ in range(3 * CAPACITY):
+        if not active() or not cfg.get("master") or 0 not in cfg.get("buildings", []):
+            return
+        v.driver.deadline = time.monotonic() + 95
+        inv = v.stock()
+        plan = schedule(inv, cfg)
+        if plan.warning:
+            v.log("小屋 · " + plan.warning)
+            return
+        if target is None:
+            target = plan.target
+            if priority_conflict(target) and not use_queue_order(ui, pg, active):
+                return
+        if not depositing:
+            take = next((s for s in changes(inv, target, managed) if s.slot), None)
+            if take:
+                ok = withdraw(ui, pg, take, active)
+                if ok is False:
+                    return
+                if ok is None:
+                    failed[take.minus] += 1
+                    if failed[take.minus] >= 2:
+                        v.log("小屋 · 无法核对减号对应的种子格，停止调整")
+                        return
+                continue
+            depositing = True
+        present = {n: q for n, _, q in inv.seed_slots.values()}
+        for name, want in target:
+            count = present.get(name, 0)
+            add = min(want - count, inv.bag[name])
+            if name in completed or add <= 0 or (not count and len(present) >= CAPACITY):
+                continue
+            seed = Seed(name, inv.bag[name], count, "按缺口放入", add, not count)
+            break
+        else:
+            v.log(f"小屋 · 当前约可耕种 {plan.hours:.1f} 小时（含预计返种）")
+            return
+        if not open_seed(ui, pg, seed):
+            failed[seed.name] += 1
+            if failed[seed.name] >= 2:
+                completed.add(seed.name)
+                v.log(f"小屋 · 未能确认 {seed.name}，继续其他种子")
+            continue
+        if seed.quantity == seed.bag and seed.bag > 1:
+            ui.tap(pg, "@max")
+        elif seed.quantity > 1 and background.enabled:
+            if not ui.background_count(pg, seed.quantity, "@deposit"):
+                ui.tap(pg, "@dismiss")
+                completed.add(seed.name)
+                v.log(f"小屋 · 未确认 {seed.name} 放入数量，暂跳过")
+                continue
+        elif seed.quantity > 1:
+            ui.tap(pg, "x1")
+            ui.view(pg, "@focused")
+            for key in (35, 8, *map(ord, str(seed.quantity)), 13):
+                v.driver.key(key)
+        before = v.stock()
+        f, detail = ui.view(pg, "@deposit")
+        if (not button(detail, "=" + seed.name) or not button(detail, "x" + str(seed.quantity))
+                or button(detail, "@focused") or before.seed_slots is None
+                or before.bag[seed.name] != seed.bag
+                or stored(before)[crop(seed.name), stars(seed.name)] != seed.stored
+                or (seed.new_slot and len(before.seed_slots) >= CAPACITY)
+                or not active()):
+            ui.tap(pg, "@dismiss")
+            failed[seed.name] += 1
+            if failed[seed.name] >= 2:
+                completed.add(seed.name)
+            continue
+        v.click(f, button(detail, "@deposit"))
+        deadline = time.monotonic() + 2
+        after = v.stock()
+        while before.bag[seed.name] == after.bag[seed.name] and time.monotonic() < deadline:
+            after = v.stock()
+        completed.add(seed.name)
+        if not rotation.record(seed, after):
+            v.log(f"小屋 · {seed.name} 数量变化未确认，停止本次调整")
+            return
+        if rotation.error:
+            v.log(f"小屋 · {rotation.error}")
+        v.log(f"小屋 · 已放入 {seed.name} × {seed.quantity}")
+    v.log("小屋 · 仓库持续变化，本次调整结束")
+
+
 def replenish(ui, cfg, rotation, active=lambda: True):
     from home_idle import CENTER, button
 
     v = ui.v
     pg = "pageHomeCropBox"
+    if rotation.cooling(cfg):
+        return
+    rotation.start_visit(cfg)
     frame, _ = v.observe(lambda t, r: t in (CENTER, "pageHomeCropPet", pg))
     if frame.top_page == CENTER:
         ui.tap(CENTER, "@farm")
@@ -538,64 +780,7 @@ def replenish(ui, cfg, rotation, active=lambda: True):
     elif frame.top_page != pg:
         ui.tap("pageHomeCropPet", "@seeds")
     ui.view(pg, "@seedList")
-    failed = Counter()
-    skipped = set()
-    for _ in range(3 * CAPACITY):
-        if not active():
-            break
-        v.driver.deadline = time.monotonic() + 95
-        inv = v.stock()
-        seed = next_seed(lambda inv=inv: inv, cfg, rotation, skipped)
-        if not seed:
-            break
-        if not open_seed(ui, pg, seed):
-            fresh = v.stock()
-            if fresh.bag[seed.name] != seed.bag:
-                continue
-            failed[seed.name] += 1
-            if failed[seed.name] >= 2:
-                skipped.add(seed.name)
-                v.log(f"小屋 · 未能确认 {seed.name}，继续其他种子")
-            continue
-        if seed.quantity == seed.bag and seed.bag > 1:
-            ui.tap(pg, "@max")
-        elif seed.quantity > 1 and background.enabled:
-            v.log(f"小屋 · 后台输入 {seed.name} × {seed.quantity}")
-            if not ui.background_count(pg, seed.quantity, "@deposit"):
-                ui.tap(pg, "@dismiss")
-                skipped.add(seed.name)
-                v.log(f"小屋 · 未确认 {seed.name} 放入数量，暂跳过")
-                continue
-        elif seed.quantity > 1:
-            ui.tap(pg, "x1")
-            ui.view(pg, "@focused")
-            for key in (35, 8, *map(ord, str(seed.quantity)), 13):
-                v.driver.key(key)
-        before = v.stock()
-        f, detail = ui.view(pg, "@deposit")
-        if (
-            not button(detail, "=" + seed.name)
-            or not button(detail, "x" + str(seed.quantity))
-            or next_seed(lambda before=before: before, cfg, rotation, skipped) != seed
-            or not active()
-        ):
-            ui.tap(pg, "@dismiss")
-            continue
-        v.click(f, button(detail, "@deposit"))
-        deadline = time.monotonic() + 2
-        after = v.stock()
-        while (
-            before.bag[seed.name] == after.bag[seed.name]
-            and time.monotonic() < deadline
-        ):
-            after = v.stock()
-        if not rotation.record(seed, after):
-            skipped.add(seed.name)
-            v.log(f"小屋 · {seed.name} 数量变化，复核其他种子")
-            continue
-        if rotation.error:
-            v.log(f"小屋 · {rotation.error}")
-        v.log(f"小屋 · 已补 {seed.name} × {seed.quantity}")
+    adjust(ui, cfg, rotation, active)
     if background.enabled:
         ui.close_page(pg, "pageHomeCropPet")
         ui.close_page("pageHomeCropPet", CENTER)

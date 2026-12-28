@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 import boss_avoid
+import terrain_routes
 from following import Path
 from model import BORDERS, BOSSES, Spot, alive, located, singles, transfer_nodes, landing_node
 from routes import Route
@@ -67,6 +68,41 @@ class Leg:
     seconds: float
     node: int | None
     recording: Route | None = None
+
+
+def passage_cost(world, a, b, zones):
+    if not terrain_routes.known(world, a, b):
+        return math.inf
+    path = terrain_routes.corridor(world, a, b)
+    if zones:
+        try:
+            path = boss_avoid.detour(path, zones)
+        except boss_avoid.Blocked:
+            return math.inf
+    return sum(moving(p, q) for p, q in zip(path, path[1:]))
+
+
+def compare_passages(legs, nodes, zones):
+    """Keep the visit order. Price the cave exit and usable surface approaches."""
+    world = getattr(legs[0].spot, "world", None)
+    choices = terrain_routes.passages(world)
+    if not choices or terrain_routes.DISABLED.is_file():
+        return
+    pool = {n.id: n for n in nodes if getattr(n, "unlocked", None) is not False}
+    for i in range(1, len(legs)):
+        a, b = legs[i-1].spot, legs[i].spot
+        if legs[i].node or not (pads := choices.get(terrain_routes.key(a, b))):
+            continue
+        best = passage_cost(world, a, b, zones)
+        selected = None
+        for pad in pads:
+            if pad not in pool or not usable_landing(pad, b):
+                continue
+            cost = passage_cost(world, pool[pad], b, zones) + TRANSFER_MARGIN / CRUISE_SPEED
+            if cost < best - 1e-9:
+                best, selected = cost, pad
+        if math.isfinite(best):
+            legs[i] = Leg(b, best, selected)
 
 
 def plan(
@@ -161,6 +197,8 @@ def plan(
     else:
         order = optimal(costs, guard, exact=initial)
     result = [edges[j][i] for i, j in zip([n] + order, order)]
+    if len(result) > 1 and not recordings and overhead is None and not destination_zones:
+        compare_passages(result, nodes, zones)
     if (zones or destination_zones) and any(not math.isfinite(leg.seconds) for leg in result):
         raise RuntimeError("开启「绕开其他 BOSS」后无法安全到达所选位置")
     return result

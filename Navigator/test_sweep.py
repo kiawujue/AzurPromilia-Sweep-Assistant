@@ -209,7 +209,7 @@ class SweepTests(TestCase):
             tracker.Driver.run_sweep(driver, [spot.line], 500001)
         self.assertIn("已清理 1 处", log.call_args.args[0])
 
-    def test_finish_combat_for_normal_movement_and_end_but_transfer_immediately(self):
+    def test_unlock_after_clear_and_skip_non_targets_until_last_stop(self):
         targets = self.spots[:3]
         lines = [s.line for s in targets]
         self.f.in_battle = False
@@ -247,8 +247,8 @@ class SweepTests(TestCase):
             )
         self.assertEqual(
             events,
-            ["transfer", "move", "clear", "followup"]
-            + ["move", "clear"]
+            ["transfer", "move", "clear", "unlock"]
+            + ["move", "clear", "unlock"]
             + ["transfer", "move", "clear", "followup"],
         )
 

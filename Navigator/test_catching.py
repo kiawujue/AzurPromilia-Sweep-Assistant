@@ -431,6 +431,7 @@ class CaptureTests(TestCase):
         for caught in (False, True):
             sim = Sim(self.f)
             runner = c.Catcher(self.driver, self.options, Mock())
+            runner.inputs = Mock()
             runner.throw = Mock()
             runner.guard_attack = Mock(return_value=False)
             runner.scroll = Mock()

@@ -16,7 +16,7 @@ import model
 import rotation
 from following import XYZ
 from sweep_progress import SweepProgress
-from travel import WALK_STALL, RetrySegment, WalkWatch, heading, jump_past_obstacle, toward
+from travel import WALK_STALL, FlightView, RetrySegment, WalkWatch, heading, jump_past_obstacle, toward
 from bridge import Endpoint
 from combat import DEFENSE_HOLD, ArenaReturn, Battle, Inputs, RageLocks, RotationProgress, defense_input
 from region_bosses import boss_interlude, boss_site, boss_spawn, wait_boss_hud
@@ -497,6 +497,7 @@ class Catcher:
         self.feed = CatchFeed()
         self.inputs = Inputs(driver)
         self.walk_keys = set()
+        self.route_view = FlightView()
         self.tracked = {}
         self.pending_throws = {}
         self.retry_shots = {}
@@ -1098,12 +1099,19 @@ class Catcher:
                 self.boss_step_after = now + 0.5
                 return
             raise RetrySegment(f"捕捉步行路线受 BOSS 区域阻挡 · {exc}") from exc
-        keys = toward(f, waypoint)
+        # Follow the actual detour, leaving the throw camera alone while
+        # the capture interface is aiming at a target.
+        pan = 0.
+        if not self.opened and not f.in_battle and flat >= 1.5:
+            height = goal.y if self.riding and len(path)==2 and lift else waypoint.y
+            segment = (XYZ(f.x,f.y,f.z), XYZ(waypoint.x,height,waypoint.z))
+            pan = self.route_view.pan(self.driver, self.log, f, now, segment)
+        keys = toward(f, waypoint, pan)
         # Keep a 5 degree margin around the 22.5 degree sector boundary.
         if self.walk_keys and keys != self.walk_keys and len(path) == 2 and vk.VK_SPACE not in self.walk_keys:
             right = int(ord("D") in self.walk_keys) - int(ord("A") in self.walk_keys)
             forward = int(ord("W") in self.walk_keys) - int(ord("S") in self.walk_keys)
-            delta = math.remainder(heading(f, waypoint) - math.atan2(right, forward), math.tau)
+            delta = math.remainder(heading(f, waypoint) - pan - math.atan2(right, forward), math.tau)
             if abs(delta) < math.radians(27.5):
                 keys = self.walk_keys
         if self.riding:
@@ -1478,13 +1486,14 @@ class Catcher:
             self.log("全站均为捕捉目标 · 保持骑乘，不格挡、不闪避")
         elif not self.pending():
             return False
-        self.watch = None if mounted else Watch(self.log)
+        shared_watch = vars(self.driver).get("travel_watch")
+        self.watch = None if mounted else shared_watch or Watch(self.log)
         try:
             self.capture_all(plan)
         finally:
             self.inputs.clear()
             self.walk_keys.clear()
-            if self.watch:
+            if self.watch and self.watch is not shared_watch:
                 self.watch.close()
             self.watch = None
             self.riding = self.can_ride = False

@@ -71,7 +71,7 @@ def ordinary(host, item, plan, world, *, mixed=False):
     if plan["avoid_boss"]:
         detours = safe_route.preview(route, origins, tracks, shape, include_boss=plan["include_boss"])
     paths = sections(route, origins, tracks, shape, detours=detours)
-    automatic = mixed and key is None
+    automatic = key is None and (not shape or shape.automatic)
     if not mixed and key is not None:
         data = tasks.library(w, mode, pet).records[key]["data"]
         if plan["recorded"]:
@@ -85,10 +85,10 @@ def ordinary(host, item, plan, world, *, mixed=False):
             Stop("奇波扫荡", s, s.line, form, plan["avoid_boss"]),
             origins.get(s.line),
             paths[s.line],
-            automatic=automatic,
+            automatic=automatic and (not shape or not shape.changed(shape.edges[i])),
             source=None if mixed else (item, shape),
         )
-        for s in spots
+        for i, s in enumerate(spots)
         if not sweep.member_ids(s, form) <= ignored
     ]
 
@@ -118,7 +118,8 @@ def chest_legs(host, world, *, mixed=False, boards=None):
         p = leg.spot
         node = board.nodes.get(leg.node)
         path = leg.recording.points if leg.recording else [node or previous, p]
-        result.append(Leg(Stop("野生宝箱", p, p.line, pending[p.line], avoid), node, path))
+        result.append(Leg(Stop("野生宝箱", p, p.line, pending[p.line], avoid), node, path,
+                          automatic=not getattr(leg.recording, "edited", False)))
         previous = p
     return result
 
@@ -160,7 +161,11 @@ def special_legs(host, items, world, *, mixed=False):
             if i != index and s.line in plan.get("ignored_stops", ()):
                 continue
             stop = dest if i == index else Stop(dest.kind, s, s.object_id, None, dest.avoid)
-            result.append(Leg(stop, node, pending, None if i == index else dest.key))
+            # Retain any required waypoints across a skipped station.
+            automatic = bool(shape and shape.automatic and not shape.changed(shape.edges[i])
+                             and len(pending) == len(paths[s.line]))
+            result.append(Leg(stop, node, pending, None if i == index else dest.key,
+                              automatic=automatic))
             node, pending = None, []
     return result
 
@@ -212,6 +217,7 @@ def render(chart, groups, radius, edits=None, pins=None, nodes=None, *, single=F
     labels = {}
     links = list(task_paths.layout(groups, radius, pins, single=single, nodes=nodes, edits=edits))
     chart.links = links
+    chart.air_legs = {i for i, link in enumerate(links) if link.generated}
     chart.originals = {}
     if not radius:
         sources = {id(leg.stop): (i, leg.source) for i, group in enumerate(groups) for leg in group}
@@ -385,8 +391,17 @@ class Overview(QFrame):
         self.game_cache = {}
         self.preview_check = QCheckBox("游戏内显示路径")
         bar.addWidget(self.preview_check)
+        self.terrain_check = QCheckBox("自动避障")
+        bar.addWidget(self.terrain_check)
+        self.regenerate_button = QPushButton("重新生成")
+        self.regenerate_button.clicked.connect(lambda: host.regenerate_path())
+        bar.addWidget(self.regenerate_button)
+        self.generate_button = QPushButton("生成绕行")
+        self.generate_button.clicked.connect(lambda: host.generate_detour(schedule=True))
+        self.generate_button.hide()
+        bar.addWidget(self.generate_button)
         bar.addStretch()
-        self.profile = QPushButton("高度图")
+        self.profile = QPushButton("放大高度")
         self.profile.clicked.connect(self.change_view)
         bar.addWidget(self.profile)
         self.pen = QPushButton("编辑路径")
@@ -405,7 +420,7 @@ class Overview(QFrame):
         self.chart.picked.connect(self.select)
         self.chart.edited.connect(self.changed)
         self.expand.clicked.connect(self.chart.enlarge)
-        layout.addWidget(self.chart, 1)
+        layout.addWidget(self.chart.combined(), 1)
         self.controls = QFrame()
         tools = QHBoxLayout(self.controls)
         tools.setContentsMargins(0, 0, 0, 0)
@@ -452,7 +467,7 @@ class Overview(QFrame):
 
     def change_view(self):
         self.chart.set_profile(not self.chart.profile)
-        self.profile.setText("俯视图" if self.chart.profile else "高度图")
+        self.profile.setText("上下联动" if self.chart.profile else "放大高度")
         self.changed()
 
     def begin_edit(self):
@@ -475,6 +490,8 @@ class Overview(QFrame):
         self.chart.editing = True
         self.chart.set_profile(self.chart.profile)
         self.controls.show()
+        self.terrain_check.show()
+        self.generate_button.show()
         self.mixing.hide()
         t.sidebar.setEnabled(False)
         for b in self.tabs.buttons():
@@ -517,6 +534,14 @@ class Overview(QFrame):
             )
             if self.selected_kibo():
                 self.status.setText(self.chart.selected.title)
+            note, checking = self.host.terrain.observe(
+                self.chart, self.host.frame, self.terrain_check.isChecked()
+            )
+            if note:
+                self.status.setText(note)
+            if checking:
+                self.commands["save"].setEnabled(False)
+            self.generate_button.setEnabled(not checking)
         self.chart.redraw()
 
     def command(self, action):
@@ -534,6 +559,9 @@ class Overview(QFrame):
             self.changed()
             return
         t = self.host.tasks
+        if action == "save" and self.host.terrain.busy(self.chart, self.host.frame):
+            self.status.setText("正在检查地形，请在自动修正完成后保存。")
+            return
         if action == "save" and self.original_edit:
             try:
                 save_originals(self.host, self.chart, shape)
@@ -563,9 +591,14 @@ class Overview(QFrame):
                 t.pins = old_pins
                 self.status.setText(t.status.text())
                 return
+        if action == "save" and (warning := self.host.terrain.saved(self.chart)):
+            t.status.setText(warning)
+        self.host.terrain.close()
         self.chart.editing = False
         self.chart.set_profile(self.chart.profile)
         self.controls.hide()
+        self.generate_button.hide()
+        self.terrain_check.show()
         self.mixing.show()
         t.sidebar.setEnabled(True)
         for b in self.tabs.buttons():
@@ -702,7 +735,9 @@ class Overview(QFrame):
         self.page = page
         self.update_ignore_button()
         self.game_cache.clear()
+        self.regenerate_button.setVisible(page == 2 and not self.chart.editing)
         self.preview_check.setVisible(page == 2)
+        self.terrain_check.setVisible(page == 2)
         host = self.host
         if page == 2:
             self.owner = 2

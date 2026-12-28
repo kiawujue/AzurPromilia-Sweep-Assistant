@@ -178,6 +178,37 @@ class SystemPathTests(TestCase):
             self.assertIn(vertex, edge.knots)
             self.assertIsNone(c.press)
 
+    def test_hidden_lift_knot_can_be_selected_in_the_linked_height_view(self):
+        q = QApplication.instance() or QApplication([])
+        c = Chart()
+        split_view = c.combined()
+        self.addCleanup(split_view.close)
+        split_view.setAttribute(Qt.WA_DontShowOnScreen)
+        split_view.resize(850, 720)
+        c.spots = c.route = [self.a, self.b]
+        c.pet = 500001
+        c.shape = self.shape()
+        c.transfers = {self.a.line: self.node}
+        c.editing = True
+        edge = c.shape.edges[-1]
+        station = edge.knots[-1]
+        lift = edge.insert(len(edge.knots)-2, 0.6, station.y + 18)
+        lift.x, lift.z = station.x, station.z
+        edge.rebuild()
+        c.redraw()
+        split_view.show()
+        q.processEvents()
+        c.center_on(self.b)
+        q.processEvents()
+        self.assertNotIn(lift, [k for _, k, _ in c.hit_items])
+        marker = next(pt for pt, k, _ in c.hit_items if k is station)
+        self.assertIs(c.hit(marker)[1], station)
+        point = next(pt for pt, k, _ in c.elevation.hit_items if k is lift)
+        QTest.mouseClick(c.elevation, Qt.LeftButton, pos=point.toPoint())
+        q.processEvents()
+        self.assertIs(c.shape.active, lift)
+        self.assertIn(lift, [k for _, k, _ in c.hit_items])
+
     def test_overhead_pan_from_vertex_never_selects_moves_or_deletes_it(self):
         q = QApplication.instance() or QApplication([])
         c = Chart()
@@ -234,7 +265,9 @@ class SystemPathTests(TestCase):
         try:
             edge, following = c.shape.edges
             a = edge.knots[-1]
-            v = following.insert(0, 0.5, self.b.y)
+            index = max(range(len(following.knots) - 1),
+                        key=lambda i: following.knots[i].point().flat(following.knots[i + 1]))
+            v = following.insert(index, 0.5, self.b.y)
             q.processEvents()
 
             def handle(k, role):
@@ -256,7 +289,13 @@ class SystemPathTests(TestCase):
                 QPointF(min(p.x(), r.x()) - 20, max(p.y(), r.y()) + 20),
                 QPointF(max(p.x(), r.x()) + 20, min(p.y(), r.y()) - 20),
             )
-            self.assertEqual(c.shape.selection, {a, v})
+            self.assertTrue({a, v} <= c.shape.selection)
+            # The default path now has real selectable takeoff and detour knots.
+            self.assertEqual(c.shape.selection, {
+                k for pos, k, side in c.hit_items if side == "vertex"
+                and min(p.x(), r.x()) - 20 <= pos.x() <= max(p.x(), r.x()) + 20
+                and min(p.y(), r.y()) - 20 <= pos.y() <= max(p.y(), r.y()) + 20
+            })
             initial = (a.x, a.z, v.x, v.z)
             drag(p, p + QPointF(15, 8))
             self.assertNotEqual(a.x, initial[0])
@@ -537,14 +576,30 @@ class SystemPathTests(TestCase):
                 right = next(p for p, k, s in c.hit_items if s == "right")
                 drag(right.toPoint(), QPoint(4, 8))
                 self.assertEqual(v.left, tuple(-x for x in v.right))
+                # Both panes operate on the same draft without a view switch.
+                lower = c.elevation
+                self.assertTrue(lower.isVisible())
+                self.assertTrue(lower.profile)
+                self.assertIs(lower.shape, c.shape)
+                self.assertFalse(c.profile)
+                pos = next(pt for pt, k, _ in lower.hit_items if k is v)
+                self.assertTrue(lower.plot.contains(pos))
+                with patch("route_view.QInputDialog.getDouble", return_value=(140.25, True)):
+                    QTest.mouseDClick(lower, Qt.LeftButton, pos=pos.toPoint())
+                q.processEvents()
+                self.assertEqual(v.y, 140.25)
+                self.assertIs(c.shape.active, v)
+                self.assertFalse(c.profile)
                 u.map_views.button(1).click()
                 q.processEvents()
+                self.assertFalse(lower.isVisible())
                 focused = next(pt for pt, k, _ in c.hit_items if k is v)
                 self.assertAlmostEqual(focused.x(), c.plot.center().x())
                 # Restore the full route before checking every marker.
                 QTest.mouseDClick(c, Qt.LeftButton, pos=QPoint(10, 10))
                 q.processEvents()
-                self.assertEqual(len(c.hit_items), len(u.path) + 1)
+                generated = sum(len(e.knots) - 2 for e in base.edges)
+                self.assertEqual(len(c.hit_items), len(u.path) + generated + 1)
                 for target in (v, c.shape.edges[0].knots[-1]):
                     y = target.y
                     pt = next(pt for pt, k, _ in c.hit_items if k is target)

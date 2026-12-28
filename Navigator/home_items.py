@@ -254,6 +254,17 @@ class CheckCell(QStyledItemDelegate):
 
 
 class Field(QSpinBox):
+    def validate(self, text, pos):
+        if self.minimum() > 0 and text.isascii() and text.isdecimal() and int(text) < self.minimum():
+            # Keep a small first digit editable until the user commits it.
+            return QValidator.Intermediate, text, pos
+        return super().validate(text, pos)
+
+    def fixup(self, text):
+        if self.minimum() > 0 and text.isascii() and text.isdecimal() and int(text) < self.minimum():
+            return str(self.minimum())
+        return super().fixup(text)
+
     def focusInEvent(self, event):
         super().focusInEvent(event)
         self.selectAll()
@@ -341,6 +352,11 @@ class ItemTable(QTableWidget):
         )
 
     def fit(self):
+        if self.columnCount() == 7 and self.horizontalHeaderItem(6) and self.horizontalHeaderItem(6).text() == "低于起做":
+            extra = max(0, self.viewport().width() - 560)
+            for col, base in [(0, 46), (1, 76), (3, 70), (4, 65), (5, 64), (6, 82)]:
+                self.setColumnWidth(col, base + int(extra * (0.05 if col == 0 else 0.12)))
+            return
         if self.columnCount() != 6:
             return
         extra = max(0, self.viewport().width() - 480)
@@ -368,7 +384,7 @@ class ItemTable(QTableWidget):
         super().mousePressEvent(event)
         if (
             event.button() == Qt.LeftButton
-            and self.columnCount() in (4, 6)
+            and self.columnCount() in (4, 6, 7)
             and row >= 0
             and self.manual_order
             and self.columnAt(pos.x()) in (2, 3, 4)
@@ -401,8 +417,12 @@ class ItemTable(QTableWidget):
             row = self.rowCount() - 1
         self.target = row
         edge = self.rowViewportPosition(row)
-        if row > self.start[0]:
-            edge += self.rowHeight(row)
+        height = self.rowHeight(row)
+        if y > edge + height // 2 or (y >= edge + (height-1)//2 and row > self.start[0]):
+            edge += height
+            self.target += 1
+        if self.target > self.start[0]:
+            self.target -= 1
         self.marker.setGeometry(
             0,
             min(self.viewport().height() - 3, max(0, edge)),

@@ -391,41 +391,45 @@ def task_empty(host, args):
     )
 
 
-def shared_targets(host, items, index, args):
-    w, _, pet, _ = items[index]
-    policy = Policy(include=args.get("include_boss", True), avoid=args.get("avoid_boss", False))
-    stops = [target(line, host.catalog) for line in args["sweep"]]
-    extra = set()
+def scheduled_stops(host, items, *, world=None, skip=None):
+    """All selected sweep slots, independent of mixed-route insertion distance."""
     for i, item in enumerate(items):
-        if i == index or item[0] != w or item[1] in TITLES:
+        if i == skip or (world is not None and item[0] != world) or item[1] in TITLES:
             continue
         try:
             planned = resolve_task(host, item)
         except (ValueError, KeyError, IndexError, TypeError, AttributeError, OSError):
             # Invalid paths never expand the lock set. Report them at their own turn.
             continue
+        form = None if planned["family"] else planned["pet"]
         for line in planned["sweep"]:
             other = target(line, host.catalog)
             if item[3] is not None:
-                form = None if item[1] == book.FAMILY else item[2]
-                if sweep.member_ids(other, form) <= host.book[w, item[1]][item[2]].ignored:
+                if sweep.member_ids(other, form) <= host.book[item[0], item[1]][item[2]].ignored:
                     continue
-            # A queued boss may be exempt for its own task but not this one.
-            if policy.blocked(other, pet=pet):
-                continue
-            # Different catalogue views can predict different compositions
-            # for a remote site. The worker verifies the live group and slots.
-            if any(
-                same_site(s, other)
-                or (
-                    s.conditional
-                    and other.conditional
-                    and s.world == other.world
-                    and s.object_id == other.object_id
-                )
-                for s in stops
-            ):
-                extra.add((line, None if planned["family"] else planned["pet"]))
+            yield line, form, planned.get("avoid_boss", False), planned.get("include_boss", True)
+
+
+def shared_targets(host, items, index, args, *, combat=None):
+    w, _, pet, _ = items[index]
+    policy = Policy(include=args.get("include_boss", True), avoid=args.get("avoid_boss", False))
+    stops = [target(line, host.catalog) for line in args["sweep"]]
+    extra = set()
+    for row in scheduled_stops(host, items, world=w, skip=index):
+        line, form, _, _ = row
+        other = target(line, host.catalog)
+        # A queued boss may be exempt for its own task but not this one.
+        if policy.blocked(other, pet=pet):
+            continue
+        if combat is not None:
+            combat.append(row)
+        # Only co-located tasks expand the initial pull. Other scheduled
+        # slots become eligible solely after joining the actual battle.
+        if any(same_site(s, other) or (
+            s.conditional and other.conditional and s.world == other.world
+            and s.object_id == other.object_id
+        ) for s in stops):
+            extra.add((line, form))
     return list(extra)
 
 
@@ -2041,7 +2045,10 @@ class Tasks(QWidget):
                         return
                     continue
                 args = resolve_task(self.host, item, mixed=self.mixed.isChecked())
-                args["shared"] = shared_targets(self.host, self.items, self.pos, args)
+                args["combat_targets"] = []
+                args["shared"] = shared_targets(
+                    self.host, self.items, self.pos, args, combat=args["combat_targets"]
+                )
                 if not task_empty(self.host, args):
                     break
                 self.next_item(empty=True)
@@ -2082,6 +2089,8 @@ class Tasks(QWidget):
                 args = {"chest_route": "scheduled", "avoid_boss": self.host.boss_settings.avoid}
             if self.mixed.isChecked():
                 args["mixed"] = self.mixed_plan(args.get("sweep", ()))
+                if mode in TITLES and args["mixed"]["stops"]:
+                    args["combat_targets"] = list(scheduled_stops(self.host, self.items))
             if self.precision:
                 args["precise"] = self.precise(item)
             first = None if mode in TITLES else args["sweep"][0]

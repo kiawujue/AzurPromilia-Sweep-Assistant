@@ -69,6 +69,16 @@ class VerticalNavigationTests(TestCase):
                     mover = self.mover(cls)
                     mover.strict = strict
                     mover.flying = True
+                    if cls is chests.ChestTravel:
+                        # Chest flights follow the generated heights while mounted.
+                        mover.auto_terrain = True
+                        self.frames(*(replace(self.high, seq=i+2, x=p.x, y=p.y, z=p.z)
+                                      for i,p in enumerate(points[1:])))
+                        end = mover.follow_leg(self.high, mover.spot, Flight(points, False, edited=True))
+                        self.assertTrue(end.mounted)
+                        self.assertAlmostEqual(end.y, self.bottom.y, delta=1.1)
+                        self.assertEqual(self.events, [])
+                        continue
                     self.frames(self.high, self.off, self.air, replace(self.low, grounded=False),
                                 self.low, replace(self.low, x=self.bottom.x, z=self.bottom.z))
                     end = mover.replay(Flight(points, False, edited=True), self.high)

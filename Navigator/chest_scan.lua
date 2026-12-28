@@ -108,12 +108,9 @@ return function()
     end
     local ok,ready,selected,ids=pcall(interact,boxes)
     local ms=math.floor(CS.UnityEngine.Time.realtimeSinceStartup*1000)
-    local checked,floor=pcall(function()
-        local U=CS.UnityEngine
-        local p=player:GetPosition()
-        return U.Physics.Raycast(p+U.Vector3(0,0.35,0),U.Vector3(0,-1,0),3.65,4097,U.QueryTriggerInteraction.Ignore)
-    end)
-    local header={world,player.entityId,ms,ok and ready or -999,checked and (floor and 1 or 0) or -1}
+    -- Keep the optional floor field for older readers. Arrival uses the
+    -- observed pose and the exact interaction prompt, no physics query.
+    local header={world,player.entityId,ms,ok and ready or -999,-1}
     if ids then
         header[6]=selected
         for i,id in ipairs(ids) do header[6+i]=id end
