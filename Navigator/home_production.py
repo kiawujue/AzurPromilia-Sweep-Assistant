@@ -1,7 +1,7 @@
 """Execute the saved workshop plan through the same mouse driver as collection."""
 
 import json
-import time
+from recovery import clock as time
 from dataclasses import dataclass
 from itertools import pairwise, takewhile
 

@@ -1,7 +1,7 @@
 """Balance recipe coverage and reconcile the sowing queue against fresh inventory."""
 
 import json
-import time
+from recovery import clock as time
 from collections import Counter
 from dataclasses import dataclass
 from datetime import date

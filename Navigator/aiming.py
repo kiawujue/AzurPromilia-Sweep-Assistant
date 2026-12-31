@@ -1,7 +1,7 @@
 """Camera steering from the live Lua monster scan and camera forward vector."""
 
 import math
-import time
+from recovery import clock as time
 from dataclasses import dataclass
 
 import background

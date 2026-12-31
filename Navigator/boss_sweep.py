@@ -1,5 +1,5 @@
 """One pass per world per round. Only current-world Lua snapshots authorize a fight."""
-import time
+from recovery import clock as time, wait_data
 from dataclasses import dataclass
 
 import home_idle
@@ -85,7 +85,7 @@ def snapshot(driver, world, types):
                 and f.groups_ready and f.mount >= 0 and f.team
                 and ("daily" not in types or f.daily_known)
                 and fixed <= f.boss_counts.keys())
-    return driver.wait(complete, 30, "等待地图和 BOSS 次数超时，请重新连接 Lua 读取器")
+    return wait_data(driver, complete, 30, "等待地图和 BOSS 次数超时", getattr(driver, "log", print))
 
 
 def departure(spot, nodes):

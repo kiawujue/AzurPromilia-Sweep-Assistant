@@ -181,6 +181,8 @@ class Frame:
     mount_permission: str = ""
     mount_request: str = ""
     network_tip: bool = False
+    network_wait: bool = False
+    network_checked: bool = False
     network_retry: tuple[int, int] | None = None
     daily_known: bool = False
     boss_counts: dict = field(default_factory=dict)  # object -> (remaining today, spawned)
@@ -791,9 +793,14 @@ def parse(text):
             f.rage[int(v[0])] = v[1] == "1"
         elif tag == "PAGE" and len(v) == 1:
             f.top_page = v[0]
+        elif tag == "NETCHECK":
+            f.network_checked = True
+        elif tag == "NETWAIT" and f.network_tip:
+            f.network_wait = True
         elif tag == "NETTIP":
             f.network_tip = True
-        elif tag == "NETRETRY" and len(v) == 2 and f.network_tip and f.mode == "map":
+        elif (len(v) == 2 and f.network_tip and
+              ((tag == "NETRETRY" and f.mode == "map") or (tag == "NETCONNECT" and f.network_wait))):
             if all(a.isdecimal() and len(a) <= 6 for a in v):
                 x, y = map(int, v)
                 if 0 < x < f.width and 0 < y < f.height:

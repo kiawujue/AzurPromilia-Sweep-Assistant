@@ -1,6 +1,6 @@
 """Daily board. Always identify a card by both its instance and recipe, never its position."""
 
-import time
+from recovery import clock as time
 from collections import Counter
 
 from home_idle import CENTER, button

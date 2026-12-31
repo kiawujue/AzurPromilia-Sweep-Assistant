@@ -1,6 +1,6 @@
 """Fixed World/Air routes for sweep stops. No recorded route replay."""
 import math
-import time
+from recovery import clock as time
 import uuid
 from contextlib import contextmanager, suppress
 

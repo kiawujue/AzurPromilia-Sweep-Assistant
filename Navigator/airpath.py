@@ -1,7 +1,7 @@
 """Request a flight corridor from the active game's read-only navigation queries."""
 
 import math
-import time
+from recovery import clock as time
 from contextlib import suppress
 from dataclasses import dataclass
 from itertools import pairwise

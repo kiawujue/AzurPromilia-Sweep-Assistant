@@ -2,7 +2,7 @@
 
 import json
 import math
-import time
+from recovery import clock as time, wait_data
 from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
@@ -1564,7 +1564,7 @@ class Collector:
             latest = self.feed.sample(f)
             return f.in_battle is not None and latest is not None
 
-        frame = driver.wait(ready, timeout=12, msg="未收到当前地图的宝箱数据，请重新打开宝箱扫荡页")
+        frame = wait_data(driver, ready, 12, "未收到当前地图的宝箱数据", self.log)
         if isinstance(latest, Sample) and (added := self.daily.reconcile(frame.world, latest)):
             self.log(f"按当前地图已领取记录补记 {added} 个宝箱")
         return frame, latest
@@ -2218,6 +2218,23 @@ class Collector:
             if fresh and box.id in fresh.complete:
                 self.log(f"已确认宝箱 #{number} 已领取")
                 return True
+            if isinstance(self.feed, ChestFeed):
+                self.log(f"宝箱 #{number} · 原地重新核对提示和领取记录")
+                baseline = fresh.ms if fresh else -1
+                for _ in range(12):
+                    f = mover.d.wait(after=f.seq, timeout=2)
+                    if f.world != box.world or not exploring(f) or f.in_battle:
+                        break
+                    fresh = self.feed.sample(f)
+                    if fresh is None or fresh.ms <= baseline:
+                        continue
+                    baseline = fresh.ms
+                    if box.id in fresh.complete:
+                        self.log(f"已确认宝箱 #{number} 延迟领取")
+                        return True
+                    if (not pickup.on_foot and fresh.ready == box.id and pickup.presses < PICKUP_ATTEMPTS
+                            and fresh.active.get(box.id) == box):
+                        pickup.press(mover, fresh, f)
             raise RuntimeError(f"宝箱 #{number} 仍在附近但未确认领取，停在原地，不传送到下一站")
         self.log(f"未确认宝箱 #{number} 领取，已按 F {pickup.presses} 次，保留未确认状态")
         return False

@@ -166,7 +166,7 @@ class TestDemo(unittest.TestCase):
     @patch.object(tracker.gui, "GetForegroundWindow", return_value=9)
     def test_replay(self, *_):
         # Only simulated inputs, no game required.
-        f = opened()
+        f = replace(opened(), top_page="pageBigMap")
         n = f.nodes[1000013]
 
         class Sim(tracker.Driver):
@@ -174,7 +174,7 @@ class TestDemo(unittest.TestCase):
                 self.spot = SPOT
                 self.h = 9
                 self.actions = []
-                self.f = replace(f, mode="play")
+                self.f = replace(f, mode="play", top_page="pageMainCity")
 
             def guard(self, *a):
                 pass
@@ -194,9 +194,12 @@ class TestDemo(unittest.TestCase):
                 self.actions.append((x, y))
                 self.f.nodes[n.id] = n
 
-            def click(self, frame, xy):
+            def click(self, frame, xy, *, verify=None):
+                if verify and not verify(self.f):
+                    return False
                 self.actions.append(xy)
                 self.f = replace(self.f, selected=n.id, detail=True, button=(1674, 1004))
+                return True
 
         sim = Sim()
         arrivals = [replace(f, seq=i, x=91.07, z=-330.16, mode="play") for i in range(20, 23)]

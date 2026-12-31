@@ -1,6 +1,6 @@
 """Hatchery input uses visible tiles, selected egg GUIDs and the white card only."""
 
-import time
+from recovery import clock as time
 
 import win32con
 

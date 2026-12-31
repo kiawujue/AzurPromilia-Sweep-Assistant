@@ -1,7 +1,7 @@
 """Guarded keyboard and mouse rotation. Lua supplies observations only."""
 
 import math
-import time
+from recovery import clock as time
 import water
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -184,7 +184,10 @@ class Inputs:
             api.mouse_event(vk.MOUSEEVENTF_MOVE, dx, dy, 0, 0)
 
     def press(self, key):
+        epoch = getattr(self.driver, "network_epoch", 0)
         self.driver.guard()
+        if epoch != getattr(self.driver, "network_epoch", 0):
+            return
         # A pause or focus recovery inside guard() can release pursuit keys.
         if key == vk.VK_SHIFT and not MOVE_DIRECTIONS.intersection(self.held):
             return
@@ -528,6 +531,13 @@ class Battle:
                 version, frame, retries = model.read_snapshot(
                     self.version, guard=self.driver.guard, max_age=0.35
                 )
+                if frame is not None and getattr(frame, "network_wait", False):
+                    self.driver.check_network(frame)
+                    self.version = None
+                    self.restart_after_pause = self.attacking
+                    self.synergy_sample = None
+                    paused = None
+                    continue
                 if (frame is not None and frame.top_page == "pageMainMenu"
                         and getattr(self.driver, "auto_resume", False)):
                     frame = self.driver.resume_menu(frame)

@@ -4,7 +4,7 @@ import ctypes
 import math
 import os
 import sys
-import time
+import time as wall_time
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -29,6 +29,7 @@ import win32con as wc
 import win32gui as gui
 import win32process
 
+from recovery import clock as time, DeferredStep, DEFERRED_SWEEP, MapPositionError, wait_data
 import background
 import home_idle
 import catch_rules
@@ -101,6 +102,8 @@ from travel import (
     recovery_node,
 )
 
+from model import STATE
+NETWORK_STATE = STATE.with_name("network.txt")
 LOG = DATA / "tracking.log"
 TEST_PLAN = DATA / "rotation-test.json"
 CANCEL = DATA / "cancel.flag"
@@ -203,7 +206,7 @@ def candidates(f, spot, recorded=None):
     ):
         raise RuntimeError("请切换至目标世界的大地图")
     if not recorded and not (waypoints()[spot.world].keys() - BORDERS) <= f.nodes.keys():
-        raise RuntimeError("地图传送点不完整，请检查筛选和缩放")
+        raise MapPositionError("地图传送点不完整，请检查筛选和缩放")
     n = f.nodes.get(recorded) if recorded else nearest(spot, f.nodes)
     if recorded and not n:
         # A distant boss icon may be absent until the map pans closer. Static
@@ -219,7 +222,7 @@ def candidates(f, spot, recorded=None):
     if n.screen is None:
         predicted = estimate(f, n)
         if predicted is None:
-            raise RuntimeError("无法定位隐藏节点，未点击")
+            raise MapPositionError("无法定位隐藏节点，未点击")
         n = replace(n, projected=predicted)
     return n
 
@@ -267,6 +270,10 @@ class MapIconUnresponsive(RuntimeError):
 
 class SiteUnknown(RuntimeError):
     pass
+
+
+class PausedStep(RuntimeError):
+    """Worker paused cleanly after a recoverable step failure."""
 
 
 EMPTY_SWEEP = 12  # Scheduled workers distinguish a late empty check from a failed sweep.
@@ -1125,6 +1132,7 @@ def finish_combat(driver, plan, options, completed, frame, *, chest=False, reser
     quiet = 0
     attempts_by_enemy = {}
     wrong_locks = set()
+    lock_recovery = set()
     if progress is None:
         progress = RotationProgress(opened=True)
     sweep_state = getattr(driver, "sweep_progress", None)
@@ -1256,7 +1264,22 @@ def finish_combat(driver, plan, options, completed, frame, *, chest=False, reser
                                 wrong_locks.add(entity)
                         except RetrySegment as exc:
                             if not departure and (battle.mislocked is True or entity in wrong_locks):
-                                raise CombatStalled(f"{exc} · 误锁后原地停止，不回传") from exc
+                                if entity in lock_recovery:
+                                    raise CombatStalled(f"{exc} · 原地复核仍未恢复，不回传") from exc
+                                lock_recovery.add(entity)
+                                wrong_locks.add(entity)
+                                driver.release_inputs()
+                                if frame.locked and frame.locked != entity:
+                                    fresh = driver.wait(after=frame.seq, timeout=2)
+                                    if (fresh.locked == frame.locked and fresh.world == original.world
+                                            and fresh.mode == "play" and fresh.top_page == "pageMainCity"):
+                                        driver.release_lock()
+                                progress.engage_since = progress.last_damage_at = None
+                                progress.timed_out = False
+                                log(f"误锁 · 原地复核交战目标 #{entity} 后补战一次，不回传")
+                                frame = driver.wait(lambda v: v.scanned and v.mode == "play",
+                                                    after=frame.seq, timeout=4)
+                                continue
                             if departure and not boss:
                                 departure.defer(str(exc), entity)
                                 progress.engage_since = progress.last_damage_at = None
@@ -1297,6 +1320,9 @@ def finish_combat(driver, plan, options, completed, frame, *, chest=False, reser
                     log("宝箱扫荡 · 等待确认交战敌人，暂停拾取" if chest else "等待更新交战目标")
                 elif now - missing_since >= 3 and not boss:
                     if wrong_locks:
+                        if now - missing_since < 8:
+                            frame = driver.wait(after=frame.seq, timeout=1.2)
+                            continue
                         raise CombatStalled("误锁后持续无法确认交战敌人，原地停止，不回传")
                     raise RetrySegment("持续 3 秒无法确认交战敌人")
             frame = driver.wait(after=frame.seq, timeout=1.2, msg="战斗状态更新中断")
@@ -1435,6 +1461,8 @@ def sweep_session(driver, from_menu=False, *, pause_only=False, scheduled=False,
     except Exception as exc:
         # Never send another Escape if the first one opened the menu but
         # confirmation timed out, even on a supervised run from the menu.
+        if getattr(driver, "waiting_network", False) is True:
+            raise RuntimeError(f"{exc}，等待网络期间结束，未操作网络弹窗") from exc
         if background.enabled and background.channel.failed:
             raise RuntimeError(f"{exc}，后台输入已停止，请手动确认游戏是否暂停") from exc
         driver.release_inputs()
@@ -1443,6 +1471,8 @@ def sweep_session(driver, from_menu=False, *, pause_only=False, scheduled=False,
             paused = pause_game()
         except (RuntimeError, OSError, ValueError, pywintypes.error) as error:
             raise RuntimeError(f"{exc}，未确认游戏暂停 · {error}") from error
+        if scheduled and paused and isinstance(exc, DeferredStep) and "--resume" not in sys.argv:
+            raise PausedStep(f"{exc} · 未完成，已确认游戏暂停") from exc
         status = "游戏已暂停" if paused else "未确认游戏暂停，请检查游戏画面"
         raise RuntimeError(f"{exc}，{status}") from exc
     else:
@@ -1456,6 +1486,8 @@ def sweep_session(driver, from_menu=False, *, pause_only=False, scheduled=False,
 
 
 class Driver:
+
+    log = staticmethod(log)
 
     departing = False
     departure_battle = None
@@ -1717,8 +1749,107 @@ class Driver:
             if CANCEL.exists():
                 raise RuntimeError("用户已停止")
 
+    network_poll = 0.
+    waiting_network = False
+    network_epoch = 0
+
+    def check_network(self, frame=None):
+        if self.waiting_network:
+            return
+        if self.pausing:
+            if frame is not None and frame.network_wait:
+                raise RuntimeError("暂停时出现网络提示，取消输入")
+            return
+        if frame is None:
+            now = wall_time.monotonic()
+            if now < self.network_poll:
+                return
+            self.network_poll = now + .09
+            # The Lua worker flips this tiny side file on transitions. Avoid
+            # decoding the full entity snapshot on every input heartbeat.
+            try:
+                if NETWORK_STATE.read_bytes().strip() != b"WAIT":
+                    return
+                frame = read()
+            except (OSError, ValueError, ReaderStopped):
+                return
+        if not getattr(frame, "network_wait", False):
+            return
+        started = wall_time.monotonic()
+        self.waiting_network = True
+        self.network_epoch += 1
+        self.release_inputs()
+        log(f"检测到网络连接超时或重连中 · 已松键等待恢复 · {background.shortcut()} 可停止")
+        previous = None
+        count = attempts = 0
+        candidate = None
+        next_click = 0.
+        while True:
+            self.check_stop()
+            if win32process.GetWindowThreadProcessId(self.h)[1] != self.pid:
+                raise RuntimeError("等待网络恢复时游戏窗口已变化")
+            if background.enabled:
+                background.channel.heartbeat()
+            wall_time.sleep(.12)
+            try:
+                current = read()
+            except (OSError, ValueError, ReaderStopped):
+                previous, count, candidate = None, 0, None
+                continue
+            if current.network_wait:
+                previous, count = None, 0
+                point = current.network_retry
+                ident = (current.world, current.top_page, current.width, current.height, point)
+                if (not point or not current.network_checked or not current.network_tip
+                        or (not background.enabled and gui.GetForegroundWindow() != self.h)):
+                    candidate = None
+                    continue
+                if (candidate and candidate[0] != current.seq and candidate[1] == ident
+                        and wall_time.monotonic() >= next_click):
+                    def same_dialog(f):
+                        return (f.network_checked and f.network_wait and f.network_tip
+                                and (f.world, f.top_page, f.width, f.height, f.network_retry) == ident)
+                    if self.click(current, point, verify=same_dialog):
+                        attempts += 1
+                        log(f"已点击网络重连按钮 · 第 {attempts} 次 · 等待游戏恢复")
+                        next_click = wall_time.monotonic() + min(30, 3 * 2 ** min(attempts-1, 4))
+                    candidate = None
+                else:
+                    candidate = current.seq, ident
+                continue
+            candidate = None
+            if (not current.network_checked or current.network_tip or current.network_wait
+                    or current.world not in WORLDS or not current.top_page
+                    or (current.mode == "busy" and current.top_page != "pageWorldAreaMap")):
+                previous, count = None, 0
+                continue
+            state = current.world, current.mode, current.top_page
+            if previous and previous[0] == current.seq:
+                continue
+            count = count + 1 if previous and previous[1] == state else 1
+            previous = current.seq, state
+            if count >= 3:
+                break
+        elapsed = wall_time.monotonic() - started
+        time.exclude(elapsed)
+        self.waiting_network = False
+        log(f"网络已恢复 · 等待 {elapsed:.1f} 秒 · 重新核对 {current.top_page} 和角色状态")
+        allowed = (frame.world, getattr(self.spot, "world", None))
+        if current.world not in allowed:
+            raise RuntimeError("网络恢复后角色所在地图发生变化，停止输入")
+        return current
+
     def guard(self, focus=True):
         self.check_stop()
+        if self.waiting_network:
+            if win32process.GetWindowThreadProcessId(self.h)[1] != self.pid:
+                raise RuntimeError("等待重连时游戏窗口已变化")
+            if background.enabled:
+                background.channel.heartbeat()
+            elif gui.GetForegroundWindow() != self.h:
+                raise RuntimeError("游戏失去焦点，取消重连点击")
+            return
+        self.check_network()
         if time.monotonic() > self.deadline:
             raise RuntimeError("操作超时")
         if not focus:
@@ -1850,6 +1981,9 @@ class Driver:
                 f = None
             except (OSError, ValueError):
                 f = None
+            if f is not None and getattr(f, "network_wait", False) is True:
+                self.check_network(f)
+                continue
             if (f is not None and f.top_page == "pageMainMenu" and self.auto_resume
                     and not (self.resuming or self.pausing or self.dismissing_reset or self.sending_escape)):
                 before_resume = time.monotonic()
@@ -1951,7 +2085,7 @@ class Driver:
                 frame = Travel(self, log).dismount()
             return self.prepare_opener(plan, frame, departure=True)
         except OpenerFailed as exc:
-            raise RuntimeError(f"回传后仍{exc}，停止任务") from exc
+            raise DeferredStep(f"回传后仍{exc}，保留当前任务") from exc
 
     def release_lock(self):
         controls = Inputs(self)
@@ -2005,6 +2139,7 @@ class Driver:
         api.SetCursorPos(pt)
 
     def click(self, f, point, *, verify=None, rapid=False, stationary=False):
+        epoch = self.network_epoch
         # A retry at the last virtual mouse position needs a real move event.
         if background.enabled and f.mode == "map":
             x, y = point
@@ -2016,12 +2151,14 @@ class Driver:
             if not stationary:
                 self.pause(0.02 if rapid else 0.12)
                 self.move(f, *point)
+        if epoch != self.network_epoch:
+            return False
         if verify is not None:
             try:
                 current = read()
             except (OSError, ValueError):
                 return False
-            if not verify(current):
+            if (getattr(current, "network_wait", False) and not self.waiting_network) or not verify(current):
                 return False
         controls = Inputs(self)
         controls.press("left")
@@ -2099,7 +2236,7 @@ class Driver:
             if start:
                 break
         else:
-            raise RuntimeError("地图图标过密，未找到可拖动的空白位置")
+            raise MapPositionError("地图图标过密，未找到可拖动的空白位置")
         x, y = start
         retry = previous is not None
         self.move(f, x, y)
@@ -2133,7 +2270,7 @@ class Driver:
             if stable >= 2:
                 return f
             prev = pos
-        raise RuntimeError("地图仍在移动，已停止拖拽")
+        raise MapPositionError("地图仍在移动，已停止拖拽")
 
     def zoom(self, f, direction):
         self.move(f, 0.48 * f.width, 0.45 * f.height)
@@ -2159,7 +2296,10 @@ class Driver:
         return finish_combat(self, plan, [], set(), frame, chest=True, mimic=mimic)
 
     def open_map(self):
-        f = self.wait(lambda f: f.mode != "busy")
+        f = self.wait(lambda f: f.mode != "busy" or f.top_page == "pageWorldAreaMap")
+        if f.top_page == "pageWorldAreaMap":
+            from world_map import select_world
+            return select_world(self, f, self.spot.world, log)
         for attempt in range(3):
             if f.mode != "play" or f.top_page not in ("", "pageMainCity"):
                 break
@@ -2179,7 +2319,7 @@ class Driver:
             lambda g: g.mode == "map" and g.nodes and g.scene in waypoints(),
             14,
             "未检测到大地图，请检查 M 键绑定和当前界面",
-            f.seq,
+            f.seq, timeout_error=MapPositionError,
         )
         if page.scene != self.spot.world:
             from world_map import select_world
@@ -2188,7 +2328,7 @@ class Driver:
                 self.key(wc.VK_ESCAPE)
                 page = self.wait(lambda g: g.mode == "map" and not g.detail, after=page.seq)
             log(f"从地图 {page.scene} 切换至 {self.spot.world}")
-            page = select_world(self, page, self.spot.world)
+            page = select_world(self, page, self.spot.world, log)
         return page
 
     def run_sweep(
@@ -2958,7 +3098,7 @@ class Driver:
                         transfers[leg_start] = node
                 if attempts > 2:
                     if capture_stop is not None:
-                        raise RuntimeError("特殊奇波路径重走两次仍受阻，未到达捕捉站点") from exc
+                        raise DeferredStep("特殊奇波路径重走两次仍受阻，未到达捕捉站点") from exc
                     # A failed encounter need not strand the rest of its leg.
                     resume = failed + 1 if arrived and station_index == failed else next_leg(failed)
                     if (independent and resume > failed + 1
@@ -3240,6 +3380,30 @@ class Driver:
         raise RuntimeError(message)
 
     def transfer_from_map(self, s, first, recorded):
+        for attempt in range(1, 4):
+            try:
+                return self._locate_and_transfer(s, first, recorded)
+            except MapPositionError as exc:
+                if attempt == 3:
+                    raise
+                self.release_inputs()
+                log(f"传送前定位 · {exc} · 重新定位 {attempt}/2")
+                f = self.wait(lambda v: not v.network_tip and v.world == first.world and
+                              ((v.mode == "map" and v.top_page == "pageBigMap")
+                               or (v.mode == "play" and v.top_page == "pageMainCity")),
+                              timeout=5, timeout_error=MapPositionError, msg="未确认可重开地图的界面")
+                if f.detail and f.mode == "map":
+                    self.key(wc.VK_ESCAPE)
+                    f = self.wait(lambda v: not v.network_tip and v.mode == "map"
+                                  and v.top_page == "pageBigMap" and not v.detail,
+                                  after=f.seq, timeout_error=MapPositionError, msg="未能收起传送详情")
+                if f.mode == "map":
+                    self.key(ord("M"))
+                    self.wait(lambda v: not v.network_tip and v.mode == "play"
+                              and v.top_page == "pageMainCity", after=f.seq,
+                              timeout_error=MapPositionError, msg="大地图未收起")
+
+    def _locate_and_transfer(self, s, first, recorded):
         f = self.open_map()
         self.pause(0.15 if self.scanning_map else 0.95)
         f = self.settled(f, s, recorded)
@@ -3253,7 +3417,7 @@ class Driver:
             self.pause(0.75)
             f = self.open_map()
             if f.detail:
-                raise RuntimeError("请先收起右侧详情")
+                raise MapPositionError("请先收起右侧详情")
         stalled = 0
         zooms = 0
         previous = None
@@ -3266,7 +3430,7 @@ class Driver:
             plan = drag_plan(current, f.width, f.height)
             if not plan and not current.screen:
                 if zooms >= 9:
-                    raise RuntimeError("已移至目标区域，但图标未显示，请检查地图筛选")
+                    raise MapPositionError("已移至目标区域，但图标未显示，请检查地图筛选")
                 log("节点在视野内但图标尚未显示，调整缩放")
                 self.zoom(f, 1)
                 zooms += 1
@@ -3294,7 +3458,7 @@ class Driver:
                 break
             if stalled >= 2:
                 if zooms >= 3:
-                    raise RuntimeError("地图连续无进展，已停止")
+                    raise MapPositionError("地图连续无进展，已停止")
                 self.zoom(f, -1)
                 zooms += 1
                 stalled = 0
@@ -3319,7 +3483,7 @@ class Driver:
             log(f"地图稳定  ·  实际位移 {delta:.0f} px")
             stalled = stalled + 1 if delta < 6 else 0
         else:
-            raise RuntimeError("地图定位超时，未点击传送")
+            raise MapPositionError("地图定位超时，未点击传送")
         # The panel slides in from the right. Only compare samples after settling.
         self.pause(0.1 if self.scanning_map else 0.25)
         stable = 0
@@ -3343,9 +3507,10 @@ class Driver:
                 stable = 0
             f = g
         else:
-            raise RuntimeError("传送详情未稳定，取消点击")
+            raise MapPositionError("传送详情未稳定，取消点击")
         log(f"核实节点 #{n.id}  ·  点击「传送」{g.button}")
-        self.click(g, g.button)
+        if not self.click(g, g.button, verify=lambda current: same_transfer_panel(g, current)):
+            raise MapPositionError("点击前传送详情变化，取消本次点击")
         return self.wait_for_arrival(s, first, n, g.seq, panel=g)
 
     def wait_for_arrival(self, s, first, n, seq, *, panel=None):
@@ -3369,8 +3534,16 @@ class Driver:
         first_ready = None
         first_position = None
         reader_stopped = False
+        epoch = self.network_epoch
+        reconnected = False
         while time.monotonic() < end:
             self.guard(False)
+            if epoch != self.network_epoch:
+                epoch = self.network_epoch
+                reconnected = True
+                last_distance = first_ready = first_position = last_hero = None
+                streak = unchanged = 0
+                clicked_at = time.monotonic()
             time.sleep(0.035 if self.scanning_map or streak else 0.045 if boss else 0.09)
             try:
                 r = read()
@@ -3390,6 +3563,9 @@ class Driver:
             if r.seq == seq:
                 continue
             reader_stopped = False
+            if r.network_wait:
+                self.check_network(r)
+                continue
             if r.network_tip:
                 if panel is not None and same_transfer_panel(panel,replace(r,network_tip=False)):
                     raise TransferDisconnected(r)
@@ -3402,7 +3578,11 @@ class Driver:
             # Leaving this panel disarms retries for the entire transfer. A
             # loading transition or a different selection must never be clicked.
             if panel is not None:
-                if not same_transfer_panel(panel, r):
+                if reconnected and (r.world != first.world or r.mount != first.mount
+                                    or math.hypot(r.x-first.x, r.z-first.z) > 1
+                                    or abs(r.y-first.y) > 1.5):
+                    panel = None
+                elif not same_transfer_panel(panel, r):
                     panel = None
                 else:
                     unchanged += 1
@@ -4498,14 +4678,14 @@ def capture_world(driver, world, routes, catalog, options, *, hints=None):
 def resume_interval(driver):
     """Leave a confirmed pause menu and wait for a fresh, uncached group scan."""
     with sweep_session(driver, scheduled=True):
-        driver.wait(
+        wait_data(driver,
             lambda f: (
                 f.mode == "play" and f.top_page == "pageMainCity"
                 and f.world in WORLDS and f.scene in (0, f.world)
                 and f.seq % 12 == 1 and f.groups_ready and bool(f.groups)
             ),
             timeout=15,
-            msg="结束暂停后未收到新的奇波刷新数据",
+            message="结束暂停后未收到新的奇波刷新数据", log=log,
             any_world=True,
         )
         log("游戏已恢复，已重新读取奇波刷新数据")
@@ -4636,6 +4816,9 @@ if __name__ == "__main__":
                 sys.exit(EMPTY_SWEEP)
         else:
             raise ValueError("请选择扫荡路径或测试战斗方案")
+    except PausedStep as exc:
+        log(f"保留待处理 · {exc}")
+        sys.exit(DEFERRED_SWEEP)
     except (OSError, ValueError, RuntimeError, LookupError, pywintypes.error) as exc:
         log(f"停止 · {exc}")
         sys.exit(1)

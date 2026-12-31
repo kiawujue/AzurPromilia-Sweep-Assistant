@@ -48,6 +48,7 @@ from catalogue_ui import rare_icon
 from task_cards import TaskCards
 from task_widgets import Queue, SavedTask, TargetGrid, avatar
 from theme import STYLE, ComboBox, icon
+from recovery import DEFERRED_SWEEP
 from tracker import EMPTY_SWEEP, SweepGroups, scan_nodes, scanned_nodes
 
 
@@ -1436,6 +1437,7 @@ class Tasks(QWidget):
         self.pos = 0
         self.round = 1
         self.skipped = 0
+        self.deferred = 0
         self.dispatched = False
         self.task_started = time()
         self.due = 0
@@ -1652,14 +1654,16 @@ class Tasks(QWidget):
                         plan["stops"].append([line, form, args["avoid_boss"], args["include_boss"]])
         return plan
 
-    def next_item(self, *, empty=False, daily=False):
+    def next_item(self, *, empty=False, daily=False, deferred=False):
         if empty:
             item = self.items[self.pos]
             reason = "今日已完成" if daily else "已无可执行点位"
             message = f"第 {self.round} 轮 · {step_name(item)} {reason}"
             self.record_event(message)
             self.run_message.emit("跳过", message)
-        self.skipped += int(empty)
+        self.skipped += int(empty or deferred)
+        if deferred:
+            self.deferred += 1
         self.pos += 1
         if self.pos < len(self.items):
             return
@@ -1671,14 +1675,16 @@ class Tasks(QWidget):
             self.completion_text = (
                 f"{status} · 已执行 {self.pos - self.skipped} 项任务 · 已跳过 {self.skipped} 项"
             )
-            if self.dispatched:
+            if getattr(self, "deferred", 0):
+                self.completion_text = f"本次运行结束 · 累计 {self.deferred} 项未完成，已保留待处理状态"
+            if self.dispatched and not deferred:
                 self.menu_worker("finishing")
             else:
                 self.finish(self.completion_text)
             return
         self.pos = self.skipped = 0
         self.round += 1
-        if all(item[1] == IDLE for item in self.items):
+        if deferred or all(item[1] == IDLE for item in self.items):
             self.begin_interval()
         else:
             self.menu_worker("pausing")
@@ -1713,6 +1719,18 @@ class Tasks(QWidget):
             self.worker.Close()
             self.worker = None
             background.reset_shortcut()
+            if not self.stopping and self.phase == "sweep" and code == DEFERRED_SWEEP:
+                message = f"第 {self.round} 轮第 {self.pos + 1} 项未完成 · {last_message()}"
+                self.record_event(message)
+                self.run_message.emit("跳过", message)
+                previous = self.round
+                self.next_item(deferred=True)
+                if self.active and self.round == previous and self.pos < len(self.items):
+                    if self.items[self.pos][1] == IDLE:
+                        self.begin_idle()
+                    else:
+                        self.menu_worker("resuming")
+                return
             empty = self.phase == "sweep" and code == EMPTY_SWEEP
             if self.stopping or (code and not empty):
                 reason = last_message().split("  ·  ", 1)[-1] or "扫荡未完成"
@@ -1735,6 +1753,7 @@ class Tasks(QWidget):
                 # The parent read its frame before noticing that the worker
                 # finished. Check the next UI poll, never the paused snapshot.
                 self.phase = "refresh"
+                self.refresh_retries = 0
                 self.due = monotonic() + 8
                 return
             else:
@@ -1781,11 +1800,20 @@ class Tasks(QWidget):
             else:
                 self.status.setText(f"轮次等待 · 距第 {self.round} 轮还有 {ceil(left)} 秒 · {background.shortcut()} 停止")
             return
+        if self.phase in ("sweep", "refresh") and getattr(self.host.frame, "network_wait", False) is True:
+            self.menu_worker("resuming")
+            return
         if self.phase == "refresh":
             f = self.host.frame
             if not (f and f.mode == "play" and f.top_page != "pageMainMenu" and f.groups_ready):
                 if monotonic() >= self.due:
-                    self.stop()
+                    if getattr(self, "refresh_retries", 0) < 2:
+                        self.refresh_retries = getattr(self, "refresh_retries", 0) + 1
+                        self.due = monotonic() + 8
+                        self.record_event(f"恢复游戏后刷新数据尚未就绪 · 继续等待 {self.refresh_retries}/2")
+                    else:
+                        self.record_event("恢复游戏后连续 3 次未收到完整刷新数据")
+                        self.stop()
                 return
             self.phase = "sweep"
         # A single tick can discard consecutive empty tasks. End at the
@@ -1809,6 +1837,8 @@ class Tasks(QWidget):
                 args = resolve_task(self.host, item, mixed=self.mixed.isChecked(), items=self.items)
                 if not args["sweep"]:
                     self.next_item(empty=True)
+                    if not self.active or self.worker is not None or self.phase != "sweep":
+                        return
                     continue
                 args["combat_targets"] = []
                 args["shared"] = shared_targets(

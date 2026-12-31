@@ -1,7 +1,7 @@
 """React to imminent, targeted attacks observed by the read-only Lua feed."""
 
 import math
-import time
+from recovery import clock as time
 from dataclasses import dataclass
 
 from skill_book import Sample, decode

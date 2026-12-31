@@ -1,7 +1,7 @@
 """Foreground-only capture at a sweep stop. Lua only observes game state."""
 
 import math
-import time
+from recovery import clock as time
 import water
 from dataclasses import dataclass, replace
 from uuid import uuid4
@@ -597,6 +597,9 @@ class Catcher:
             self.driver.guard()
             try:
                 f = model.read_snapshot(max_age=0.32)[1]
+                if getattr(f, "network_wait", False):
+                    self.driver.check_network(f)
+                    continue
                 if f.top_page == "pageMainMenu" and getattr(self.driver, "auto_resume", False):
                     before = time.monotonic()
                     self.driver.resume_menu(f)

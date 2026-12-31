@@ -1,6 +1,6 @@
 """One-team Abyss automation. Inputs go through the assistant's Python driver."""
 
-import time
+from recovery import clock as time
 
 from combat import Inputs
 from model import STATUS_READ_ERRORS, game_pid

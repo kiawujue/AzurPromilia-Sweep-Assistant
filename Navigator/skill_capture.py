@@ -1,7 +1,7 @@
 """Collect a temporary Lua feed while the user controls the game."""
 
 import argparse
-import time
+from recovery import clock as time
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4

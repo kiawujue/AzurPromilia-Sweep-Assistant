@@ -463,35 +463,60 @@ local function heroSole(hero,fallback)
     return ok and foot or fallback
 end
 -- ROUTE_PREVIEW
--- A network dialog is drawn above the map. A visible transfer button
--- underneath it must never be interpreted as an ignored click.
-if mode=='map' then pcall(function()
+-- Network overlays can cover a map, combat, the HUD or a reward screen.
+-- Read the dialog itself. Never use the coordinates of an underlying control.
+pcall(function()
     local groups=S.Enum.GetValues(typeof(CS.Azur.Gameplay.EUIGroup))
-    local dialog=C_UIMgr.GetTopPage(groups[1])
-    if not dialog or (dialog.pageName or dialog.name)~='pageNetCommonTip' or not opened(dialog) then return end
-    emit('NETTIP')
-    local rows=dialog.gameObject:GetComponentsInChildren(typeof(CS.TMPro.TMP_Text))
-    local title,body,ok,cancel
-    for i=0,rows.Length-1 do
-        local r=rows[i]
-        if r.gameObject.activeInHierarchy then
-            local text=(r.text or ''):gsub('%s','')
-            local name=r.gameObject.name
-            if name=='txt_title' and text=='重新连接' then title=true end
-            if name=='txt_content' and text=='当前连接失效，是否重试？' then body=true end
-            if name=='text' and text=='确认' then
-                if ok then return end
-                ok=r
+    for layer=1,0,-1 do
+        local dialog=C_UIMgr.GetTopPage(groups[layer])
+        local kind=dialog and (dialog.pageName or dialog.name)
+        if (kind=='pageNetCommonTip' or kind=='pageCommonTip') and opened(dialog) then
+            local network=kind=='pageNetCommonTip'
+            local rows=dialog.gameObject:GetComponentsInChildren(typeof(CS.TMPro.TMP_Text))
+            local retryQuestion=false
+            local waiting,reconnect,confirm,buttons,confirms=false,nil,nil,0,0
+            for i=0,rows.Length-1 do
+                local r=rows[i]
+                if r.gameObject.activeInHierarchy then
+                    local text=(r.text or ''):gsub('<.->',''):gsub('%s','')
+                    if text:find('是否重试',1,true) or text:find('是否重新连接',1,true)
+                        or text:find('是否重连',1,true) then retryQuestion=true end
+                    if text:find('网络连接超时',1,true) or text:find('网络超时',1,true)
+                        or text:find('网络请求超时',1,true) or text:find('正在重新连接',1,true)
+                        or text:find('正在重连',1,true) or text:find('服务器连接超时',1,true)
+                        or text:find('当前连接失效，是否重试',1,true)
+                        or (network and text:find('连接超时',1,true)) then waiting=true end
+                    if text=='重连' or text=='重新连接' or text=='重试' or text=='点击重试'
+                        or text=='尝试重连' or text=='点击重连' or text=='确认' or text=='确定' then
+                        local button=r.transform:GetComponentInParent(typeof(CS.Lens.Framework.UI.LButton))
+                        if not button then button=r.transform:GetComponentInParent(typeof(U.UI.Button)) end
+                        if button and button.enabled and button:IsInteractable() then
+                            if text=='确认' or text=='确定' then
+                                confirm=r; confirms=confirms+1
+                            else
+                                reconnect=r; buttons=buttons+1
+                            end
+                        end
+                    end
+                end
             end
-            if name=='text' and text=='取消' then cancel=true end
+            if network or waiting then
+                emit('NETTIP')
+                emit('NETWAIT')
+                local ok
+                if buttons==1 then ok=reconnect
+                elseif buttons==0 and retryQuestion and confirms==1 then ok=confirm end
+                if ok then
+                    local canvas=ok:GetComponentInParent(typeof(U.Canvas)).rootCanvas
+                    local p=U.RectTransformUtility.WorldToScreenPoint(canvas.worldCamera,ok.transform.position)
+                    emit('NETCONNECT',math.floor(p.x+.5),math.floor(U.Screen.height-p.y+.5))
+                end
+                break
+            end
         end
     end
-    if title and body and ok and cancel then
-        local canvas=ok:GetComponentInParent(typeof(U.Canvas)).rootCanvas
-        local p=U.RectTransformUtility.WorldToScreenPoint(canvas.worldCamera,ok.transform.position)
-        emit('NETRETRY',math.floor(p.x+.5),math.floor(U.Screen.height-p.y+.5))
-    end
-end) end
+    emit('NETCHECK')
+end)
 pcall(function()
     local stack=S.Enum.GetValues(typeof(CS.Azur.Gameplay.EUIGroup))[0]
     local top=C_UIMgr.GetTopPage(stack)

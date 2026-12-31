@@ -1,7 +1,7 @@
 """Short range position feedback for an optional last leg. No game writes."""
 
 import math
-import time
+from recovery import clock as time
 from collections import deque
 from dataclasses import dataclass, replace
 
@@ -4247,7 +4247,7 @@ class Travel:
                     if self.spawn_pin and not self.spawn_pin.confirmed and path.end.flat(f) <= 5:
                         self.keys()
                         if now-progress > 4:
-                            raise RuntimeError("未读到奇波位置下方的地面，未按空中坐标到站")
+                            raise SectionBlocked("未读到奇波位置下方的地面，未按空中坐标到站")
                         raw = self.next(raw)
                         continue
                     if (self.spawn_pin and (not self.pass_through or self.route_test) and not self.keep_for_capture
@@ -5694,7 +5694,7 @@ class Travel:
                         self.apply_ground_destination()
                         break
                 if not self.spawn_pin.confirmed:
-                    raise RuntimeError("奇波脚下地面尚未确认，暂停到站判定")
+                    raise SectionBlocked("奇波脚下地面尚未确认，暂停到站判定")
             return result
         except MountUnavailable as blocked:
             if not (self.spawn_pin and self.spawn_pin.confirmed and self.ground_destination
@@ -6077,7 +6077,7 @@ class Travel:
                             watch = MotionWatch()
                             continue
                         raise RetrySegment(f"地面无法接近目标，高差 {dy:+.1f} 米")
-                    raise RuntimeError(f"水平位置已接近，但高差 {dy:+.1f} m，停止移动")
+                    raise SectionBlocked(f"水平位置已接近，但高差 {dy:+.1f} m，停止移动")
                 continue
             if flying and dist <= (2.8 if self.transit else 3.5):
                 watch.sample = None

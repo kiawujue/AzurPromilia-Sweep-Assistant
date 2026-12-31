@@ -1,7 +1,7 @@
 """Shared home checkpoints for route workers and scheduled pauses."""
 
 import json
-import time
+from recovery import clock as time
 from contextlib import closing
 from copy import copy
 

@@ -7,13 +7,20 @@
 
 在《蓝色星原》的新芽山谷和弗利斯城邦，选择奇波、BOSS、宝箱或奇波蛋，预览路线后单独扫荡，也可以把四类目标排进同一个定时任务。
 
-**[下载 v1.5.0 · Windows x64](https://github.com/kiawujue/AzurPromilia-Sweep-Assistant/releases/download/v1.5.0/AzurPromilia-Sweep-Assistant-v1.5.0.exe) · [详细使用手册](Navigator/README.md) · [奇波进化与捕捉索引](Navigator/奇波进化与捕捉.md)**
+**[下载 v1.5.1 · Windows x64](https://github.com/kiawujue/AzurPromilia-Sweep-Assistant/releases/download/v1.5.1/AzurPromilia-Sweep-Assistant-v1.5.1.exe) · [详细使用手册](Navigator/README.md) · [奇波进化与捕捉索引](Navigator/奇波进化与捕捉.md)**
 
 **QQ 群 1121961344**　有什么问题，欢迎进群反馈。
 
 > **必需依赖**
 >
 > 游戏需要已加载 **AzurLua**。可[下载 AzurModToolbox v1.1.0（Windows x64）](https://github.com/kiawujue/AzurModToolbox/releases/download/v1.1.0/AzurModToolbox-v1.1.0-win-x64.zip)，按[管理器说明](https://github.com/kiawujue/AzurModToolbox#首次使用)在「设置 → 游戏与路径」中检查或安装 AzurLua，再启动游戏。管理器无需常驻。
+
+## v1.5.1 更新
+
+- **跨图重试**。点击「世界地图」后核对选区页，允许按钮坐标轻微抖动。切换失败时根据当前页面重试，最多尝试 3 次。已切换成功时直接沿用当前地图。
+- **网络重连**。Lua 检测网络超时弹窗。助手松开按键，核实重连按钮后点击，等待连续 3 帧确认恢复。等待时间不计入主要导航和战斗超时，期间仍能手动停止。
+- **定时任务容错**。对地图定位、点位数据延迟等可恢复故障先执行重试。重试耗尽且已确认游戏暂停时，标记当前子任务未完成，继续后续项目。遇到未知弹窗、未确认传送结果或其他状态异常时仍会停止保护现场。
+- 改进步行和飞行遇到高度异常时的重试、战斗误锁后的原地复核，以及宝箱和奇波蛋的领取确认。详见[异常恢复与停止条件](Navigator/README.md#异常恢复与停止条件)。
 
 ## v1.5.0 更新
 
@@ -25,7 +32,7 @@
 
 ## 第一次使用
 
-1. 下载 [AzurPromilia-Sweep-Assistant-v1.5.0.exe](https://github.com/kiawujue/AzurPromilia-Sweep-Assistant/releases/download/v1.5.0/AzurPromilia-Sweep-Assistant-v1.5.0.exe)，放进有写入权限的文件夹。程序已包含 Python 运行环境。升级前请退出旧版并备份同目录的 `UserData`，再把新版 EXE 放到原目录。
+1. 下载 [AzurPromilia-Sweep-Assistant-v1.5.1.exe](https://github.com/kiawujue/AzurPromilia-Sweep-Assistant/releases/download/v1.5.1/AzurPromilia-Sweep-Assistant-v1.5.1.exe)，放进有写入权限的文件夹。程序已包含 Python 运行环境。升级前请退出旧版并备份同目录的 `UserData`，再把新版 EXE 放到原目录。
 2. 确认游戏已加载 AzurLua，进入大世界并关闭游戏地图。启动助手，按系统提示允许管理员权限，点击「连接游戏」选择前台或后台模式。
 3. 如果没有自动识别游戏，选择对应窗口。若提示找不到 AzurLua，点击「选择运行目录」，指定 AzurLua、游戏或管理器所在文件夹。
 4. 在「战斗方案」确认编队、动作和召唤坐骑的方式并保存。选择扫荡页面、地图和目标，勾选「游戏内显示路径」检查路线，再点「一键扫荡」。

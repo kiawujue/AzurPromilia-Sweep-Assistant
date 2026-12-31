@@ -5,6 +5,7 @@ local playWorld, cachedNodes, cachedGroups, groups, slots
 local playTime, nextNodes, nextSlots, lastWarning = 0, 0, {}, -100
 local source = require('reader')
 local pendingPath=false
+local netState
 local function environment(g)
     local manager = assert(g.find('Lens.Gameplay.Managers','LuaShitManager'))
     local player = assert(g.invoke(manager,'get_PlayerManager',{}))
@@ -114,6 +115,12 @@ function M.on_tick(ctx, dt)
         and (slots and #slots+1 or 1) or 0
     local ok,s = pcall(read,ctx,refresh,scan,groupPart,slotPart)
     if ok and type(s)=='string' then
+        if s:find('\nNETCHECK\n',1,true) then
+            local nextState=s:find('\nNETWAIT\n',1,true) and 'WAIT' or 'CLEAR'
+            if netState~=nextState and pcall(ctx.write_state,'network.txt',nextState) then
+                netState=nextState
+            end
+        end
         pendingPath=s:find('\nAIRPATH\t%x+ WAIT\n')~=nil
         local world=s:match('^P\t(%d+)\t')
         if (world=='100' or world=='101') and s:match('^P\t[^\n]*\tplay\n') then

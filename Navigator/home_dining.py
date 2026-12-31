@@ -1,6 +1,6 @@
 """Food values from the game's FoodTpl. Displayed buffs are applied separately."""
 
-import time
+from recovery import clock as time
 
 import home_strip
 from home_cooking import GRADES

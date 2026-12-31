@@ -2,7 +2,7 @@
 import json
 import re
 from datetime import date
-import time
+from recovery import clock as time, wait_data
 from dataclasses import dataclass
 
 import chests
@@ -141,7 +141,7 @@ def snapshot(driver, feed):
             return False
         sample = feed.sample(f)
         return sample is not None
-    frame = driver.wait(ready, timeout=14, msg="未收到奇波蛋点位，请检查游戏连接")
+    frame = wait_data(driver, ready, 14, "未收到奇波蛋点位", getattr(driver, "log", print))
     return frame, sample
 
 
@@ -221,6 +221,10 @@ def finish_animation(mover, feed, egg, f):
                 settled = now
             if now - settled > 6:
                 return f
+    if (not result_seen and not confirmed and not clicked and s and s.ms > pressed
+            and s.active.get(egg.id) == egg and chests.exploring(f)
+            and not f.in_battle and f.top_page == "pageMainCity"):
+        raise RetrySegment(f"{pickup.label} · 拾取未确认，保留待拾取状态")
     raise RuntimeError(f"{pickup.label} · 已发出 F {pickup.presses} 次，"
                        f"拾取或弹窗关闭未确认，已停止 · {f.top_page}")
 
