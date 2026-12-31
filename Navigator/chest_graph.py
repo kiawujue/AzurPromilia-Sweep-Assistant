@@ -146,6 +146,9 @@ class ChestGraph(TaskShape):
     def __init__(self, board, legs):
         super().__init__(board.world,0,"chests",[],{},recording=({},{"schema":3}))
         self.terrain_pairs = tuple(board.terrain_pairs.values())
+        if board.direct_lines:
+            self.terrain_pairs = tuple((leg.recording.points[0],leg.recording.points[-1])
+                                       for leg in legs if leg.recording and len(leg.recording.points)>=2)
         self.chest_pins = {terrain_routes.position(p) for p in (*board.boxes.values(), *board.extra.values())}
         self.chest_pads = {terrain_routes.position(n) for n in board.nodes.values() if n.y is not None}
         self.movable_stops = True
@@ -172,7 +175,7 @@ class ChestGraph(TaskShape):
             if k in stations:
                 stations[k] = Knot(p.x,p.y,p.z,line=k)
         pads = {f"p{n.id}":Knot(n.x,n.y,n.z,warp=True) for n in board.nodes.values()}
-        if board.system:
+        if board.system and not board.direct_lines:
             for key,node in pads.items():
                 contact = terrain_routes.landing(board.world,node)
                 pads[key] = Knot(contact.x,contact.y,contact.z,warp=True)
@@ -194,6 +197,22 @@ class ChestGraph(TaskShape):
             graph[a,b] = edge.points
         if board.automatic and board.system:
             show_relay_heights(graph, self.active_paths, self.manual)
+            # A route can enter one corridor and leave on another. The
+            # preferred direction of an unordered pair need not contain
+            # both of those pieces. Draw the flown chain with its real ends.
+            visible = {frozenset(edge) for path in graph.values() for edge in pairwise(path)}
+            if self.active_paths - visible:
+                by_id = {box.id:k for k,box in {**board.active,**board.extra}.items()}
+                previous = None
+                for leg in legs:
+                    start = f"p{leg.node}" if leg.node else previous
+                    end = previous = by_id.get(leg.spot.line)
+                    if start is None or end is None or not leg.recording:
+                        continue
+                    path = tuple(leg.recording.points)
+                    if any(frozenset(edge) not in visible for edge in pairwise(path)):
+                        graph.pop((end, start), None)
+                        graph[start, end] = path
         shared = {}
         for (a,b),path in graph.items():
             key = pair(a,b)

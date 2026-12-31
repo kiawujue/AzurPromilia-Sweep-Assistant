@@ -92,7 +92,7 @@ class BackgroundTests(TestCase):
         from travel import Travel
 
         def frame(seq, moved=False):
-            return SimpleNamespace(seq=seq, x=0, y=0, z=0, locked=False,
+            return SimpleNamespace(seq=seq, x=0, y=0, z=0, locked=False, mounted=False,
                                    forward=(1, 0, 0) if moved else (0, 0, 1))
 
         target = SimpleNamespace(x=5, y=0, z=0, entity=17, pet=10)
@@ -109,6 +109,19 @@ class BackgroundTests(TestCase):
             self.assertEqual(turn.call_count, 4)
             self.assertEqual([r[3] for r in self.rows], ["recenter", "recenter"])
 
+    def test_walk_accepts_feedback_on_last_camera_turn(self):
+        from travel import Travel
+
+        target = SimpleNamespace(x=5, y=0, z=0)
+        frame = SimpleNamespace(seq=1, x=0, y=0, z=0, locked=False, mounted=False, forward=(0, 0, 1))
+        aligned = SimpleNamespace(**dict(vars(frame), seq=3, forward=(1, 0, 0)))
+        with patch.object(background, "enabled", True), patch.object(background, "channel", self.channel):
+            mover = Travel(Mock(), Mock())
+            mover.walking_corridor = True
+            mover.next = Mock(side_effect=[frame, aligned])
+            self.assertIs(mover.align_route(frame, target, attempts=1), aligned)
+            self.assertEqual(mover.camera_retry_at, 0)
+
     def test_camera_reset_requires_fresh_samples_and_idle_mouse(self):
         with patch.object(background, "enabled", True), patch.object(background, "channel", self.channel):
             feedback = background.CameraFeedback()
@@ -121,7 +134,25 @@ class BackgroundTests(TestCase):
             self.channel.held.remove("left")
             for f.seq in range(9, 30):
                 feedback.recover(f, Mock())
-            self.assertEqual([r[3:5] for r in self.rows], [["recenter", "W"]] * 2)
+            self.assertFalse(self.rows)
+            self.channel.held.clear()
+            for f.seq in range(30, 50):
+                feedback.recover(f, Mock())
+            self.assertEqual([r[3:5] for r in self.rows], [["recenter", "-"]] * 2)
+
+    def test_resume_motion_requires_exact_directional_hold_without_other_actions(self):
+        c = self.channel
+        for held in ({84}, {87, 84}, {87, "left"}, {16,87}, set()):
+            c.held = set(held)
+            self.assertFalse(c.resume_motion(held))
+        c.held = {87,17}
+        self.assertFalse(c.resume_motion({87}))
+        self.assertTrue(c.resume_motion({87,17}))
+        self.assertEqual(c.held, {87,17})
+        self.assertEqual([row[3:5] for row in self.rows], [["resume","LeftCtrl,W"]])
+        c.held = {32}
+        self.assertTrue(c.resume_motion({32}))
+        self.assertEqual(self.rows[-1][3:5], ["resume","Space"])
 
     def test_error_disables_input(self):
         self.reply = " ERR unsupported\n"
@@ -303,6 +334,27 @@ class BackgroundTests(TestCase):
             self.assertNotIsInstance(timeout.exception, background.MotionLeaseTimeout)
             self.assertTrue(self.channel.failed)
         self.assertEqual(len(self.rows), 5)
+
+    def test_short_background_stop_latched_between_driver_polls(self):
+        import ctypes
+        def tap(ptr, *args):
+            ptr._obj.wParam = 1
+            return 1
+        user = Mock()
+        user.PeekMessageW.side_effect = tap
+        d = object.__new__(tracker.Driver)
+        with (patch.object(background,"enabled",True),patch.object(ctypes.windll,"user32",user),
+              patch.object(background.win32api, "GetAsyncKeyState",return_value=0)):
+            watch = background.StopShortcut()
+            try:
+                d.stop_event = watch.pressed
+                self.assertTrue(d.stop_event.wait(.4))
+                with self.assertRaisesRegex(RuntimeError, "用户已停止"):
+                    d.check_stop()
+            finally:
+                watch.close()
+            user.UnregisterHotKey.assert_called_once_with(None,1)
+            self.assertFalse(watch.thread.is_alive())
 
     def test_only_ctrl_f5_stops_background(self):
         keys = background.win32con

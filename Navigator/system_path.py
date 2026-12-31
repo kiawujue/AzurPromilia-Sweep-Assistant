@@ -150,11 +150,7 @@ class Shape:
             if recording:
                 self.data = document.get("edits", {})
             else:
-                self.data = (
-                    json.loads(self.file.read_text("utf8"))
-                    if self.file.is_file()
-                    else {}
-                )
+                self.data = {}
             if bind_data is not None:
                 self.data = bind_data(self.data, stops)
             self.build(self.data)
@@ -258,7 +254,7 @@ class Shape:
                 a = self.catalogue.get(prev.line, prev)
                 defaults = [
                     (p.x, p.y, p.z, (0, 0), (0, 0))
-                    for p in terrain_routes.points(self.world, a, s)
+                    for p in terrain_routes.automatic_points(self.world, a, s)
                 ]
             self.defaults[key] = defaults
             vertices = [

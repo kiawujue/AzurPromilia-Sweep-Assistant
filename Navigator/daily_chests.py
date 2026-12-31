@@ -5,6 +5,7 @@ Daily Chest (possible spots). Coordinates are transformed with model.MAPS.
 Only live IDs are used for collection. Wiki IDs remain stable for editing.
 """
 import json
+from collections import defaultdict
 from heapq import heappop, heappush
 from itertools import combinations, count, pairwise
 from functools import lru_cache
@@ -26,24 +27,6 @@ from model import BASE, DATA, transfer_nodes
 def rows(world):
     data = json.loads((BASE / "maps" / "daily_chests.json").read_text("utf8"))
     return data[str(world)]
-
-
-def read_pad_radius():
-    try:
-        value = json.loads((DATA / "routes" / "chest-radii.json").read_text("utf8"))
-        if isinstance(value, list) and value:  # Legacy [transfer radius, chest radius].
-            value = value[0]
-        if type(value) is int and 0 <= value <= 2000:
-            return value
-    except (ValueError, OSError):
-        pass
-    return 150
-
-
-def save_pad_radius(pad):
-    path = DATA / "routes" / "chest-radii.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    sharing.write_json(path, pad)
 
 
 def filename(world):
@@ -92,17 +75,59 @@ def protected_path(world, path, zones):
         return ()
 
 
+class AirJunctions:
+    """Index shared flight vertices without changing the editable corridors."""
+
+    def __init__(self, board):
+        self.network = board.network
+        self.entries = board.entries
+        self.first = {}
+        self.exits = defaultdict(list)
+        if not board.system or board.manual_segments:
+            return
+        # A point on the floor is not a flight connection. Only the air side
+        # of a measured walk-in/exit may meet a second corridor. A projected
+        # crossing in XZ or a nearby vertex on another floor is never a join.
+        candidates = {}
+        courses = defaultdict(set)
+        for links in (*board.entries.values(), *board.network.values()):
+            for dest, path in links.items():
+                if len(path) < 3:
+                    continue
+                launch, tail = board.gates(path)
+                lo = 1 if launch is None else launch + 1
+                hi = len(path) - 1 if tail is None else len(path) - len(tail[1]) + 1
+                indices = range(lo, min(hi, len(path) - 1))
+                candidates[dest, path] = indices
+                for i in indices:
+                    courses[path[i]].add(frozenset((path[i-1], path[i+1])))
+        # Compress runs with no choice of direction. A branch retains the
+        # exact original vertices, direction, validation state and destination.
+        for (dest, path), indices in candidates.items():
+            following = None
+            for i in reversed(indices):
+                point = path[i]
+                if len(courses[point]) > 1:
+                    self.exits[point].append((dest, path, i, following))
+                    following = i
+            if following is not None:
+                self.first[path] = following
+
+
 class Board:
-    def __init__(self, world, active, history, nodes=None, data=None):
+    def __init__(self, world, active, history, nodes=None, data=None, *, avoid=False):
         self.world = world
         self.nodes = nodes or transfer_nodes(world)
-        self.doc = read(world) if data is None else data
+        # Legacy path documents are never loaded by the live board.
+        self.doc = ({"world": world, "format": "daily-chests-v1", "global": {}, "links": {}}
+                    if data is None else data)
         if not isinstance(self.doc, dict) or not isinstance(self.doc.get("links"), dict) or not isinstance(self.doc.get("global"), dict):
             raise ValueError("每日宝箱路线文件无效")
         if self.doc["format"] != "daily-chests-v1" or self.doc["world"] != world:
             raise ValueError("请选择当前地图的每日宝箱路线")
         self.boxes = {}
-        self.numbers = {}
+        self.numbers = {}  # Internal order of the original corridors, never a display number.
+        self._visits = {}
         self.origins = {}
         self.estimated = set()
         for i, (key, node, wiki, estimated, kind, x, y, z) in enumerate(rows(world), 1):
@@ -113,8 +138,12 @@ class Board:
             if estimated:
                 self.estimated.add(key)
         self.active, self.claimed, self.extra = {}, set(), {}
-        seen = {b.id:b for b in history.values() if b.world == world}
-        seen.update(active)
+        self.automatic = not terrain_routes.DISABLED.is_file()
+        self.system = (self.automatic and not self.doc.get("network")
+                       and not self.doc["global"] and not self.doc["links"])
+        self.route_aliases = {}
+        seen = {b.id:b for b in history.values() if b.world == world and b.kind in chests.TARGET_KINDS}
+        seen.update(chests.remaining(active, {}))
         taken = set()
         occupied = set()
         # A new spawn can replace yesterday's entity at the same pin.
@@ -129,13 +158,30 @@ class Board:
                     self.extra[box.id] = box
                 continue
             taken.add(key)
-            self.boxes[key] = chests.Chest(world, key, box.kind, box.x, box.y, box.z)
+            pin = self.boxes[key]
+            # An estimated pin can differ from today's entity by centimetres
+            # in XZ and by the marker height in Y. Keep the entire saved
+            # approach, including its stop. Only the live entity can be looted.
+            if (self.system and not terrain_routes.catalog(world).get("direct_baselines")
+                    and key in self.estimated and pin.distance(box) <= .5
+                    and abs(pin.y - box.y) <= 2 and terrain_routes.position(pin) != location
+                    and not terrain_routes.has_endpoint(world, box)
+                    and terrain_routes.has_endpoint(world, pin)
+                    and chests.in_key_range(box, terrain_routes.landing(world, pin))):
+                self.route_aliases[box.id] = pin
+            else:
+                self.boxes[key] = chests.Chest(world, key, box.kind, box.x, box.y, box.z)
             self.estimated.discard(key)
             if (world, box.id) in history:
                 self.claimed.add(key)
             elif box.id in active:
                 self.active[key] = box
         self.anchors = {int(k):XYZ(*v) for k,v in self.doc.get("network",{}).get("anchors",{}).items()}
+        if self.system:
+            pads = [p for p in self.nodes.values() if p.unlocked is not False
+                    and p.id not in sweep.BORDERS and p.y is not None]
+            self.origins = {k:node.id for k,box in self.boxes.items()
+                            if (node := sweep.best_transfer(pads,box.point,())[0]) is not None}
         self.shape = self.build()
         self.links = {}
         for name in self.doc["links"]:
@@ -143,15 +189,15 @@ class Board:
             if not a or name != shortcut(a,b):
                 raise ValueError("直连编号无效")
             self.links[name] = self.build(a, b).edges[0]
-        self.pad_radius = read_pad_radius()
-        self.avoid = False
+        self.avoid = avoid
         self.used = set()
         self.used_global = set()
         self.departures = {}
-        self.automatic = not terrain_routes.DISABLED.is_file()
-        self.system = (self.automatic and not self.doc.get("network")
-                       and not self.doc["global"] and not self.doc["links"])
         self.fallback = set()
+        # Run-local only. Neither transient input failures nor a different
+        # mount should invalidate saved geometry in the user's atlas.
+        self.stalled_pads = set()
+        self.stalled_edges = set()
         self.rebuild_network()
 
     def anchor(self, key):
@@ -161,6 +207,8 @@ class Board:
         return replace(box.point,x=p.x,y=p.y,z=p.z)
 
     def route_contact(self, key, box):
+        if self.system:
+            return box
         if self.automatic and (stop := terrain_routes.mounted_stop(self.world, box)):
             return stop
         return terrain_routes.landing(self.world, box) if self.system else box
@@ -178,7 +226,7 @@ class Board:
         for spot in spots:
             if not a and spot.line in origins:
                 prev = self.nodes[origins[spot.line]]
-            bends = terrain_routes.points(self.world, prev, spot, return_hint=True) if generated else ()
+            bends = terrain_routes.points(self.world, prev, spot, return_hint=True) if generated and not self.system else ()
             tracks[spot.line] = SimpleNamespace(points=[prev, *bends, spot], generated=generated)
             prev = spot
         edits = self.doc["links"].get(name,{}) if a else self.doc["global"]
@@ -193,11 +241,29 @@ class Board:
         return shape
 
     def route(self, avoid):
+        legs = self._route(avoid)
+        self._visits = chests.visit_numbers(legs)
+        return legs
+
+    def _route(self, avoid):
         """Keep edited corridors together and optimize the remaining daily links."""
         if self.avoid != avoid or self.fallback:
             self.avoid = avoid
             self.rebuild_network()
         self.fallback.clear()
+        # All restarts share the same loading delay. Keep it in the ETA,
+        # but optimise the metres actually flown, including bypasses.
+        def approach(arrival, direct):
+            def rank(row):
+                unchecked = self.system and bool(self.checked_paths) and self.pending(row[3])
+                return unchecked, sum(a.distance(b) for a, b in pairwise(row[3]))
+            best = rank(arrival)
+            if direct is not None:
+                through = rank(direct)
+                if through <= best:
+                    return direct, through[1]
+            return arrival, best[1]
+
         arrivals = self.shortest()
         self.fallback.update(self.active.keys() - arrivals.keys())
         if self.fallback and not self.system:
@@ -250,7 +316,7 @@ class Board:
             elif key in fixed and previous is not None:
                 arrival = arrivals[key]
                 direct = self.shortest(previous).get(key, arrival)
-                _, pad, first, path = min((direct, arrival), key=lambda row: row[0])
+                (_, pad, first, path), _ = approach(arrival, direct)
                 if pad is not None:
                     self.departures[box.id] = first if first > 0 else key
                 blocks[-1].append((key, box, pad, path))
@@ -294,17 +360,8 @@ class Board:
                 if path is not None:
                     row.append(0)  # An edited departure has a fixed cost.
                     continue
-                choice = arrivals[key]
-                if key in direct:
-                    through = direct[key]
-                    if self.system and self.checked_paths:
-                        # Route cost cannot make an unknown shortcut beat a
-                        # fully measured way to the same destination.
-                        paths = (through, choice)
-                        choice = min(paths, key=lambda row: (self.pending(row[3]), row[0]))
-                    elif through[0] <= choice[0]:
-                        choice = through
-                row.append(choice[0])
+                choice, length = approach(arrivals[key], direct.get(key))
+                row.append(length)
                 choices[i,j] = choice
             costs.append(tuple(row))
 
@@ -330,6 +387,56 @@ class Board:
         result.extend(extra_legs())
         return result
 
+    def direct_network(self, spots):
+        """No relay through an inactive chest. The live scene supplies all bends."""
+        self.manual_segments = set()
+        self.baseline_graph = self.entries, self.network
+        self.candidates = {n:[] for n in self.nodes}
+        pins = {k:XYZ(p.x,p.y,p.z) for k,p in spots.items()}
+        for dst, end in pins.items():
+            goal = spots[dst].point
+            nearest = None
+            for n, node in self.nodes.items():
+                if (node.unlocked is False or n in sweep.BORDERS or node.y is None
+                        or not sweep.usable_landing(n,goal)):
+                    continue
+                start = XYZ(node.x,node.y,node.z)
+                self.entries[n][dst] = (start,end)
+                choice = start.distance(end), n
+                if nearest is None or choice < nearest:
+                    nearest = choice
+            if nearest:
+                node = nearest[1]
+                self.candidates[node].append(self.entries[node][dst])
+            for src, start in pins.items():
+                if src != dst:
+                    self.network[src][dst] = (start,end)
+
+    def direct_routes(self, source, excluded, blocked):
+        routes = {}
+        if source is None:
+            starts = ((n,links) for n,links in self.entries.items() if n not in excluded)
+        else:
+            routes[source] = (0,None,source,())
+            starts = [(None,self.network.get(source,{}))]
+        for pad, links in starts:
+            for dst,path in links.items():
+                if self.uses_blocked_edge(path,blocked):
+                    continue
+                overhead = sweep.RECORDING_TRANSFER_SECONDS if pad is not None else 0
+                if dst in routes and overhead+sweep.moving(*path) >= routes[dst][0]:
+                    continue
+                box = self.boxes.get(dst) or self.extra[dst]
+                zones = chests.approach_zones(box.point) if self.avoid else ()
+                try:
+                    line = tuple(boss_avoid.detour(path,zones)) if zones else path
+                except boss_avoid.Blocked:
+                    continue
+                cost = overhead + sum(sweep.moving(p,q) for p,q in pairwise(line))
+                if dst not in routes or cost < routes[dst][0]:
+                    routes[dst] = cost,pad,dst,line
+        return routes
+
     def rebuild_network(self):
         spots = {**self.boxes, **self.extra}
         self.network = {key: {} for key in spots}
@@ -340,6 +447,13 @@ class Board:
         self.checked_paths = set()
         self.checked_routes = set()
         self.walk_gates = {}
+        self.junctions = None
+        self.direct_lines = self.system and not self.doc.get("network")
+        if self.direct_lines:
+            self.direct_network(spots)
+            return
+        walk_only = (terrain_routes.catalog(self.world).get("require_walk", ())
+                     if self.system else ())
 
         def segment(a, b):
             zones = chests.approach_zones(b.point) if self.avoid else ()
@@ -369,6 +483,16 @@ class Board:
             if covered and path != terrain_routes.corridor(self.world, start, end):
                 return ()  # Never replace the covered entrance with a new avoidance chord.
             if self.system and path:
+                # An old graph chord may run straight into a roof. At a
+                # confirmed on-foot stop, use the measured dismount or
+                # boarding column in the correct direction, even on retries.
+                if walk_only:
+                    if (terrain_routes.position(path[0]) in walk_only
+                            and self.gates(path)[0] is None):
+                        return ()
+                    if (terrain_routes.position(path[-1]) in walk_only
+                            and self.gates(path)[1] is None):
+                        return ()
                 if (terrain_routes.verified(self.world, start, end)
                         and path == terrain_routes.corridor(self.world, start, end)):
                     self.checked_paths.add(path)
@@ -457,11 +581,7 @@ class Board:
                         if path := segment(spots[a], spots[b]):
                             self.network[a][b] = path
 
-        # Respect the requested landing radius. Only a component without any
-        # entrance needs one nearest usable landing outside it.
-        served = {root(k) for entries in self.entries.values() for k in entries}
-        landings = []
-        entrances = terrain_routes.catalog(self.world).get("exits", {}) if self.system else {}
+        # Retain edited entries and consider every usable landing.
         for n in self.nodes.values():
             if n.unlocked is False or n.id in sweep.BORDERS:
                 continue
@@ -469,34 +589,8 @@ class Board:
                 if (k in self.entries[n.id] or (f"p{n.id}", k) in removed
                         or not sweep.usable_landing(n.id, box.point)):
                     continue
-                d = flat_squared(n, points[k])
-                # A measured cave mouth is an airborne relay. The radius
-                # applies to that entrance, but the route cost still includes
-                # the complete journey through the cave to the chest.
-                if entrances and k in self.active:
-                    entrance = entrances.get(terrain_routes.position(points[k]))
-                    if entrance:
-                        entry = flat_squared(n, XYZ(*entrance))
-                        if (entry < d and entry <= self.pad_radius ** 2
-                                and terrain_routes.verified(self.world, n, points[k])):
-                            d = entry
-                landings.append((d, n.id, k))
-        fallback_entries = {}
-        for d, node, k in sorted(landings):
-            if d > self.pad_radius ** 2 and root(k) in served:
-                continue
-            if path := segment(self.nodes[node], spots[k]):
-                # A legacy walking tail can strand a mounted route at an
-                # offset gate. Prefer a flight as the component's only entry.
-                if (self.system and d > self.pad_radius ** 2
-                        and terrain_routes.walk_in(self.world, path) is not None):
-                    fallback_entries.setdefault(root(k), (node, k, path))
-                    continue
-                self.entries[node][k] = path
-                served.add(root(k))
-        for component, (node, k, path) in fallback_entries.items():
-            if component not in served:
-                self.entries[node][k] = path
+                if path := segment(n, box):
+                    self.entries[n.id][k] = path
         self.candidates = {n:list(paths.values()) for n,paths in self.entries.items()}
         if self.automatic:
             # A spanning tree keeps the editor readable, but forcing today's
@@ -504,7 +598,7 @@ class Board:
             # Also price direct active links, without bypassing a hand-wired
             # network, deleted edges or a deliberately fixed corridor.
             active = set(self.active) | set(self.extra)
-            if self.system:
+            if self.system and active:
                 # A checked pad-to-destination flight may bypass a relay, but
                 # only when the relay itself is within the user's pad radius.
                 # Do not connect a far pad just because a path file exists.
@@ -523,21 +617,20 @@ class Board:
                     if path := segment(self.nodes[node], spots[dst]):
                         self.entries[node][dst] = path
                 arrivals = self.shortest()
+                saved = terrain_routes.atlas(self.world).keys() | terrain_routes.additions(self.world).keys()
+                pins = {key:terrain_routes.position(point) for key,point in points.items()}
                 for d, a, b in candidates:
-                    if a not in active and b not in active:
-                        continue
                     for src, dst in ((a, b), (b, a)):
                         if dst in self.network[src]:
                             continue
-                        # A claimed chest can still be the first bend after a
-                        # transfer. Keep confirmed shortcuts from it available.
+                        # Even an unused destination can contribute a branch
+                        # halfway along its surveyed route. Limit speculative
+                        # pairs to today's boxes, but retain saved directions.
                         if src not in active or dst not in active:
-                            if (dst not in active or not terrain_routes.verified(
-                                    self.world, points[src], points[dst])):
+                            if (f"{pins[src]},{pins[dst]}" not in saved and dst not in active
+                                    or not terrain_routes.verified(self.world, points[src], points[dst])):
                                 continue
-                        # A straight chord is already a lower bound. There is
-                        # no reason to query it if a transfer wins even then.
-                        if dst in arrivals and d >= (arrivals[dst][0] * sweep.CRUISE_SPEED) ** 2:
+                        elif dst in arrivals and d >= (arrivals[dst][0] * sweep.CRUISE_SPEED) ** 2:
                             continue
                         path = segment(spots[src], spots[dst])
                         if not path:
@@ -548,6 +641,15 @@ class Board:
                         if (terrain_routes.known(self.world, start, end)
                                 or terrain_routes.known(self.world, end, start)):
                             self.network[src][dst] = path
+        self.junctions = AirJunctions(self)
+
+    def gates(self, path):
+        if path not in self.walk_gates:
+            arrival = terrain_routes.walk_in(self.world, path)
+            departure = terrain_routes.walk_out(self.world, path)
+            tail = None if arrival is None else (path[arrival], path[arrival:])
+            self.walk_gates[path] = departure, tail
+        return self.walk_gates[path]
 
     def connect_missing(self, reachable):
         """Bridge disconnected runs with the global path up to the nearest
@@ -595,10 +697,19 @@ class Board:
         pending = not edited and self.pending(path)
         return safe_route.Flight(list(path),transfer,edited=edited,pending_terrain=pending)
 
-    def restart(self, ident, *, excluded=()):
+    @staticmethod
+    def uses_blocked_edge(path, blocked):
+        return bool(blocked) and any(terrain_routes.key(a, b) in blocked for a, b in pairwise(path))
+
+    def restart(self, ident, *, excluded=(), blocked=()):
         """Use an entire saved approach when transferring in the middle of a run."""
         key = next((k for k,b in self.active.items() if b.id == ident), ident)
-        arrival = self.shortest(excluded=excluded).get(key)
+        # An earlier obstruction may be transient or the only way into
+        # another area. Only the current failure is a hard exclusion.
+        arrival = self.shortest(excluded=set(excluded) | self.stalled_pads,
+                                blocked=set(blocked) | self.stalled_edges, restart=True).get(key)
+        if arrival is None and (self.stalled_pads.difference(excluded) or self.stalled_edges.difference(blocked)):
+            arrival = self.shortest(excluded=excluded, blocked=blocked, restart=True).get(key)
         if arrival is None:
             raise chests.RetrySegment("没有可用的宝箱传送路线")
         _, node, _, path = arrival
@@ -607,16 +718,22 @@ class Board:
         edited = any(edge in self.manual_segments for edge in pairwise(path))
         return node, self.flight(path, True, edited=edited)
 
-    def shortest(self, source=None, *, excluded=()):
+    def shortest(self, source=None, *, excluded=(), blocked=(), restart=False):
         """Prefer a fully swept route. Compare real 3D lengths within each class."""
-        routes = self._shortest(source, excluded)
+        if (self.direct_lines and self.entries is self.baseline_graph[0]
+                and self.network is self.baseline_graph[1]):
+            return self.direct_routes(source,excluded,blocked)
+        if (self.junctions is None or self.junctions.network is not self.network
+                or self.junctions.entries is not self.entries):
+            self.junctions = AirJunctions(self)
+        routes = self._shortest(source, excluded, blocked=blocked, restart=restart)
         if self.system and self.checked_paths:
-            checked = self._shortest(source, excluded, checked_only=True)
+            checked = self._shortest(source, excluded, checked_only=True, blocked=blocked, restart=restart)
             self.checked_routes.update(row[3] for row in checked.values())
             routes.update(checked)
         return routes
 
-    def _shortest(self, source, excluded, *, checked_only=False):
+    def _shortest(self, source, excluded, *, checked_only=False, blocked=(), restart=False):
         """Price landings only at destinations, retaining the approach for each one."""
         best, queue, arrivals = {}, [], {}
         serial = count()
@@ -635,7 +752,7 @@ class Board:
             # shortcut through rock, or remove part of a hand-drawn curve.
             return point.flat(pin) <= 0.02 and terrain_routes.air_gate(pin, point)
 
-        def offer(key, cost, pad, first, prefix, segment, airborne=False):
+        def offer(key, cost, pad, first, prefix, segment, airborne=False, *, start=0, cut=None):
             if checked_only and segment not in self.checked_paths:
                 return
             automatic = (self.automatic and len(segment) > 2
@@ -643,23 +760,27 @@ class Board:
                              edge in self.manual_segments for edge in pairwise(segment))))
             walk = None
             if automatic and self.system:
-                if segment not in self.walk_gates:
-                    arrival = terrain_routes.walk_in(self.world, segment)
-                    departure = terrain_routes.walk_out(self.world, segment)
-                    tail = None if arrival is None else (segment[arrival], segment[arrival:])
-                    self.walk_gates[segment] = departure, tail
-                launch, walk = self.walk_gates[segment]
-                if prefix and launch is not None:
+                launch, walk = self.gates(segment)
+                if not start and self.junctions:
+                    cut = self.junctions.first.get(segment)
+                # A branch reached in the air has no ground departure.
+                if not start and prefix and launch is not None:
                     # A ground section serves the chest, not an unused
                     # relay. Join the actual surveyed gate on both sides.
                     if not airborne or prefix[-1].distance(segment[launch+1]) > 0.02:
                         return
-                    segment = segment[launch+1:]
+                    start = launch+1
                 elif airborne and prefix[-1].flat(segment[0]) > 0.02:
                     # Never invent a chord from an offset dismount to the pin.
                     return
                 elif airborne and gate(segment[0], segment[1]):
-                    segment = segment[1:]
+                    start = 1
+                if cut is not None:
+                    walk = None
+                    junction = segment[cut]
+                    segment = segment[start:cut+1]
+                else:
+                    segment = segment[start:]
             elif airborne and automatic and gate(segment[0], segment[1]):
                 segment = segment[1:]
             if prefix:
@@ -668,8 +789,15 @@ class Board:
                 if prefix[-1].distance(segment[0]) < 0.02:
                     segment = segment[1:]
                 segment = (prefix[-1], *segment)
+            if self.uses_blocked_edge(segment, blocked):
+                return
             cost += sum(sweep.moving(a, b) for a, b in pairwise(segment))
             path = prefix[:-1] + segment
+            if cut is not None:
+                # The relay column can absorb a sub-centimetre difference
+                # in height. Look up the original vertex even in that case.
+                enqueue(junction, None, cost, pad, first, path)
+                return
             if self.system and walk is None and not self.manual_segments:
                 # Two corridors can share an entire tunnel in reverse.
                 # Price the actual remaining edges before comparing arrivals.
@@ -697,6 +825,10 @@ class Board:
                 if node in excluded:
                     continue
                 for key, path in entries.items():
+                    # Filter before pricing. A cheap offset entrance must
+                    # not hide another full route starting on its actual pad.
+                    if restart and (not path or path[0].flat(self.nodes[node]) > .02):
+                        continue
                     offer(key, sweep.RECORDING_TRANSFER_SECONDS, node, key, (), path)
         else:
             best[source] = (0, None, source, ())
@@ -706,6 +838,10 @@ class Board:
             if cost != arrivals[state]:
                 continue
             key, top = state
+            if isinstance(key, XYZ):
+                for dest, segment, start, cut in self.junctions.exits[key]:
+                    offer(dest, cost, pad, first, path, segment, start=start, cut=cut)
+                continue
             for dest, segment in self.network[key].items():
                 offer(dest, cost, pad, first, path, segment, top is not None)
         return best
@@ -720,12 +856,11 @@ class Board:
                 *(e.points for name,e in self.links.items() if name not in self.used)]
 
     def live_numbers(self):
-        return {**{box.id:self.numbers[key] for key,box in self.active.items()},
-                **{key:i for i,key in enumerate(self.extra,len(self.boxes)+1)}}
+        return self._visits.copy()
 
-    def display(self, chart, legs, *, overlay=False):
-        chart.landing_paths = self.landing_paths()
-        chart.dim_paths = self.dim_paths()
+    def display(self, chart, legs, *, overlay=False, run_numbers=None):
+        chart.landing_paths = {} if overlay else self.landing_paths()
+        chart.dim_paths = [] if overlay else self.dim_paths()
         chart.inactive, chart.ignored, chart.chest_numbers = set(), set(), {}
         if overlay:
             chart.nodes.update(self.nodes)
@@ -735,13 +870,20 @@ class Board:
             chart.spots, chart.overview, chart.transfers = [], [], {}
             chart.nodes = dict(self.nodes)
             chart.daily_legs = legs
-            chart.daily_numbers = self.live_numbers()
+            chart.native_paths = {}
+            chart.daily_parts = {}
+            chart.daily_numbers = chests.visit_numbers(legs)
+            if run_numbers is not None:
+                for ident in chart.daily_numbers:
+                    chart.daily_numbers[ident] = run_numbers.setdefault(ident, len(run_numbers) + 1)
+            live_keys = {b.id:k for k,b in self.active.items()}
             previous = None
             for leg in legs:
+                begin = len(chart.overview)
                 first = self.departures.get(leg.spot.line, leg.spot.line)
                 if leg.node:
                     previous = self.nodes[leg.node]
-                    chart.transfers[first] = previous
+                    chart.transfers[live_keys.get(leg.spot.line, leg.spot.line)] = previous
                     chart.nodes[leg.node] = previous
                 path = leg.recording.points if leg.recording else [previous,leg.spot]
                 entry = self.entries.get(leg.node, {}).get(first)
@@ -759,23 +901,31 @@ class Board:
                 else:
                     for points, transfer in display_legs(edges.get(first), bool(leg.node), path):
                         chart.overview.append((points, transfer, False))
+                chart.daily_parts[str(leg.spot.line)] = [p for p, _, _ in chart.overview[begin:]]
                 previous = leg.spot
         from dataclasses import replace
         for key,box in self.boxes.items():
+            if box.kind not in chests.TARGET_KINDS:
+                continue
+            if key not in self.active and key not in self.claimed:
+                continue
             if overlay and key in self.active:
                 continue
             line = -key if overlay else key
-            chart.chest_numbers[line] = self.numbers[key]
+            if not overlay and key in self.active:
+                ident = self.active[key].id
+                if ident in chart.daily_numbers:
+                    chart.chest_numbers[line] = chart.daily_numbers[ident]
             if key in self.claimed:
                 chart.ignored.add(line)
-            elif key not in self.active:
-                chart.inactive.add(line)
             chart.spots.append(replace(self.anchor(key),line=line))
         if not overlay:
             for key,box in self.extra.items():
                 chart.spots.append(self.anchor(key))
-                chart.chest_numbers[key] = len(chart.spots)
-            chart.route = list(chart.spots)
+                if key in chart.daily_numbers:
+                    chart.chest_numbers[key] = chart.daily_numbers[key]
+            chart.spots.sort(key=lambda s: chart.chest_numbers.get(s.line, float("inf")))
+            chart.route = [s for s in chart.spots if s.line in chart.chest_numbers]
 
 
 
@@ -788,9 +938,10 @@ def cached(world):
     try:
         doc = json.loads((DATA / "chest-overview.json").read_text("utf8"))
         if doc["day"] == date.today().isoformat():
-            active = {b["id"]: chests.Chest(**b) for b in doc["maps"][str(world)]}
+            active = {b["id"]: chests.Chest(**b) for b in doc["maps"][str(world)]
+                      if b["kind"] in chests.TARGET_KINDS}
             claimed = {(world,b["id"]): chests.Chest(**b)
-                       for b in doc.get("claimed", []) if b["world"] == world}
+                       for b in doc.get("claimed", []) if b["world"] == world and b["kind"] in chests.TARGET_KINDS}
             return active, claimed
     except (ValueError, OSError, KeyError, TypeError):
         pass

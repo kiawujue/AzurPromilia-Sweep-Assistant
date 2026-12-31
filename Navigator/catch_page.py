@@ -660,7 +660,7 @@ class CatchPage(QWidget):
         main = QVBoxLayout()
         main.setSpacing(12)
         panes.addLayout(main, 4)
-        scope = label("<b>自动捕捉仅在奇波扫荡中生效。</b> 如需全图捕捉，请在「定时任务」中添加「特殊奇波捕捉」。")
+        scope = label("<b>自动捕捉适用于奇波和 BOSS 扫荡。</b> 如需全图捕捉，请在「定时任务」中添加「特殊奇波捕捉」。")
         scope.setWordWrap(True)
         main.addWidget(scope)
         self.special_check = Switch("抓任意特殊奇波")
@@ -694,7 +694,11 @@ class CatchPage(QWidget):
         head = QHBoxLayout()
         head.setSpacing(10)
         head.addWidget(label("捕捉规则", "captureTitle"))
-        head.addWidget(label("捕捉boss最低保护血量", "captureStrong"))
+        self.boss_check = QCheckBox("捕捉 BOSS")
+        self.boss_check.setToolTip("全局生效。仅在目标 BOSS 点位捕捉可捕捉的 BOSS，优先使用已配置规则，未配置时使用最高级常规卡。")
+        self.boss_check.clicked.connect(lambda checked: self.commit(self.items, catch_boss=checked))
+        head.addWidget(self.boss_check)
+        head.addWidget(label("保护血量", "captureStrong"))
         self.protection_box = QSpinBox()
         self.protection_box.setRange(1, 100)
         self.protection_box.setSuffix("%")
@@ -758,6 +762,7 @@ class CatchPage(QWidget):
             self.error = str(exc)
             saved = []
             self.add_button.setEnabled(False)
+        self.catch_boss = getattr(saved, "catch_boss", False)
         self.any_special = getattr(saved, "any_special", False)
         self.items = list(saved)
         self.boss_protection = getattr(saved, "boss_protection", rules.DEFAULT_BOSS_PROTECTION)
@@ -768,7 +773,7 @@ class CatchPage(QWidget):
 
     def save_protection(self, value):
         try:
-            rules.save(self.items, self.path, any_special=self.any_special, boss_protection=value)
+            rules.save(self.items, self.path, any_special=self.any_special, boss_protection=value, catch_boss=self.catch_boss)
         except (OSError, ValueError) as exc:
             self.protection_box.blockSignals(True)
             self.protection_box.setValue(self.boss_protection)
@@ -784,16 +789,19 @@ class CatchPage(QWidget):
             if self.drag.last is None:
                 self.render()
 
-    def commit(self, items, note="", *, any_special=None):
+    def commit(self, items, note="", *, any_special=None, catch_boss=None):
+        if catch_boss is None:
+            catch_boss = self.catch_boss
         if any_special is None:
             any_special = self.any_special
         try:
-            rules.save(items, self.path, any_special=any_special, boss_protection=self.boss_protection)
+            rules.save(items, self.path, any_special=any_special, boss_protection=self.boss_protection, catch_boss=catch_boss)
         except (OSError, ValueError) as exc:
             self.render(str(exc))
             return
         self.removed = None
         self.items = items
+        self.catch_boss = catch_boss
         self.any_special = any_special
         self.render(note)
         return True
@@ -902,6 +910,8 @@ class CatchPage(QWidget):
 
     def render(self, note=""):
         card = rules.best_card(self.stock)
+        self.boss_check.setChecked(self.catch_boss)
+        self.boss_check.setEnabled(not self.error)
         self.special_check.setChecked(self.any_special)
         self.special_check.setEnabled(not self.error and (self.any_special or card is not None))
         self.special_bar.setCursor(

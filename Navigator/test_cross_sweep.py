@@ -36,6 +36,7 @@ class CrossSweepTests(TestCase):
     def setUp(self):
         self.tmp = Path(self.enterContext(TemporaryDirectory()))
         self.setting = self.tmp / "avoid-boss.json"
+        self.setting.write_text('{"schema":1,"default_include":true,"avoid":false,"items":{}}', encoding="utf8")
         self.enterContext(patch.object(app, "BOSS_SETTING", self.setting))
         self.enterContext(patch.object(app, "STATE", self.tmp / "nav.txt"))
         self.enterContext(patch.object(book, "CACHE", self.tmp / "plans"))
@@ -89,28 +90,21 @@ class CrossSweepTests(TestCase):
             kind = {4500026: "群居", 4500011: "单点", 201079: "BOSS"}[s.object_id]
             self.assertEqual(u.places.item(i, 0).text(), kind + str(original.index(s.line) + 1))
         boss = next(s for s in u.chart.spots if s.object_id == 201079)
-        self.assertEqual(u.avoid_check.text(), "绕开其他 BOSS")
+        self.assertFalse(hasattr(u, "avoid_check"))
         self.assertFalse(u.include_boss.isHidden())
-        for button, include, avoid in (
-            (u.avoid_check, True, True),
-            (u.include_boss, False, True),
-            (u.avoid_check, False, False),
-            (u.include_boss, True, False),
-        ):
-            button.click()
-            self.assertEqual(u.avoid_check.isChecked(), avoid)
+        for include in (False, True):
+            u.include_boss.click()
             self.assertEqual(u.include_boss.isChecked(), include)
             self.assertEqual(boss.line in u.path, include)
             self.assertEqual(boss.line in u.chart.ignored, not include)
-            self.assertEqual(u.chart.avoid_boss, avoid)
+            self.assertTrue(u.chart.avoid_boss)
             self.assertEqual(u.chart.include_boss, include)
             self.assertFalse(u.avoid_error)
             self.assertFalse(u.ignored)
             row = u.chart.spots.index(boss)
-            self.assertEqual(u.places.item(row, 4).text(), "默认路径" if include else "不扫荡")
+            self.assertEqual(u.places.item(row, 4).text(), "自动规划" if include else "不扫荡")
             self.assertEqual(len(u.path), 3 if include else 2)
         self.assertEqual(u.path, original)
-        u.avoid_check.click()
         u.search.setText("铁鬃霸主")
         self.assertEqual(len(u.path), 1)
         self.assertTrue(u.include_boss.isChecked())
@@ -120,7 +114,7 @@ class CrossSweepTests(TestCase):
         self.start.assert_not_called()
         self.assertIn("BOSS", u.message.text())
 
-    def test_policy_changes_are_global_for_avoid_and_local_for_include(self):
+    def test_automatic_avoidance_and_local_include(self):
         u = self.window()
         u.search.setText("菜鸡")
         u.include_boss.click()
@@ -129,17 +123,13 @@ class CrossSweepTests(TestCase):
         u.by_family.click()
         self.assertTrue(u.include_boss.isChecked())
         self.assertEqual(len(u.path), 3)
-        u.avoid_check.click()
         self.assertTrue(u.include_boss.isChecked())
-        self.assertTrue(u.avoid_check.isChecked())
         u.by_name.click()
         self.assertFalse(u.include_boss.isChecked())
-        self.assertTrue(u.avoid_check.isChecked())
         u.search.setText("铁鬃霸主")
         self.assertTrue(u.include_boss.isChecked())
         self.assertEqual(len(u.path), 1)
         u.choose_world(101)
-        self.assertTrue(u.avoid_check.isChecked())
         u.search.setText(self.goal.name)
         self.assertEqual(u.pet, self.goal.pet)
         self.assertTrue(u.include_boss.isHidden())
@@ -147,16 +137,11 @@ class CrossSweepTests(TestCase):
         u.search.setText("不存在的奇波")
         self.assertTrue(u.include_boss.isHidden())
         self.assertFalse(u.include_boss.isEnabled())
-        self.assertTrue(u.avoid_check.isEnabled())
-        u.avoid_check.click()
-        self.assertFalse(u.avoid_check.isChecked())
         u2 = self.window()
         u2.search.setText("菜鸡")
         self.assertFalse(u2.include_boss.isChecked())
-        self.assertFalse(u2.avoid_check.isChecked())
         u2.by_family.click()
         self.assertTrue(u2.include_boss.isChecked())
-        u2.avoid_check.click()
         before = u2.entries[u2.pet].policy
         other = u2.book[100, book.NAME][500024]
         u2.toggle_ignore(next(s for s in u2.chart.spots if s.object_id == 4500011), True)
@@ -174,7 +159,6 @@ class CrossSweepTests(TestCase):
         u.choose_world(101)
         u.search.setText(self.goal.name)
         self.assertTrue(u.include_boss.isHidden())
-        self.assertTrue(u.avoid_check.isEnabled())
         u.search.setText("雷冠牦")
         self.assertFalse(u.include_boss.isHidden())
         self.assertTrue(u.include_boss.isEnabled())
@@ -187,33 +171,26 @@ class CrossSweepTests(TestCase):
             u.include_boss.click()
         self.assertTrue(u.include_boss.isChecked())
         self.assertEqual(len(u.path), 3)
-        with patch.object(u.boss_settings, "set_avoidance", side_effect=OSError("full")):
-            u.avoid_check.click()
-        self.assertFalse(u.avoid_check.isChecked())
-        self.assertTrue(u.include_boss.isChecked())
-        self.assertFalse(u.chart.avoid_boss)
+        self.assertTrue(u.chart.avoid_boss)
         self.assertEqual(u.book, prior)
         self.assertIs(u.entries, u.book[u.world, u.mode])
 
-    def test_both_switches_passed_to_worker_and_user_path_checked(self):
+    def test_switches_change_automatic_route_and_reach_worker(self):
         u = self.window()
         u.search.setText("菜鸡")
         boss = next(s for s in u.chart.spots if s.object_id == 201079)
-        u.library.save("已有记录", [boss.line])
-        u.load_user_path(select=True)
-        self.assertTrue(u.use.isChecked())
-        u.avoid_check.click()
+        self.assertFalse(hasattr(u,"library"))
         u.include_boss.click()
-        self.assertIn("扫荡 BOSS", u.sweep_blocker(u.path))
-        u.sweep_button.click()
+        self.assertNotIn(boss.line,u.path)
         self.start.assert_not_called()
         u.include_boss.click()
-        self.assertFalse(u.sweep_blocker(u.path))
+        self.assertIn(boss.line,u.path)
         u.sweep_button.click()
         self.start.assert_called_once()
         self.assertTrue(self.start.call_args.kwargs["include_boss"])
         self.assertTrue(self.start.call_args.kwargs["avoid_boss"])
-        self.assertEqual(self.start.call_args.kwargs["sweep"], [boss.line])
+        self.assertEqual(self.start.call_args.kwargs["sweep"],u.path)
+        self.assertTrue(self.start.call_args.kwargs["system"])
 
     def test_one_click_remote_world_no_target_snapshot(self):
         self.setting.write_text("true", encoding="utf8")
@@ -228,7 +205,6 @@ class CrossSweepTests(TestCase):
         self.assertTrue(kw["avoid_boss"])
         self.assertEqual(kw["sweep"], [self.goal.line])
         self.assertIn(kw["origin"], model.transfer_nodes(101))
-        self.assertFalse(u.avoid_check.isEnabled())
 
     def test_task_round_trip_dispatches_each_target_world(self):
         # Legacy name tasks migrate to the corresponding family before dispatch.
@@ -236,7 +212,6 @@ class CrossSweepTests(TestCase):
         settings.set(100, book.FAMILY, tasks.family_of(500024), boss_settings.Policy(False, False))
         settings.set(101, book.FAMILY, tasks.family_of(self.goal.pet), boss_settings.Policy(True, False))
         u = self.window()
-        u.avoid_check.click()
         t = tasks.Tasks(u, self.tmp / "tasks.json")
         self.enterContext(patch("tasks.LOG", self.tmp / "tracking.log"))
         self.enterContext(patch("launch.LOG", self.tmp / "tracking.log"))

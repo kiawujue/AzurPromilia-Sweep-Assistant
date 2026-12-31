@@ -19,6 +19,13 @@ CENTER = "pageHomeCenterNew"
 REWARDS = "PageHomeReapRewards"
 LEVEL_UP = "PageHomeLevelUp"
 SOURCES = {"@building": "建筑及耕作小屋", "@ranch": "牧场"}
+HOME_PAGES = {CENTER, REWARDS, LEVEL_UP, "PageHomeBuildingManager", "pageProduct",
+              "pageCookSelectMaterial", "PageHomeExchangeOrder", "pageHomeCropPet",
+              "pageHomeCropBox", "pageSatiety", "pageSelectCard"}
+
+
+class HomePageTimeout(TimeoutError):
+    """UI confirmation expired. Do not replay a possibly submitted order."""
 
 
 def pause_game(driver):
@@ -59,18 +66,27 @@ class Visit:
         self.log = log
         self.reader = None
         self.claimed_slots = set()
+        self.restart_labels = None
+        self.label_status = ""
 
     def labels_now(self):
         """Read one UI sample without waiting through an animation."""
         try:
             if abs(time.time() - self.file.stat().st_mtime) > 0.45:
+                self.label_status = "界面数据未更新"
                 return None
-            stamp, top, *items = self.file.read_text("utf-8-sig").strip().split("|")
+            line = self.file.read_text("utf-8-sig").strip()
+            if line.startswith("ERROR "):
+                self.label_status = "界面读取异常 " + line[6:126]
+                return None
+            stamp, top, *items = line.split("|")
             rows = [
                 (label, int(x), int(y)) for label, x, y in (v.split(",") for v in items)
             ]
+            self.label_status = ""
             return stamp, top, rows
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            self.label_status = type(exc).__name__
             return None
 
     def dismiss_level_up(self, frame, rows, attempt):
@@ -107,11 +123,21 @@ class Visit:
         top = ""
         upgrades = 0
         closing_upgrade = False
+        missing = None
         while time.monotonic() < end:
             self.driver.pause(0.015 if first else 0.07)
             sample = self.labels_now()
             if not sample:
+                last = None
+                if self.restart_labels and timeout >= 5:
+                    if missing is None:
+                        missing = time.monotonic()
+                    elif time.monotonic()-missing > 1.5:
+                        restart, self.restart_labels = self.restart_labels, None
+                        self.log(f"家园 · {self.label_status}，重新连接界面读取，继续等待当前页面")
+                        restart()
                 continue
+            missing = None
             stamp, top, rows = sample
             try:
                 frame = read()
@@ -153,7 +179,7 @@ class Visit:
             ):
                 return frame, rows
             last = (stamp, top, rows)
-        raise TimeoutError(f"未能确认家园界面，当前页面 {top or '未知'}")
+        raise HomePageTimeout(f"家园界面确认超时 · 最近页面 {top or '未知'} · {self.label_status or '等待界面稳定'}")
 
     def click(self, frame, point, *, delay=0.55, rapid=False):
         if not self.driver.click(
@@ -311,11 +337,14 @@ class HomeCheck:
         self.driver = driver
         self.log = log
         self.visit = Visit(driver, None, log)
+        self.retry_after = 0.
 
     def close(self):
         self.visit.close()
 
     def check(self, reason, *, idle=False):
+        if self.retry_after and time.monotonic() < self.retry_after:
+            return
         path = DATA / "home_preview.json"
         if not path.is_file():
             return
@@ -354,6 +383,43 @@ class HomeCheck:
         self.log(f"家园 · {reason} · {work}")
         return self.execute(cycle, idle=idle)
 
+    def recover(self, idle):
+        """Use the independent page reader. Never confirm, click or submit here."""
+        driver = self.driver
+        driver.release_inputs()
+        last = None
+        escaped = set()
+        end = time.monotonic()+14.
+        while time.monotonic() < end:
+            driver.pause(.12)
+            try:
+                current = read()
+            except (OSError, ValueError):
+                last = None
+                continue
+            page = current.top_page
+            if (current.in_battle is not False or current.mode != "play"
+                    or current.capture_active or not page):
+                last = None
+                continue
+            if last is None or page != last.top_page or current.seq == last.seq:
+                last = current
+                continue
+            if page == WORLD:
+                if idle:
+                    pause_game(driver)
+                    return
+                return current
+            if page == MENU:
+                return None if idle else driver.resume_menu(current)
+            if page in HOME_PAGES and page not in escaped:
+                escaped.add(page)
+                self.log(f"家园 · 已确认 {page}，退出本次家园操作")
+                driver.key(win32con.VK_ESCAPE)
+                driver.pause(.5)
+                last = None
+        raise RuntimeError(f"家园退出时仍未确认大世界或菜单 · 最近页面 {last.top_page if last else '未知'}")
+
     def execute(self, cycle, *, idle):
         driver = self.driver
         driver.release_inputs()
@@ -381,6 +447,10 @@ class HomeCheck:
             with closing(HomeLabels()) as labels:
                 labels.start()
                 self.visit.file = labels.file
+                def restart():
+                    labels.close()
+                    labels.start()
+                self.visit.restart_labels = restart
                 self.visit.claimed_slots.clear()
                 self.visit.enter()
                 from home_production import produce
@@ -389,7 +459,12 @@ class HomeCheck:
                 self.visit.leave()
             if not idle:
                 return driver.resume_menu(read())
+        except HomePageTimeout as exc:
+            self.retry_after = time.monotonic()+120.
+            self.log(f"家园 · {exc}，跳过本轮生产，稍后重新读取库存")
+            return self.recover(idle)
         finally:
+            self.visit.restart_labels = None
             driver.release_inputs()
             driver.deadline = deadline + time.monotonic() - started
             driver.auto_resume = resume

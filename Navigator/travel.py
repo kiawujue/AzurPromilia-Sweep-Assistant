@@ -3,12 +3,15 @@
 import math
 import time
 from collections import deque
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 import win32api
 import win32con as vk
 
+import airpath
 import background
+import ground_route
+import route_preview
 import terrain_routes
 import water
 from aiming import active_attacker
@@ -29,7 +32,7 @@ from following import (
     vertical_runs,
 )
 from model import Spot, alive, site_count, status_for
-from userdata import DEFAULT_STRICT_HEIGHT, read_strict_height
+from userdata import DEFAULT_STRICT_HEIGHT
 
 
 def flight_feet(f):
@@ -52,12 +55,57 @@ class RetrySegment(RuntimeError):
     """Release local controls and let the sweep replay from its planned transfer."""
 
 
+class NewFlightTarget(Exception):
+    """Return to generation when a live floor replaces the estimated pin."""
+
+    def __init__(self, frame):
+        self.frame = frame
+
+
+class ReplanFlight(Exception):
+    """A generated edge no longer describes the live flight."""
+
+    def __init__(self, frame, reason, *, resume_index=None):
+        super().__init__(reason)
+        self.frame = frame
+        self.resume_index = resume_index
+
+
+class ReplanLanding(ReplanFlight):
+    """The arrival candidate was reached but the live drop is still obstructed."""
+
+
+class ReplanStall(ReplanFlight):
+    def __init__(self, frame, reason, toward):
+        super().__init__(frame,reason)
+        self.toward = toward
+
+
+class SectionBlocked(RetrySegment):
+    """No checked continuation from this transfer. Try a different approach."""
+
+
 class DepartureBlocked(RetrySegment):
     """A confirmed departure failure must not send us back to the same pad."""
 
 
-class ChestFlightStalled(RuntimeError):
-    """No progress toward a saved chest waypoint after local steering."""
+class FlightStalled(RetrySegment):
+    """No progress on a checked flight after local steering and repair."""
+
+    def __init__(self, message, *, edge=None, departure=False):
+        super().__init__(message)
+        self.edge = edge
+        self.departure = departure
+
+
+ChestFlightStalled = FlightStalled
+
+
+class SurfaceBlocked(Exception):
+    """The optional shortcut stalled. Rejoin flight from this live frame."""
+
+    def __init__(self, frame):
+        self.frame = frame
 
 
 class OpenerFailed(RuntimeError):
@@ -102,12 +150,15 @@ MOUNT_HOLD_SECONDS = 3.0  # Allow an airborne jump or delayed transition to fini
 TRANSFER_MOUNT_DELAY = 0.85
 WALK_STALL = 0.75
 REJOIN_RADIUS = 3.0
+SPAWN_RADIUS = 3.0
+SPAWN_DROP_HEIGHT = 100.0
 JUMP_PRESS = 0.035
 JUMP_INTERVAL = 0.09
 OBSTACLE_LIMIT = 12.0
 MOUNT_RETRIES = 1
 DISMOUNT_RETRIES = 2
 DISMOUNT_ACK = 0.60  # After key-up. T itself takes about 0.1 s.
+WALK_DISMOUNT_SPEED = 2.0
 TAKEOFF_CLEARANCE = 6.0
 TRANSFER_LIFT = 3.0
 PLUNGE_DELAY = 0.85  # Seconds from T key-down, including the dismount acknowledgement.
@@ -134,6 +185,13 @@ def short_ground_leg(frame, targets):
 def transfer_needs_lift(frame, goal, route):
     from safe_route import departure_targets
 
+    if getattr(frame, "surface_nav", False) is True:
+        # Compare the local mesh from the actual transfer position before
+        # calling mount(). A default vertical pair is not a required climb.
+        if frame.mounted:
+            return False
+        if goal.y is not None and ground_route.eligible(XYZ(frame.x,frame.y,frame.z), goal, False):
+            return False
     if frame.mounted:
         return True
     targets = departure_targets(route, frame) if route else [goal]
@@ -252,6 +310,7 @@ def recorded_flight(f, goal, keys):
 # view at 32..61, and coasted for roughly another third of a second.
 PITCH_ON = 32.
 PITCH_LIMIT = 62.
+AUTO_FLIGHT_HOLD = 3.
 
 
 class FlightView:
@@ -261,6 +320,53 @@ class FlightView:
         self.sent = -math.inf
         self.seq = None
         self.feedback = background.CameraFeedback()
+        self.chest_guide = False
+        self.tracking = False
+        self.pending_yaw = None
+        self.sent_from = None
+
+    @staticmethod
+    def guide_yaw(f, a, b):
+        """Correct lateral error with a small turn, independent of the grade."""
+        run = a.flat(b)
+        if run < FOOT_RADIUS:
+            return None
+        ux, uz = (b.x-a.x)/run, (b.z-a.z)/run
+        # Positive is to the right of the directed edge. Intercept the
+        # centre line ahead of the feet, even when the vertex is very close.
+        side = (f.x-a.x)*uz - (f.z-a.z)*ux
+        ahead = (b.x-f.x)*ux + (b.z-f.z)*uz
+        if ahead <= 0 or abs(side) > 3.:
+            return None
+        correction = math.atan2(side, max(4., min(8., ahead)))
+        limit = math.radians(22)
+        return bearing(a,b) - max(-limit, min(limit, correction))
+
+    @staticmethod
+    def guide_pitch(f, a, b, pitch):
+        """Base pitch is the slope of the active, collision-checked edge."""
+        run = a.flat(b)
+        if run < FOOT_RADIUS:
+            return None
+        rise = b.y-a.y
+        angle = math.degrees(math.atan2(rise,run))
+        along = ((f.x-a.x)*(b.x-a.x)+(f.z-a.z)*(b.z-a.z))/(run*run)
+        error = a.y + rise*max(0.,min(1.,along))-f.y
+        left = run*(1.-along)
+        remaining = b.y-f.y
+        # Do not aim down at a passed crest, or up at a passed trough.
+        if abs(remaining) < .5 or (rise*remaining < 0 and abs(error) <= 2.):
+            return 0.
+        if rise*remaining > 0 and abs(angle) >= 30.:
+            trim = math.degrees(math.atan2(error, max(8.,min(22.,left))))
+            desired = angle + max(-6., min(6.,trim))
+            return math.copysign(min(67.,max(30.9,abs(desired))),angle)
+        if abs(angle) < 1. and abs(error) < 1.1:
+            return 0.
+        # Below 30 degrees W stays level. Repeatedly crossing the camera
+        # threshold interrupts the drive on some mounts. Keep a stable
+        # view of the slope and close the vertical error with Space/Ctrl.
+        return max(-24.,min(24.,angle))
 
     @staticmethod
     def pitch_target(f, a, b, pitch, *, preview=False):
@@ -300,50 +406,130 @@ class FlightView:
             while edge < len(points)-1 and points[edge-1].flat(points[edge]) < FOOT_RADIUS:
                 edge += 1
             a, b = points[edge-1:edge+1]
-            if a.flat(b) < FOOT_RADIUS or (edge == index and b.flat(f) < FOOT_RADIUS):
+            start, end = points[index-1:index+1]
+            vertical = (self.tracking and f.mounted and start.flat(end) < FOOT_RADIUS
+                        and abs(end.y-start.y) > max(.5,start.flat(end))
+                        and abs(end.y-f.y) > 1. and end.flat(f) <= FOOT_RADIUS)
+            if vertical:
+                # A vertical segment has no yaw. Use the exit heading or
+                # keep the current heading during the final descent.
+                yaw = bearing(a,b) if a.flat(b) >= FOOT_RADIUS else math.atan2(x,z)
+                target = math.copysign(PITCH_LIMIT,end.y-f.y)
+            elif a.flat(b) < FOOT_RADIUS or (not self.tracking and edge == index and b.flat(f) < FOOT_RADIUS):
                 return
-            if yaw is None or edge != index:
-                yaw = bearing(a, b)
-            if f.mounted:
-                target = self.pitch_target(f, a, b, pitch, preview=edge != index)
+            elif yaw is None or edge != index:
+                yaw = bearing(a,b)
+            if f.mounted and not vertical:
+                if self.chest_guide and edge == index:
+                    target = self.guide_pitch(f, a, b, pitch)
+                else:
+                    target = self.pitch_target(f, a, b, pitch, preview=edge != index)
         if yaw is None:
             return
         if not f.mounted and abs(pitch)>30:
             target = -10.
         turn = yaw_delta(f, yaw)
         dy = 0. if target is None else pitch-target
-        if abs(turn) <= 2.5:
+        if abs(turn) <= (1. if self.tracking else 2.5):
             turn = 0.
-        if abs(dy) <= 2.5 and not (target and abs(target) >= PITCH_ON and abs(pitch)<31):
+        # Follow shallow slopes too. Keep just the small jitter band so a
+        # gentle ascent followed by a descent still changes camera pitch.
+        if abs(dy) <= (1. if self.tracking else 2.5) and not (
+                target and abs(target) >= PITCH_ON and abs(pitch)<31):
             dy = 0.
         if not turn and not dy:
             return
-        if now-self.sent < .14 or f.seq == self.seq:
+        if now-self.sent < (.075 if self.tracking else .14) or f.seq == self.seq:
             return (0, 0)
-        # A single combined pan leaves held keys intact in the game. Correct
-        # residual angles from feedback instead of limiting turns per vertex.
+        # Send a single large turn. Chopping a U-turn into small drags
+        # changes the camera-relative WASD sector on every other frame.
         if now-self.sent > 1.2:
             self.feedback = background.CameraFeedback()
         self.sent, self.seq = now, f.seq
-        limit = 42. if f.mounted else 6.
-        dx = max(-limit, min(limit, (.62 if f.mounted else .25)*turn))
-        if at_rest and f.mounted:
-            dx = max(-92., min(92.,turn))
+        dx = turn * (.96 if abs(turn) >= 12. else .76)
         return round(dx/gain), round(max(-103., min(103.,dy))/.112)
 
     def pan(self, driver, log, f, now, points, index=1, *, yaw=None, gain=.1, at_rest=False):
         """Share the actual camera command and expected turn across navigation modes."""
         delta = self.aim(f, points, index, now, at_rest=at_rest, yaw=yaw, gain=gain)
-        if not delta or delta == (0, 0):
+        if not delta:
+            self.pending_yaw = None
+            return 0.
+        if delta == (0, 0):
+            # Hold the same heading through the delayed camera sample.
+            # Never issue another mouse command on an unadvanced frame.
+            if self.pending_yaw is not None and not f.locked and now-self.sent < .18:
+                if (f.seq != self.seq and self.sent_from is not None
+                        and abs(yaw_delta(f, self.sent_from)) < .6):
+                    # The boarding animation may ignore a large drag.
+                    # Choose WASD from the observed bearing in that case.
+                    self.pending_yaw = None
+                    return 0.
+                return math.radians(yaw_delta(f, self.pending_yaw))
             return 0.
         dx, dy = delta
-        if background.enabled and background.channel.pid and dx and self.feedback.recover(f, log):
+        check_yaw = dx and (not self.chest_guide or abs(dx*gain) >= 3.)
+        flying = self.chest_guide and f.mounted
+        if (background.enabled and background.channel.pid and (check_yaw or flying and abs(dy) >= 80)
+                and self.feedback.recover(f, log, flying=flying)):
+            self.pending_yaw = None
             return 0.
         if dy:
             driver.turn(dx, dy)
         else:
             driver.turn(dx)
-        return math.radians(dx*gain)
+        pan = math.radians(dx*gain) if self.feedback.misses == 0 else 0.
+        self.sent_from = math.atan2(f.forward[0], f.forward[2])
+        self.pending_yaw = self.sent_from+pan if pan else None
+        return pan
+
+
+@dataclass
+class FlightRoute:
+    """Replay state has only geometry and arrival tolerances, no query channel."""
+
+    path: Path
+    end: float
+    arrival: tuple | None
+
+    def retarget(self, frame, progress, point):
+        old = self.path
+        points = ground_route.destination(old.points,point)
+        moved_gate = len(points) > 2 and points[-2] != old.points[-2]
+        start = old.marks[-3 if moved_gate else -2]
+        if progress >= start:
+            keep_gate = moved_gate and progress < old.marks[-2] and point.flat(frame) > 3.
+            points = [XYZ(frame.x,frame.y,frame.z), *points[-2 if keep_gate else -1:]]
+            progress = 0.
+        self.path = Path(points,preserve=True,strict=True,strict_height=old.strict_height,
+                         vertices=points[1:-1])
+        self.end = self.path.length
+        return progress
+
+
+class FlightStillness:
+    """Measure actual foot displacement, including short gaps between corrections."""
+
+    def __init__(self):
+        self.anchor = self.previous = self.last_press = None
+
+    def observe(self, f, keys, *, pulsed=False):
+        stamp = f.motion_ms
+        moving = keys.intersection(MOVE_DIRECTIONS | {vk.VK_SPACE, vk.VK_CONTROL})
+        if moving:
+            self.last_press = stamp
+        if (stamp is None or f.in_battle is not False or not f.mounted
+                or not moving and (not pulsed or self.last_press is None
+                                   or not 0<=stamp-self.last_press<=500)):
+            self.anchor = self.previous = self.last_press = None
+            return 0.
+        previous = self.previous
+        self.previous = stamp
+        if (self.anchor is None or not 0 <= stamp-previous <= 500
+                or self.anchor.mount_entity != f.mount_entity or self.anchor.world != f.world
+                or math.dist((self.anchor.x,self.anchor.y,self.anchor.z),(f.x,f.y,f.z)) >= .5):
+            self.anchor = f
+        return (stamp-self.anchor.motion_ms)/1000.
 
 
 class FlightMotion:
@@ -359,6 +545,141 @@ class FlightMotion:
         self.slope_start = None
         self.last_correction = 0, -math.inf
         self.run_on = 0.
+        self.idle_hold = None
+        self.brake_drift = None
+        self.last_resume = None
+        self.drive_loss = 0
+        self.height_key = self.last_height_key = None
+        self.height_since = self.height_off = -math.inf
+        self.vertical_release = None
+
+    def trim_altitude(self, f, keys, a, b, now, *, column=False, docking=False):
+        """Limit vertical input independently of the held direction and camera."""
+        key = (vk.VK_SPACE if vk.VK_SPACE in keys else
+               vk.VK_CONTROL if vk.VK_CONTROL in keys else None)
+        if self.height_key is not None and key != self.height_key:
+            self.height_off = now
+            self.height_key = None
+        if key is None:
+            return
+        sign = 1 if key == vk.VK_SPACE else -1
+        run = a.flat(b)
+        vertical = column or not keys.intersection(MOVE_DIRECTIONS)
+        error = b.y-f.y
+        rate = 0.
+        if not vertical and not docking and run >= FOOT_RADIUS and b.flat(f) > 3.:
+            ux, uz = (b.x-a.x)/run, (b.z-a.z)/run
+            slope = (b.y-a.y)/run
+            along = min(run, max(0., (f.x-a.x)*ux+(f.z-a.z)*uz))
+            error = a.y+slope*along-f.y
+            rate = slope*max(0., self.vx*ux+self.vz*uz)
+        # Measure closure relative to the current slope. A key-up does not
+        # instantly cancel a climb, especially just before levelling out.
+        closing = sign*(self.vertical-rate) if self.step_start is not None else 0.
+        gap = sign*error
+        if vertical:
+            # A shaft is one continuous hold until the measured stopping
+            # distance reaches its exit. Never cycle it on a timer. Coast
+            # through the remaining distance without re-pressing on decay.
+            if self.vertical_release == b and self.step_start is not None and abs(self.vertical) <= .45:
+                self.vertical_release = None
+            coast = self.vertical_release == b
+            if closing > 1.2 and gap <= closing*(.08+min(.30, .028*closing)):
+                self.vertical_release = b
+                coast = True
+        else:
+            self.vertical_release = None
+            duration = .26 if gap > 2.5 else .16
+            wait = .32 if key == self.last_height_key else .72
+            if (self.step_start is not None and sign*rate>1.8 and gap>.7
+                    and b.flat(f)>7. and closing<1.5):
+                # At 10 m/s on a 20° ramp the guide climbs ~3.6 m/s,
+                # while W alone stays level. Shorten the gap between
+                # same-direction trims only while falling behind the grade.
+                duration = .38
+                if key==self.last_height_key:
+                    wait = .13
+            coast = (now-self.height_off < wait or gap <= max(.20, closing*.30)
+                     or self.height_key is not None and now-self.height_since >= duration)
+        if coast:
+            keys.discard(key)
+            if self.height_key is not None:
+                self.height_off = now
+                self.height_key = None
+            return
+        if self.height_key is None:
+            self.height_since = now
+            self.height_key = self.last_height_key = key
+
+    def resume_needed(self, f, held, desired, *, stalled=False):
+        """Detect a cancelled movement action while there is still forward speed."""
+        old = self.step_start
+        if (old is None or not held or desired != held
+                or not f.mounted or f.mount_entity != old.mount_entity or f.world != old.world
+                or f.motion_ms is None or old.motion_ms is None
+                or not 0 < f.motion_ms-old.motion_ms <= 260
+                or f.mount_speed is None or old.mount_speed is None
+                or f.in_battle is not False or f.swimming or f.walk_enabled is False
+                or f.top_page not in ("", "pageMainCity")):
+            self.drive_loss = 0
+            return False
+        # A ramp trades horizontal for vertical speed. A controller losing
+        # the held action instead decelerates on both axes over several ticks.
+        loss = old.mount_speed - f.mount_speed
+        dropping = (loss >= .65 and loss*1000 >= 7*(f.motion_ms-old.motion_ms)
+                    and math.hypot(f.mount_speed,self.vertical) < 8.1)
+        self.drive_loss = self.drive_loss+1 if dropping else 0
+        if not stalled and (not dropping or self.drive_loss < 2 and loss < 1.2):
+            return False
+        if self.last_resume and f.motion_ms-self.last_resume.motion_ms < (430 if stalled else 300):
+            return False
+        self.last_resume = f
+        self.drive_loss = 0
+        return True
+
+    def moving_after_brake(self, f, held):
+        """Check for sustained uncommanded travel after tapping the brake."""
+        old = self.step_start
+        if (held or old is None or f.in_battle is not False or f.swimming
+                or f.walk_enabled is False or f.mount_entity != old.mount_entity
+                or f.current != old.current or f.world != old.world
+                or f.motion_ms is None or old.motion_ms is None
+                or not 0 < f.motion_ms - old.motion_ms <= 260
+                or min(f.mount_speed or 0, old.mount_speed or 0) < 5
+                or f.mount_speed < old.mount_speed - .35 or not f.forward):
+            self.brake_drift = None
+            return False
+        dx, dz = f.x-old.x, f.z-old.z
+        fx, _, fz = f.forward
+        speed = math.hypot(dx, dz) * 1000 / (f.motion_ms-old.motion_ms)
+        along = dx*fx + dz*fz
+        if speed < 4 or abs(along) < .75 * math.hypot(dx, dz) * max(.25, math.hypot(fx, fz)):
+            self.brake_drift = None
+            return False
+        # A reversal starts a new observation window. One delayed frame
+        # or ordinary deceleration after key-up must never prompt a tap.
+        if self.brake_drift is None or self.brake_drift[0] != (along < 0):
+            self.brake_drift = along < 0, old.motion_ms, 0
+        reverse, start, samples = self.brake_drift
+        self.brake_drift = reverse, start, samples + 1
+        return samples + 1 >= 3 and f.motion_ms - start >= 400
+
+    def lost_movement(self, f, keys):
+        """Detect a held direction with no response across fresh game ticks."""
+        old = self.step_start
+        if (not keys or old is None or f.motion_ms is None or old.motion_ms is None
+                or not 0 < f.motion_ms - old.motion_ms <= 260
+                or f.in_battle is not False or f.swimming or f.walk_enabled is False
+                or (f.mount_speed or 0.) > .25 or self.horizontal > .25 or abs(self.vertical) > .25):
+            self.idle_hold = None
+            return False
+        if self.idle_hold is not None:
+            held, start = self.idle_hold
+            if (keys == held and start.mount_entity == f.mount_entity
+                    and math.dist((start.x,start.y,start.z),(f.x,f.y,f.z)) < .075):
+                return f.motion_ms - start.motion_ms >= 550
+        self.idle_hold = frozenset(keys), f
+        return False
 
     def slope(self, f, keys, a, b, closing, height, now):
         """Let camera-guided travel supply the grade, then correct measured drift."""
@@ -607,6 +928,23 @@ def toward(f, goal, pan=0.):
     return {ord(k) for k in DIRECTIONS[sector]}
 
 
+def exit_headings(f, goal):
+    """Reachable bearings without moving the camera inside a narrow pocket."""
+    if not f.mount_feet or not f.forward or math.hypot(f.forward[0], f.forward[2]) < .1:
+        return ()
+    start = XYZ(*f.mount_feet)
+    angle = math.atan2(f.forward[0], f.forward[2])
+    candidates = []
+    for i, direction in enumerate(DIRECTIONS):
+        if abs(f.forward[1]) >= .48 and ("W" in direction or "S" in direction):
+            continue
+        yaw = angle+i*math.pi/4
+        for run in (3.6, 5.6, 7.6, 9.4):
+            candidates.append(XYZ(start.x+math.sin(yaw)*run, start.y, start.z+math.cos(yaw)*run))
+    candidates.sort(key=lambda p: p.flat(start)+p.distance(goal))
+    return (start, *candidates, goal)
+
+
 def cruise_path(path, minimum, station=0, *, lowered=False):
     """Keep every climb and hold altitude until dismount. Preserve turn anchors."""
     tail = getattr(path, "references", path.points)[path.segment(station) + 1 :]
@@ -841,6 +1179,8 @@ class Travel:
 
     def at_combat_station(self, f, goal, path=None, s=0):
         """Only relax the final approach to a combat station, in the XZ plane."""
+        if self.spawn_pin:
+            return False
         radius = self.combat_radius
         if not self.transit or not radius or self.spot.dist(goal) > 0.1 or self.spot.dist(f) > radius:
             return False
@@ -857,9 +1197,10 @@ class Travel:
         # A mounted chest route must never fall through to the normal
         # destination dismount, even when replayed outside the collector.
         self.transit = transit or self.mounted_route
-        from userdata import precise_navigation
-        self.strict = precise_navigation()
-        self.strict_height = read_strict_height() if self.strict else DEFAULT_STRICT_HEIGHT
+        # Free travel has no fixed altitude profile. Sweep controllers
+        # opt into height tracking without changing takeoff and recovery.
+        self.strict = False
+        self.strict_height = DEFAULT_STRICT_HEIGHT
         self.departure = False
         self.live_start = False
         self.sweep_leg = False
@@ -877,18 +1218,25 @@ class Travel:
         self.battle_check = None
         self.leaving_combat = False
         self.walk_watch = WalkWatch()
+        self.walking_corridor = False
         self.d = driver
         self.spot = driver.spot
+        self.spawn_pin = self.ground_destination = None
+        self.launch_target = None
+        self.surface_route = None
+        self.route_test = False
+        self.dismount_position = None
         self.log = log
         self.held = set()
         self.dashes = []
+        self.last_boost = -math.inf
+        self.boost_armed = True
         self.walk_start = None
         self.forward_run = ForwardRun()
         self.used_forward = False
+        self.flight_w_since = None
         self.ride_seq = None
-        self.last_boost = -100.0
         self.direction_until = None
-        self.boost_armed = True
         self.recoveries = []
         self.yaw_gain = 0.1
         self.camera_retry_at = 0.0
@@ -901,9 +1249,22 @@ class Travel:
         self.keys()
         self.walk_watch = WalkWatch()
 
-    def check_walk(self, frame, now):
+    def walk_to_interaction(self, frame, target, aim):
+        """Short on-foot finish. Keep the same displacement watch as a route."""
+        if not frame.forward or math.hypot(frame.x-target.x, frame.z-target.z) <= .35:
+            self.keys()
+        elif aim.align_point(frame, target, self.d.turn, lambda *_: None):
+            self.keys({ord("W")})
+        else:
+            self.keys()
+        return self.check_walk(frame, time.monotonic())
+
+    def check_walk(self, frame, now, *, return_goal=None):
         if self.walk_watch.check(frame, now, bool(self.held & MOVE_DIRECTIONS)):
-            return self.jump_obstacle(frame, self.held & MOVE_DIRECTIONS)
+            direction = self.held & MOVE_DIRECTIONS
+            if return_goal is not None:
+                return self.jump_obstacle(frame, direction, return_goal=return_goal)
+            return self.jump_obstacle(frame, direction)
         return None
 
     def jump_obstacle(self, frame, direction, *, assisted=False, return_goal=None):
@@ -953,7 +1314,8 @@ class Travel:
                 return rescue(frame)
             return jump_past_obstacle(
                 frame, direction, tap, advance, self.log,
-                rescue if return_goal is None else None, return_goal=return_goal,
+                rescue if return_goal is None and not getattr(self, "pickup", None) else None,
+                return_goal=return_goal,
             )
         finally:
             self.keys()
@@ -963,6 +1325,8 @@ class Travel:
         keys = set(desired)
         if ord("W") in keys:
             self.used_forward = True
+        else:
+            self.flight_w_since = None
         direction = MOVE_DIRECTIONS.intersection(keys)
         if not direction:
             self.walk_start = None
@@ -1041,6 +1405,8 @@ class Travel:
             raise RetrySegment("移动中断，骑乘状态或视角不可用")
         if math.hypot(f.x - g.x, f.z - g.z) > 45:
             raise RuntimeError("角色位置突变，已停止")
+        if self.spawn_pin:
+            self.spawn_pin.update(g)
         if not self.transit and g.groups_ready and self.spot.object_id:
             pet = getattr(self.d, "pet", None)
             if alive(self.spot, g, pet) == 0:
@@ -1088,13 +1454,62 @@ class Travel:
             return self.departure_target(f) is not None
         return f.in_battle is True
 
+    def travel_clear(self, f):
+        """Carry the sweep's cleared-station decision into route generation."""
+        if f.in_battle is False:
+            return True
+        if (f.in_battle is not True or not self.departing or self.mounted_route
+                or not vars(self.d).get("departure_battle")):
+            return False
+        return not self.d.departure_battle.needs_check(f)
+
     @staticmethod
-    def ready_to_mount(f):
+    def ready_to_mount(f, *, preparing=False):
         hero = next((h for h in f.team if h.entity == f.current), None)
         return (f.mode == "play" and f.top_page in ("", "pageMainCity")
+                and f.mount == 0 and (f.mount_permission == "ready"
+                                      or preparing and f.mount_permission == "idle")
                 and f.grounded is True and f.mount_controls is True
                 and f.walk_enabled is not False and not f.swimming
                 and (not hero or (hero.hp > 0 and not hero.switching)))
+
+    def can_walk_to_launch(self, f):
+        return (f.mode == "play" and f.mount == 0 and f.surface_nav and f.foot_sweep
+                and f.mount_permission in ("idle", "space", "ready") and f.grounded is True
+                and f.walk_enabled is True and not f.swimming
+                and self.travel_clear(f)
+                and f.top_page in ("", "pageMainCity"))
+
+    def walk_clear_of_mount_obstacle(self, f, failed):
+        """Find a reachable launch column without returning to a rejected spot."""
+        here = XYZ(f.x, f.y, f.z)
+        goal = self.launch_target or self.spot
+        forward = math.atan2(goal.x-f.x, goal.z-f.z)
+        candidates = [here]
+        for radius in (3.25, 5.5, 8.0):
+            for angle in (0, 45, -45, 90, -90, 135, -135, 180):
+                a = forward + math.radians(angle)
+                p = XYZ(here.x+radius*math.sin(a), here.y, here.z+radius*math.cos(a))
+                if all(p.flat(old) >= 2.5 for old in failed):
+                    candidates.append(p)
+        try:
+            f, (_, mesh) = self.passage_query(f, candidates, "BOARD")
+        except airpath.QueryError as exc:
+            if exc.code == "moved":
+                return self.next(f), False
+            raise MountUnavailable(f"附近没有确认可步行到达的开阔起飞点（{exc.code}）") from exc
+        if not self.can_walk_to_launch(f) or here.flat(f) > .35:
+            return f, False
+        path = Path(mesh, preserve=True, strict=True)
+        if len(path.points) < 2:
+            raise MountUnavailable("未找到可步行到达的开阔起飞点")
+        self.log(f"步行到空旷起飞点 · {path.length:.1f} m · 已检查地面、净空和起飞空间")
+        try:
+            f = self.walk_corridor(f, path, 0, len(path.points)-1,
+                                   require_floor=True, optional=True, boarding=True)
+            return f, path.end.flat(f) <= .65 and abs(f.y-path.end.y) <= .8
+        except SurfaceBlocked as stopped:
+            return stopped.frame, False
 
     def mount(self, f):
         if f.mount != 0 or self.combat_blocks_mount(f):
@@ -1104,42 +1519,117 @@ class Travel:
         self.keys()
         self.d.release_inputs()
         ready_at = vars(self.d).pop("mount_ready_at", 0)
-        if ready_at:
+        if ready_at and f.motion_ms is None:
             remaining = ready_at - time.monotonic()
             if remaining > 0:
                 self.log(f"传送后等待起飞操作恢复 · {remaining:.2f} 秒")
                 self.d.pause(remaining)
         taps = 2 if getattr(self.d, "mount_mode", "hold") == "repeat" else 0
         deadline = time.monotonic() + 10
-        waiting = False
+        waiting = None
+        failed = []
+        must_move = aligned = False
         try:
             while True:
                 f = self.next(f)
                 if f.mount != 0 or self.combat_blocks_mount(f):
                     return require_flight(f)
                 if time.monotonic() >= deadline:
+                    if must_move or f.mount_permission != "ready":
+                        raise MountUnavailable("未能确认安全起飞位置或上骑许可，已停止召唤")
                     raise RetrySegment("起飞超时，角色未落地、无法行动或操作持续被中断")
-                if not self.ready_to_mount(f):
-                    if not waiting:
-                        self.log("等待角色落地并恢复移动和跳跃操作")
-                        waiting = True
+                if f.mount_permission == waiting == "space" and f.grounded is True:
+                    must_move = True
+                if must_move and self.can_walk_to_launch(f) and not self.walking_corridor:
+                    if len(failed) >= 2:
+                        raise MountUnavailable("两次更换起飞位置仍受阻，停止重复召唤")
+                    failed.append(XYZ(f.x, f.y, f.z))
+                    f, reached = self.walk_clear_of_mount_obstacle(f, failed)
+                    if f.mount != 0 or self.combat_blocks_mount(f):
+                        return require_flight(f)
+                    must_move = not reached or any(p.flat(f) < 1.5 for p in failed)
+                    aligned = False
+                    waiting = None
+                    deadline += 4
                     continue
-                waiting = False
+                if must_move or not self.ready_to_mount(f, preparing=True):
+                    if waiting != f.mount_permission:
+                        waiting = f.mount_permission
+                        self.log({
+                            "cooldown": "等待游戏内坐骑冷却结束",
+                            "transition": "等待下坐骑动作结束",
+                            "space": "当前上骑位置有碰撞，复核周围地面",
+                            "ready": "等待角色落地并恢复移动和跳跃操作",
+                            "": "等待游戏返回上坐骑许可",
+                        }.get(waiting, "等待游戏允许上坐骑"))
+                    continue
+                waiting = None
+                if f.surface_nav and f.foot_sweep and not aligned and not f.locked:
+                    aligned = True
+                    target = self.launch_target or self.spot
+                    if target is not None and isinstance(target.x, (int, float)):
+                        # The boarding animation can lock the camera. Turn
+                        # while on foot and recheck permission on a new frame.
+                        g = self.align_route(f, target, attempts=5)
+                        self.yaw_gain = .1
+                        if g is not f:
+                            f = g
+                            continue
+                # On readers with live controls, align and validate while the
+                # transfer guard elapses. Never issue Space before it expires.
+                if ready_at and f.motion_ms is not None and time.monotonic() < ready_at:
+                    continue
                 self.ride_seq = f.seq
-                f, interrupted = self.summon(f, taps)
+                f, interrupted = self.summon_when_allowed(f, taps)
+                if f.mount != 0 or self.combat_blocks_mount(f):
+                    return f
+                if not interrupted and ready_at and f.grounded is True:
+                    previous = vars(self.d).get("transfer_mount_delay", TRANSFER_MOUNT_DELAY)
+                    self.d.transfer_mount_delay = min(1.5, previous + 0.35)
+                if f.surface_nav and f.foot_sweep:
+                    self.keys()
+                    # A delayed mount can still complete while we wait for
+                    # ground. Never start another Space sequence at this spot.
+                    must_move = True
+                    self.log("空格未确认上骑 · 等待落地，步行换到开阔处再试")
+                    for _ in range(2):
+                        f = self.next(f)
+                        if f.mount != 0 or self.combat_blocks_mount(f):
+                            return require_flight(f)
+                    continue
                 if not interrupted:
-                    if ready_at and f.mount == 0 and f.grounded is True and not self.combat_blocks_mount(f):
-                        previous = vars(self.d).get("transfer_mount_delay", TRANSFER_MOUNT_DELAY)
-                        self.d.transfer_mount_delay = min(1.5, previous + 0.35)
                     return f
                 self.keys()
                 self.log("起飞被中断，重新确认落地和行动状态")
         finally:
             self.keys()
 
+    def summon_when_allowed(self, f, taps):
+        # Older readers already include permission with every pose.
+        if f.mount_permission == "ready" and not f.mount_request:
+            return self.summon(f, taps)
+        if f.motion_ms is None or not f.current:
+            raise MountUnavailable("缺少角色或动作时间，未请求上骑")
+        with route_preview.mount_check(f) as token:
+            until = time.monotonic() + 1.5
+            while time.monotonic() < until:
+                f = self.next(f)
+                if f.mount != 0 or self.combat_blocks_mount(f):
+                    return f, False
+                if f.mount_request != token:
+                    continue
+                if f.mount_permission == "space":
+                    self.log("上骑位置有碰撞，未按空格")
+                    return f, True
+                if not self.ready_to_mount(f):
+                    raise MountUnavailable("游戏暂不允许上骑，已停止本次召唤")
+                return self.summon(f, taps)
+        raise MountUnavailable("未收到本次上骑许可，未按空格")
+
     def summon(self, f, taps):
         """Return the latest frame and whether the input sequence was interrupted."""
         initial = self.d.interrupted, self.defenses
+        permission = f.mount_request
 
         def interrupted():
             return (initial != (self.d.interrupted, self.defenses)
@@ -1152,9 +1642,21 @@ class Travel:
             self.hold(vk.VK_SPACE, 0.06)
             self.d.pause(JUMP_INTERVAL)
             f = self.next(f)
+            # A single blocked sample can occur during a jump. Wait for
+            # clearance with Space up, never tap again after landing.
+            if f.surface_nav and f.mount_permission == "space" and f.grounded is False:
+                for _ in range(2):
+                    if f.mount != 0 or self.combat_blocks_mount(f) or interrupted():
+                        break
+                    f = self.next(f)
+                    if f.mount_permission != "space" or f.grounded is not False:
+                        break
+                if f.mount == 0 and f.grounded is not False:
+                    return f, True
             if f.mount != 0 or self.combat_blocks_mount(f):
                 return require_flight(f), False
-            if interrupted() or (f.grounded is True and not self.ready_to_mount(f)):
+            if (interrupted() or f.mount_permission != "ready" or f.mount_request != permission
+                    or (f.grounded is True and not self.ready_to_mount(f))):
                 return f, True
         self.log(f"长按空格召唤坐骑 · {MOUNT_GROUND_CHECK:g} 秒后复核是否仍在地面")
         self.keys({vk.VK_SPACE})
@@ -1174,7 +1676,7 @@ class Travel:
             elapsed = time.monotonic() - start
             if (elapsed >= MOUNT_GROUND_CHECK and f.seq != press_seq
                     and f.mount == 0 and f.grounded is True):
-                self.log(f"长按空格 {elapsed:.2f} 秒仍在地面，松键原地复核")
+                self.log(f"长按空格 {elapsed:.2f} 秒仍在地面，松键复核")
                 return f, False
             if elapsed >= MOUNT_HOLD_SECONDS:
                 self.log(f"召唤等待 {elapsed:.2f} 秒未确认，松键复核骑乘状态")
@@ -1601,10 +2103,21 @@ class Travel:
                     return f
         raise MountUnavailable("原地重试后仍无法召唤坐骑")
 
-    def cancel_auto_flight(self, motion):
+    def cancel_auto_flight(self, motion=None):
+        """Send one fresh W down/up after releasing the long hold."""
+        held = ord("W") in self.held
         self.keys()
-        self.log(f"松键后仍前飞 {motion.horizontal:.1f} m/s · 轻点 W 取消自动飞行")
+        self.flight_w_since = None
+        if motion is not None:
+            motion.run_on = motion.free_flight = 0.
+            self.log(f"松键后仍前飞 {motion.horizontal:.1f} m/s · 轻点 W 取消自动飞行")
+        else:
+            self.log("结束长按前进 · 单击 W 取消自动飞行")
         self.used_forward = False
+        if held and not background.enabled:
+            # Foreground key-up has no acknowledgement. Let the game
+            # observe it before sending the cancelling press.
+            self.d.pause(.04)
         self.d.key(ord("W"))
 
     def stop_at_destination(self, f):
@@ -1618,7 +2131,7 @@ class Travel:
 
     def report(self, f, recorded=False):
         self.stop_at_destination(f)
-        # A scan can count nearby individuals, but must never change the destination.
+        # The live pin has already been resolved during the approach.
         # On a sweep the caller already checks the group's live mask before T.
         for _ in range(0 if self.transit else 5):
             if f.scanned:
@@ -1635,8 +2148,16 @@ class Travel:
             source = "现场" if sources == {"L"} else "刷新记录"
             observed = f"{source}显示本站存活 {count} 只"
         dist = self.spot.dist(f)
-        label = "用户路径终点" if recorded else self.spot.title
+        label = f"{self.spot.title}路径终点" if recorded else self.spot.title
         self.log(f"已到达{label}  ·  距目标点 {dist:.1f} m  ·  {observed}")
+
+    def launch_direction(self, f, target, now):
+        # Repeated tiny turns postpone the background Shift safety check.
+        # Keep a stable camera-relative direction on a short aligned run.
+        if (f.forward and target.flat(f) <= 10
+                and abs(math.remainder(heading(f, target), math.pi/4)) <= math.radians(9)):
+            return toward(f, target)
+        return self.direction(f, target, now)
 
     def sprint(self, f, keys, dist, now, *, brake=7):
         # Ground Shift starts a dash. Avoid consuming charges near a target.
@@ -1724,6 +2245,8 @@ class Travel:
         return self.follow_leg(f, target, route)
 
     def inherit_flight(self, f, route):
+        if f.surface_nav and not f.mounted and route:
+            self.launch_target = ground_route.launch_target(route.points)
         previous = vars(self.d).pop("_crossing_flight", None)
         if previous is None:
             return
@@ -1733,7 +2256,7 @@ class Travel:
             return
         self.held, previous.held = previous.held, set()
         self.used_forward, previous.used_forward = previous.used_forward, False
-        self.last_boost, self.boost_armed = previous.last_boost, previous.boost_armed
+        self.flight_w_since, previous.flight_w_since = previous.flight_w_since, None
         self.rejoin_route, self.live_start = False, True
         self.joining_air = True
 
@@ -1742,15 +2265,19 @@ class Travel:
         if (not self.auto_terrain or not self.transit or not f.mounted
                 or f.in_battle is not False or self.spot is None):
             return False
+        if self.spawn_pin and (not self.spawn_pin.confirmed or self.route_test):
+            return False
         inactive = self.scan_station and self.scan_station(f)
         through = self.pass_through and self.next_station is not None
         if not through and not inactive:
             return False
-        if path.end.flat(f) > (7.5 if inactive else 3.0):
+        at = flight_feet(f) if getattr(f,"foot_sweep",False) else f
+        if path.end.flat(at) > (7.5 if inactive else 3.0):
             return False
         if any(p.flat(path.end) > 6.1 for p in path.points[path.segment(s)+1:]):
             return False
-        if abs(path.end.y - f.y) > (12 if inactive else 4):
+        height = min(3.,path.strict_height) if getattr(at,"tracking_feet",False) else 4.
+        if abs(path.end.y - at.y) > (12 if inactive else height):
             return False
         self.flown_past = True
         reason = "现场未见对应实体，保留未清理状态" if inactive else "仅途经"
@@ -1778,15 +2305,16 @@ class Travel:
             if vars(self.d).get("_crossing_flight") is not self:
                 self.keys()
 
-    def dismount(self, *, capture=False, for_combat=False, plunge=False, only_if=None, walk_in=False):
+    def dismount(self, *, capture=False, for_combat=False, plunge=False, only_if=None, walk_in=False,
+                 arrival=None):
         self.keys()
-        if not self.transit and not plunge:
+        if not self.transit and not plunge and arrival is None:
             self.d.pause(0.3)
 
         def known(a):
             return a.mode == "play" and a.mount >= 0 and (not for_combat or a.in_battle is not None)
 
-        current = self.d.wait(known, 1, "无法确认骑乘状态")
+        current = arrival if arrival is not None else self.d.wait(known, 1, "无法确认骑乘状态")
 
         def on_foot(a):
             nonlocal last_seq
@@ -1796,7 +2324,7 @@ class Travel:
         for attempt in range(DISMOUNT_RETRIES + 1):
             if not current.mounted or (only_if and not only_if(current)):
                 return current
-            if self.transit and not (capture or for_combat or plunge or walk_in):
+            if self.transit and not (capture or for_combat or plunge or walk_in or arrival is not None):
                 if not site_count(self.spot, current):
                     return current
                 if self.confirm_spawn and not self.confirm_spawn(self.d, self.spot, current):
@@ -1826,11 +2354,122 @@ class Travel:
                 self.d.pause(delay)
         return off
 
-    def land_for_walk(self, f, foot):
+    def over_spawn(self, raw):
+        """An airborne Kibo arrival is independent of the remaining knots."""
+        p = self.ground_destination
+        if (p is None or self.mounted_route or not raw.mounted or not raw.mount_feet
+                or raw.world != self.spot.world or raw.swimming or raw.mode != "play"):
+            return False
+        at = flight_feet(raw)
+        # A small uphill slope is still a local landing. A cave underneath
+        # the target is not an aerial arrival at the surface above it.
+        pin = self.spawn_pin
+        return bool(p.flat(at) <= SPAWN_RADIUS and -3. <= at.y-p.y <= SPAWN_DROP_HEIGHT
+                    and pin and pin.token and raw.drop_clear == pin.token and raw.support
+                    and raw.support[0] == pin.token and p.distance(XYZ(*raw.support[1:])) <= .1)
+
+    def reach_spawn(self, raw):
+        if not self.over_spawn(raw):
+            return None
+        if self.pass_through and not self.route_test:
+            self.flown_past = True
+            if self.next_station is not None and self.held & MOVE_DIRECTIONS:
+                # Transfer both W and its original timestamp to the next
+                # leg. A bare key-up here can leave auto-flight latched.
+                self.keys(self.held & MOVE_DIRECTIONS)
+                self.d._crossing_flight = self
+            elif self.held:
+                self.replay_speed(raw,set(),0.,time.monotonic())
+            self.log("经过已跳过的奇波点位 · 保持骑乘")
+            return raw
+        self.replay_speed(raw,set(),0.,time.monotonic())
+        if self.keep_for_capture or getattr(self.d, "capture_only", False) is True:
+            # The full live group, including filtered siblings, is checked
+            # by prepare_station_capture after the approach. A radius match
+            # must never spend T before that decision.
+            self.log("已到达奇波点位上方 · 保留骑乘，等待核对全站捕捉目标")
+            return raw
+        self.used_forward = False
+        if not self.route_test and self.transit:
+            # Ignore empty stations without spending a dismount or a fight.
+            if site_count(self.spot,raw) == 0:
+                return raw
+            if self.confirm_spawn and not self.confirm_spawn(self.d,self.spot,raw):
+                return raw
+        at = self.dismount_position = XYZ(*raw.mount_feet)
+        dest = self.ground_destination
+        self.log(f"进入奇波点位上方 · 水平 {at.flat(dest):.2f} m · 高差 {at.y-dest.y:+.2f} m")
+        off = self.dismount(arrival=raw,only_if=self.over_spawn)
+        if off.mounted:
+            self.dismount_position = None
+            return None
+        # OnMount and even grounded may change before the downward movement
+        # starts. Do not route the next walk from the old attachment point.
+        anchor = off
+        def settled(v):
+            nonlocal anchor
+            if v.mode != "play" or v.world != raw.world or v.mount != 0:
+                return False
+            if v.swimming is True:
+                return True
+            if v.grounded is not True or abs(v.y-anchor.y) > .10 or anchor.grounded is not True:
+                anchor = v
+                return False
+            if v.motion_ms is None or anchor.motion_ms is None:
+                return v.seq-anchor.seq >= 3
+            return v.motion_ms-anchor.motion_ms >= 200
+
+        landed = self.d.wait(
+            settled,
+            timeout=18, after=off.seq, msg="奇波点位下骑后未确认落地",
+        )
+        if (landed.in_battle is False and not landed.swimming and landed.grounded
+                and landed.surface_nav and 3. < dest.flat(landed) <= 9.
+                and abs(dest.y-landed.y) < 2.8):
+            # A coast after T can move the feet out of the arrival circle.
+            # Close just this distance on verified ground, never remount.
+            for kind in ("GLIDE","WALKTO"):
+                here = XYZ(landed.x,landed.y,landed.z)
+                if (dest.flat(here) <= SPAWN_RADIUS or not landed.grounded or landed.swimming
+                        or landed.mounted or landed.in_battle is not False):
+                    break
+                try:
+                    landed, (_, mesh) = self.passage_query(landed,(here,dest),kind)
+                except airpath.QueryError as exc:
+                    if exc.code not in ("floor","blocked","changed"):
+                        raise
+                    continue
+                if landed.grounded is not True or landed.swimming or landed.mounted:
+                    break
+                self.log(f"落地后距奇波 {dest.flat(landed):.2f} m · 沿已验通地面步行接近")
+                try:
+                    return self.walk_surface(landed,mesh,allow_detour=kind=="GLIDE")
+                except SurfaceBlocked as exc:
+                    landed = self.next(exc.frame)
+            if (dest.flat(landed)>SPAWN_RADIUS and not landed.in_battle
+                    and not landed.swimming and not landed.mounted):
+                self.log(f"落地后尚距奇波 {dest.flat(landed):.2f} m，未确认进入到站范围")
+        return landed
+
+    def land_for_walk(self, f, foot, *, require_floor=False):
         """Exit the mount over the saved landing before following a narrow floor."""
         self.keys()
         self.log("已到下骑点，落地后沿生成的地面路线接近")
-        landed = self.dismount(walk_in=True)
+        if (self.mounted_route or f.foot_sweep) and f.mount_feet:
+            # The last glide or a delayed T acknowledgement can carry the
+            # rider past the entrance. Recheck before each toggle, too.
+            start = XYZ(*f.mount_feet)
+            def still_safe(v):
+                return (v.world == f.world and v.current == f.current and v.mount_entity == f.mount_entity
+                        and v.in_battle is False and not v.swimming and v.mount_feet is not None
+                        and start.distance(flight_feet(v)) <= 1 and (v.mount_speed or 0) < WALK_DISMOUNT_SPEED
+                        and (not require_floor or v.mount_floor is True))
+
+            landed = self.dismount(walk_in=True, only_if=still_safe)
+            if landed.mounted:
+                raise RetrySegment("下骑前位置或贴地状态已改变，取消下骑")
+        else:
+            landed = self.dismount(walk_in=True)
         if landed.grounded is not True or landed.mount != 0:
             landed = self.d.wait(
                 lambda v: v.mode == "play" and v.mount == 0 and v.grounded is True,
@@ -1917,34 +2556,160 @@ class Travel:
         if (path.points[0].flat(f) > 10 or abs(f.y - path.points[0].y) > 4) and (
                 path.forward_contact(f, 0, stop_at=foot, include_current=True) is None):
             raise RetrySegment("当前位置偏离地面出口")
-        self.walk_watch = WalkWatch()
+        f = self.walk_corridor(f, path, 0, foot, launch=True)
+        return self.restore_ride(f, initial=True)
+
+    def walk_surface(self, f, mesh, *, allow_detour=True):
+        """Try one proven side approach if a live actor blocks a short walk."""
+        def follow(frame, points):
+            walk = Path(points,preserve=True,strict=True,vertices=points[1:-1])
+            return self.walk_corridor(frame,walk,0,len(walk.points)-1,require_floor=True,optional=True)
+
         try:
-            for i in range(1, foot + 1):
+            return follow(f,mesh)
+        except SurfaceBlocked as stopped:
+            pin = self.ground_destination
+            if not (allow_detour and self.spawn_pin and self.spawn_pin.confirmed and pin):
+                raise
+            f = self.next(stopped.frame)
+        # A dash at the end of combat can carry us several metres away from
+        # the mesh start. Reacquire the floor before selecting a detour.
+        pushed = pin.flat(f) > pin.flat(mesh[0]) + .85
+        if pushed:
+            for _ in range(8):
+                if (f.swimming or f.mount != 0 or not self.travel_clear(f)
+                        or f.grounded is True and f.walk_enabled is not False):
+                    break
+                f = self.next(f)
+        if (f.grounded is not True or f.swimming or f.mount != 0 or not self.travel_clear(f)
+                or f.walk_enabled is False or not f.surface_nav):
+            raise SurfaceBlocked(f)
+        if pin.flat(f)<=SPAWN_RADIUS and abs(pin.y-f.y)<=2.8:
+            return f
+        here = XYZ(f.x,f.y,f.z)
+        attempts = [(here,via,pin) for via in ground_route.walk_shoulders(f,pin)]
+        if pushed and ground_route.eligible(here,pin,False):
+            attempts.insert(0,(here,pin))
+        for points in attempts:
+            try:
+                f, (_, line) = self.passage_query(f,points,"WALKTO")
+            except airpath.QueryError as exc:
+                if exc.code not in ("floor","blocked","changed","moved"):
+                    raise
+                continue
+            if (f.grounded is not True or f.swimming or f.mount!=0 or not self.travel_clear(f)
+                    or f.walk_enabled is False
+                    or here.distance(f)>.45 or not self.spawn_pin.confirmed):
+                break
+            if len(points)==2:
+                self.log(f"角色偏离步行起点 · 从当前地面重算至原刷新点 {here.flat(pin):.1f} m")
+            else:
+                self.log(f"步行前方受阻 · 侧向绕行 {here.flat(points[1]):.1f} m，接近原刷新点")
+            return follow(f,line)
+        raise SurfaceBlocked(f)
+
+    def walk_corridor(self, f, path, start, end, *, require_floor=False, optional=False, boarding=False,
+                      launch=False):
+        """Walk only the specified floor vertices, keeping the full route cursor."""
+        self.walk_watch = WalkWatch()
+        self.walking_corridor = True
+        entry = optional
+        try:
+            for i in range(start + 1, end + 1):
                 target = path.points[i]
-                if path.forward_contact(f, path.marks[i-1], stop_at=foot) is not None:
+                if path.forward_contact(f, path.marks[i-1], stop_at=end) is not None:
                     continue
-                if i < foot and terrain_routes.ground_jump(*path.points[i-1:i+2]):
+                if not optional and i < end and terrain_routes.ground_jump(*path.points[i-1:i+2]):
                     f = self.cross_step(f, path.points[i-1], path.points[i+1])
                     continue
+                if optional:
+                    if self.navigation is not None:
+                        self.navigation.advance(path, path.marks[i-1])
                 best, progress = math.inf, time.monotonic()
+                retries = 0
                 while True:
                     now = time.monotonic()
+                    if require_floor and (f.grounded is not True or f.swimming):
+                        if optional and not f.swimming:
+                            raise SurfaceBlocked(f)
+                        raise ChestFlightStalled("窄段步行时离开地面，已停止移动", edge=(path.points[i-1], target))
                     distance = target.flat(f)
-                    if distance <= 1.1 and abs(f.y - target.y) <= 2.8:
+                    if boarding and not self.can_walk_to_launch(f):
+                        return f
+                    radius = .6 if boarding else 1.1
+                    ground_pin = optional and self.spawn_pin and not boarding and self.ground_destination
+                    if ground_pin:
+                        # A near-side approach is already offset from the
+                        # pin. Never apply the arrival radius twice.
+                        if (self.ground_destination.flat(f) <= SPAWN_RADIUS
+                                and abs(f.y-self.ground_destination.y) <= 2.8):
+                            if self.navigation is not None:
+                                self.navigation.advance(path,path.marks[end])
+                            return f
+                        if i == end:
+                            radius = min(.48, max(0., SPAWN_RADIUS - target.flat(ground_pin)))
+                    if distance <= radius and abs(f.y - target.y) <= 2.8:
                         if self.navigation is not None:
                             self.navigation.advance(path, path.marks[i])
                         break
-                    if distance < best - 0.25:
-                        best, progress = distance, now
+                    if entry:
+                        # The first few NavMesh vertices can already be in
+                        # reach. Align once, to the first real movement only.
+                        entry = False
+                        if distance > 1.1 and not f.locked:
+                            f = self.align_route(f,target,yaw=math.atan2(target.x-f.x,target.z-f.z),attempts=3)
+                            progress = time.monotonic()
+                            continue
+                    if distance < best - (.12 if ground_pin else .25):
+                        # Count consecutive misses. Separate losses of input
+                        # can happen on the same straight stretch of floor.
+                        best, progress, retries = distance, now, 0
+                    if optional and (f.mounted or now-progress >= WALK_STALL
+                            or (not ground_pin and self.walk_watch.check(f, now, bool(self.held & MOVE_DIRECTIONS)))):
+                        raise SurfaceBlocked(f)
                     if f.mounted or now - progress > 3.5:
-                        raise RetrySegment("未能沿地面路线走到起飞点")
-                    if path.forward_contact(f, path.marks[i-1], stop_at=foot) is not None:
+                        if self.mounted_route:
+                            raise ChestFlightStalled(
+                                f"未能通过宝箱地面通道 · 顶点 {i}/{end} · 水平 {distance:.1f} m"
+                                f" · 位置 {terrain_routes.position(f)} · 已重新输入 {retries} 次",
+                                edge=(path.points[i-1], target))
+                        raise RetrySegment("未能通过已生成的地面通道")
+                    if path.forward_contact(f, path.marks[i-1], stop_at=end) is not None:
                         break
-                    self.sprint(f, self.direction(f, target), distance, now, brake=3)
+                    # A direction held through landing can be ignored on
+                    # either side of a chest corridor, including a launch.
+                    if (self.mounted_route and not optional and retries < 2
+                            and now - progress >= (retries + 1) * WALK_STALL
+                            and f.mount == 0 and f.grounded is True and not f.swimming
+                            and f.in_battle is False and self.held & MOVE_DIRECTIONS):
+                        retries += 1
+                        self.log(f"宝箱步行停滞 · 顶点 {i}/{end} · 位置 {terrain_routes.position(f)}"
+                                 f" · 松键后重新输入 {retries}/2")
+                        self.reset_chest_input(f, (path.points[i-1], target), departure=False)
+                        f = self.next(f)
+                        continue
+                    if optional or launch:
+                        # A NavMesh may emit a vertex every 80 cm. Measure
+                        # straight distance across them, never across a turn.
+                        a = path.points[i-1]
+                        station = path.marks[i-1] + project(a,target,f)*a.distance(target)
+                        runway = min(path.straight(station), path.marks[end]-station)
+                        if self.spawn_pin and not (boarding or launch):
+                            runway = min(runway, max(0., path.points[end].flat(f)-SPAWN_RADIUS))
+                        if boarding or launch:
+                            direction = self.launch_direction(f, target, now)
+                            self.sprint(f, direction, runway, now, brake=3.5)
+                        else:
+                            self.sprint(f, self.direction(f, target, now), runway, now, brake=4.)
+                    elif self.mounted_route:
+                        self.sprint(f, self.direction(f, target, now), distance, now)
+                    else:
+                        self.sprint(f, self.direction(f, target), distance, now, brake=3)
                     f = self.next(f)
+            return f
         finally:
+            self.walking_corridor = False
             self.keys()
-        return self.restore_ride(f, initial=True)
 
     def vertical_climb(self, f, top):
         """Hold only space until level. Yield to the usual recovery if blocked."""
@@ -2103,9 +2868,19 @@ class Travel:
                     station = path.nearest_flat(position, minimum)
                     goal = path.at(station)
                     best, progress = goal.flat(position), now
+                    retries = 0
                     ride_watch = MotionWatch()
+                    join_motion = FlightMotion()
+                    braking = False
                     deadline = now + max(10, best / 2 + 5)
                     self.log(f"接回路线 · 沿线 {station:.1f} m · 水平距离 {best:.1f} m")
+                elif measured and f.mounted and path.strict:
+                    # Coasting after a pickup can move the rider along the
+                    # exit while correcting sideways. Aim at the current
+                    # projection on the same checked edge, not a stale point
+                    # behind us. Keep the original stall timer and retries.
+                    station = path.nearest_flat(position, minimum)
+                    goal = path.at(station)
                 distance = goal.flat(position)
                 radius = (.30 if path.near_hover(goal) else FOOT_RADIUS) if measured else REJOIN_RADIUS
                 if distance <= radius:
@@ -2138,17 +2913,45 @@ class Travel:
                 if any(crosses(position, horizontal, zone) for zone in self.zones):
                     raise RetrySegment("接回路线会进入 BOSS 范围")
                 if distance < best - 0.45:
-                    best, progress = distance, now
-                direction = self.direction(position, horizontal, now)
+                    best, progress, retries = distance, now, 0
+                if (measured and f.mounted and retries < 2 and now - progress >= (retries + 1) * 1.25
+                        and f.in_battle is False and not f.swimming and now - progress < 12):
+                    retries += 1
+                    self.log(f"宝箱接线停滞 · 差 {distance:.1f} 米 · 松键后重新输入 {retries}/2")
+                    self.reset_chest_input(f, None, departure=False)
+                    f = self.next(f)
+                    continue
+                # A short lateral correction after a pickup has no runway
+                # for a camera turn. Steering while accelerating around the
+                # same pin can keep the mount in a permanent circle.
+                short_join = measured and f.mounted and distance <= 4.5
+                if not f.mounted:
+                    direction = self.launch_direction(position, horizontal, now)
+                else:
+                    direction = toward(position, horizontal) if short_join else self.direction(position, horizontal, now)
                 if f.mounted:
                     # A chest can be opened while riding. Keep the mount and
                     # regain the line horizontally before following its bends.
                     if measured:
                         if now - progress >= 12:
                             self.keys()
-                            raise ChestFlightStalled("持续 12 秒未接近原路线")
+                            raise ChestFlightStalled(
+                                f"持续 12 秒未接近原路线 · 位置 {terrain_routes.position(position)}"
+                                f" · 水平差 {distance:.1f} 米 · 高差 {goal.y-position.y:+.2f} 米")
+                        join_motion.observe(position, now, released=not self.held)
+                        speed = max(join_motion.horizontal, min(join_motion.horizontal + 2, f.mount_speed or 0.))
+                        stopping = .12 * speed + speed**2 / 38
+                        if speed > 1 and distance <= stopping + .6 * radius:
+                            braking = True
+                        if braking and join_motion.horizontal > .85:
+                            self.keys()
+                            f = self.next(f)
+                            continue
+                        braking = False
                         self.replay_speed(position, direction, distance, now, rejoining=True)
                         limit = max(.045, min(.24, (distance-radius*.65)/max(8., f.mount_speed or 0.)))
+                        if short_join:
+                            limit = min(limit, .11)
                         f = self.next_with_direction_limit(f, limit)
                         continue
                     if now - progress > 2.5:
@@ -2169,17 +2972,17 @@ class Travel:
                     continue
                 # Release before entering the join radius. No stationary
                 # Shift or second dodge during the final mount animation.
-                if (direction and distance > REJOIN_RADIUS + 1.5 and f.mount == 0
+                if (direction and distance > REJOIN_RADIUS + .5 and f.mount == 0
                         and f.grounded is not False and f.walk_enabled is not False
                         and not f.in_battle):
-                    self.sprint(f, direction, distance, now, brake=REJOIN_RADIUS + 1.5)
+                    self.sprint(f, direction, distance, now, brake=REJOIN_RADIUS + .5)
                 else:
                     self.keys(direction)
                 f = self.next(f)
         finally:
             self.clear()
 
-    def align_route(self, f, point, yaw=None, *, tolerance=None):
+    def align_route(self, f, point, yaw=None, *, tolerance=None, attempts=15):
         # Freeze the reference during a turn, even if the mount is coasting.
         if yaw is None:
             if math.hypot(point.x - f.x, point.z - f.z) <= 1.5:
@@ -2193,13 +2996,13 @@ class Travel:
         gain = self.yaw_gain
         previous = None
         feedback = background.CameraFeedback()
-        for attempt in range(15):
+        for attempt in range(attempts):
             angle = yaw_delta(f, yaw)
             if abs(angle) <= (tolerance or (10 if attempt else 18)):
                 return f
             if not attempt:
                 self.keys()
-                mode = "步行" if tolerance is not None else "录制"
+                mode = "步行" if tolerance is not None or self.walking_corridor else "导航"
                 self.log(f"对准{mode}路径 · 水平偏差 {angle:+.0f}°")
             if relative and attempt >= 5 and feedback.resets >= 2:
                 break
@@ -2212,7 +3015,9 @@ class Travel:
                 measured = math.remainder(old - angle, 360) / move
                 if 0.02 < measured < 0.6:
                     gain = self.yaw_gain = 0.4 * gain + 0.6 * measured
-            move = round(max(-600, min(600, 0.82 * angle / gain)))
+            if not attempt and not f.mounted and background.enabled:
+                gain = .079
+            move = round(max(-2250, min(2250, .96 * angle / gain)))
             self.d.turn(move)
             previous = angle, move
             g = self.next(f)
@@ -2221,11 +3026,16 @@ class Travel:
             if (background.enabled and abs(move) >= 180) or abs(math.remainder(yaw_delta(g, yaw) - angle, 360)) < 0.6:
                 g = self.next(g)
             f = g
+        # The last submitted turn has fresh feedback too. Check it before
+        # declaring a failure or falling back to relative movement.
+        if f.forward and abs(yaw_delta(f, yaw)) <= (tolerance or 10):
+            return f
         if relative and f.forward:
             self.camera_retry_at = time.monotonic() + 5
             self.log("镜头转向受限，按当前视角用方向键继续跟线")
             return f
-        raise RetrySegment("镜头无法对准步行路径" if tolerance is not None else "镜头无法对准录制路径")
+        mode = "步行" if tolerance is not None or self.walking_corridor else "导航"
+        raise RetrySegment(f"镜头无法对准{mode}路径")
 
     def pan_route(self, f, yaw, now, *, points=None, index=1, at_rest=False):
         """Pan without dropping W. Steer relative to the requested change."""
@@ -2255,41 +3065,1146 @@ class Travel:
         self.pan_route(f, yaw, time.monotonic())
         return f
 
-    def replay_speed(self, f, keys, runway, now, *, rejoining=False):
-        if not f.mounted:
-            self.sprint(f, keys, runway, now)
-            return
-        self.walk_start = None
-        self.keys(keys)
-        if not f.boost_ready:
-            self.boost_armed = True
-        elif (
-            self.boost_armed
-            and now - self.last_boost > f.sprint_duration
-            # Rejoining ends on the line with a braking margin. Main
-            # flight still needs a longer straight before a sharp corner.
-            and runway >= (max(12, 6 * f.sprint_duration) if rejoining
-                           else max(18, 10 * f.sprint_duration))
-            and keys & MOVE_DIRECTIONS
-        ):
-            self.log("前方路线平直，坐骑加速")
-            self.d.key(vk.VK_SHIFT)
-            self.last_boost = now
-            self.boost_armed = False
+    def flight_runway(self, f, window, path, s, index):
+        """Only accelerate on a long, nearly level straight before the next gate."""
+        if window is None or not f.forward or path.column(index):
+            return 0.
+        runway = min(path.straight(s,airborne=True), path.points[index].flat(f), window.end-s)
+        if (runway < 38. or path.at(s).flat(f) > 1.2
+                or path.elevation(s,f.y,span=runway) > 2.5
+                or abs(math.remainder(heading(f,path.points[index]),math.tau)) > math.radians(7.)):
+            return 0.
+        return runway
 
-    def follow_chest_path(self, path, raw, s):
+    def replay_speed(self, f, keys, runway, now, *, rejoining=False):
+        if f.mounted:
+            self.walk_start = None
+            keys = set(keys) - {vk.VK_SHIFT}
+            if ord("W") in keys:
+                if self.flight_w_since is None or ord("W") not in self.held:
+                    self.flight_w_since = now
+            else:
+                since, self.flight_w_since = self.flight_w_since, None
+                if (since is not None and now-since >= AUTO_FLIGHT_HOLD
+                        and ord("W") in self.held and f.mount == 6 and f.in_battle is False
+                        and not f.swimming and f.mode == "play" and f.top_page in ("","pageMainCity")):
+                    self.cancel_auto_flight()
+            if not f.boost_ready:
+                self.boost_armed = True
+            duration = max(.5,f.sprint_duration)
+            if (not rejoining and f.boost_ready and self.boost_armed
+                    and keys == self.held == {ord("W")} and now-self.last_boost > duration
+                    and runway >= max(38.,18.*duration+9.) and f.forward and abs(f.forward[1]) < .2
+                    and 6 <= (f.mount_speed or 0.) <= 11 and not f.locked
+                    and f.in_battle is False and not f.swimming and f.walk_enabled is not False):
+                # One state change adds Shift without clearing W. The next
+                # navigation frame removes only Shift; no pause or key tap.
+                keys.add(vk.VK_SHIFT)
+                self.last_boost, self.boost_armed = now, False
+                self.log(f"前方 {runway:.1f} m 直线平缓 · 保持前进并冲刺")
+            self.keys(keys)
+        else:
+            self.flight_w_since = None
+            self.sprint(f, keys, runway, now)
+
+    def at_pickup(self, frame):
+        return False
+
+    def stopped_at_pickup(self, frame):
+        return self.at_pickup(frame)
+
+    def reset_chest_input(self, f, edge, *, departure):
+        """Release a potentially lost key-down before retrying the current edge."""
+        self.keys()
+        if f.top_page not in ("", "pageMainCity") or f.walk_enabled is False:
+            raise FlightStalled("跟线时角色暂时无法移动", edge=edge, departure=departure)
+        if background.enabled and background.channel.pid and not background.channel.held:
+            self.d.guard()
+            background.channel.send("probe")
+        self.view = FlightView()
+
+    def grounded_chest_exit(self, f, path, index):
+        """Find a short, level run of saved bends from a stationary, grounded mount."""
+        if (f.mount_floor is not True or f.in_battle is not False or f.swimming
+                or (f.mount_speed or 0) > 1 or path.near_hover(f)):
+            return None
+        last, distance, end = f, 0., None
+        for i in range(index, len(path.points)):
+            target = path.points[i]
+            distance += target.flat(last)
+            if (distance > MOUNT_DISTANCE or target.flat(last) > 12
+                    or abs(target.y-f.y) > 1.5 or path.near_hover(target)
+                    or abs(target.y-last.y) > max(.5, .35*target.flat(last))):
+                break
+            last, end = target, i
+        return end if distance and end is not None and path.points[end].flat(f) > 1.1 else None
+
+    def plan_chord(self, frame, start, end):
+        """Return only swept edges. Never concatenate an unloaded suffix."""
+        run = start.flat(end)
+        if run <= 215:
+            try:
+                return self.query_chord(frame, start, end)
+            except airpath.QueryError as exc:
+                frame = getattr(exc, "frame", frame)
+                if run <= 105 and exc.code in ("blocked","timeout"):
+                    # Try the visibility graph with the measured yaw envelope.
+                    # It sweeps both bodies and the sole, without requiring
+                    # the extra 45 cm steering reserve on every narrow turn.
+                    try:
+                        frame, graph = self.passage_query(frame,[start,end],"MEND")
+                        if ground_route.flight_grades(graph.flight)==list(graph.flight):
+                            self.log("直达通道受限 · 已按骑乘体积验证局部绕行")
+                            return frame,graph
+                    except airpath.QueryError as blocked:
+                        frame = getattr(blocked,"frame",frame)
+                        if blocked.code not in ("blocked","timeout","launch","contact","unloaded"):
+                            raise
+                # PREFIX is a 96 m projection, not a local detour. For a
+                # closer goal try the actual entrance before any partial.
+                if run <= 96 or exc.code not in ("unloaded","blocked","timeout","launch"):
+                    raise
+                self.log(f"整段规划受阻（{exc}）· 从当前脚底搜索局部绕行")
+        return self.plan_section(frame,start,end)
+
+    def advance_from_feet(self, frame, start, end, transfer, *, avoid=()):
+        """Find a swept approach when the remote entrance can't be resolved yet."""
+        import safe_route
+
+        length,run = start.distance(end),start.flat(end)
+        if length<21:
+            return frame,None
+        # Unlike PREFIX, this fan cannot overshoot a nearby destination.
+        # Approach the cliff at its own height if its foot is obstructed.
+        dx,dz = (end.x-start.x)/max(run,.01),(end.z-start.z)/max(run,.01)
+        options = []
+        if length>54 and run>42:
+            mid = mix(start,end,min(.68,62./run))
+            for rise in (24.,38.,52.):
+                for side in (0.,18.,-18.,32.,-32.):
+                    p = XYZ(mid.x-side*dz,mid.y+rise,mid.z+side*dx)
+                    if p.distance(end)<length-7:
+                        options.append(p)
+        for distance in (min(66.,length*.67),min(32.,length*.44),12.):
+            centre = mix(start,end,distance/length)
+            for rise in (0.,6.,-6.,15.,-15.):
+                for offset in (0.,6.,-6.,14.,-14.):
+                    p = XYZ(centre.x-offset*dz,centre.y+rise,centre.z+offset*dx)
+                    if (p.distance(end)<length-6 and p.distance(start)>8
+                            and abs(p.y-start.y)<=2.15*start.flat(p)):
+                        options.append(p)
+            if abs(end.y-start.y)>18:
+                p = XYZ(start.x,start.y+math.copysign(distance,end.y-start.y),start.z)
+                if p.distance(end)<length-6:
+                    options.append(p)
+        shelf = []
+        if start.y-end.y>18 and run>24:
+            # From a cliff, aiming down at the valley can put every long
+            # chord into the plateau. Keep a level option past the lip.
+            for along in (min(62.,run*.8),min(36.,run*.56)):
+                for dy in (0.,3.):
+                    p = XYZ(start.x+along*dx,start.y+dy,start.z+along*dz)
+                    if p.distance(end)<length-6:
+                        shelf.append(p)
+        def different(p):
+            v = (p.x-start.x,p.y-start.y,p.z-start.z)
+            for origin,blocked in avoid:
+                if origin.distance(start)>6:
+                    continue
+                w = (blocked.x-origin.x,blocked.y-origin.y,blocked.z-origin.z)
+                if sum(a*b for a,b in zip(v,w))>.93*math.hypot(*v)*math.hypot(*w):
+                    return False
+            return True
+        if avoid:
+            options = [p for p in options if different(p)]
+            shelf = [p for p in shelf if different(p)]
+        if not options and not shelf:
+            return frame,None
+        options.sort(key=lambda p: start.distance(p)+p.distance(end)-.04*start.distance(p))
+        if shelf:
+            options = ([p for p in options if p.flat(start)>=20] + shelf
+                       + [p for p in options if p.flat(start)<20])[:97]
+        try:
+            frame,choice = self.passage_query(frame,[start,*options],"AHEAD")
+            if not choice:
+                return frame,None
+            index,_,*via = choice
+            line = ground_route.flight_grades([start,*via,options[index-1]])
+            if avoid and not different(line[1]):
+                return frame,None
+            frame,check = self.passage_query(frame,line,"SWEEP")
+            if check.status=="CLEAR":
+                self.log("远端入口暂不可达 · 已验证向目标接近的局部通道")
+                return frame,safe_route.Flight(line,transfer,pending_terrain=True)
+        except airpath.QueryError as exc:
+            frame = getattr(exc,"frame",frame)
+        return frame,None
+
+    def plan_section(self,frame,start,end):
+        run = start.flat(end)
+        # The 96 m projection gives the search its heading, not a mandatory
+        # waypoint. Lua chooses a reachable join with room to continue.
+        join = mix(start,end,96/run)
+        join = XYZ(join.x,min(start.y+40,max(join.y,start.y-8)),join.z)
+        try:
+            frame,part = self.passage_query(frame,[start,join],"PREFIX")
+        except airpath.QueryError as exc:
+            # A join is not a chest contact. Never raise the pickup marker
+            # in response to an obstruction hundreds of metres away.
+            if exc.code in ("request","query"):
+                frame,part = self.query_chord(getattr(exc,"frame",frame),start,join)
+            elif exc.code in ("launch","blocked","timeout"):
+                frame = getattr(exc,"frame",frame)
+                for metres, lift in ((64,8),(40,18),(28,0)):
+                    if metres>=run-5:
+                        continue
+                    mid = mix(start,end,metres/run)
+                    mid = XYZ(mid.x,max(mid.y,start.y+lift),mid.z)
+                    try:
+                        frame,part = self.passage_query(frame,[start,mid],"MEND")
+                    except airpath.QueryError as error:
+                        if error.code not in ("blocked","timeout","launch","contact","unloaded"):
+                            raise
+                        frame = getattr(error,"frame",frame)
+                        continue
+                    if ground_route.flight_grades(part.flight)==list(part.flight):
+                        self.log("起点或续段空间受限 · 已验证局部绕行")
+                        break
+                else:
+                    if exc.code=="launch" and hasattr(exc,"frame") and run>=96:
+                        # A transfer can leave the mount on its belly with
+                        # room to rise in the current pose, but none to yaw.
+                        # Verify both the lift and the exit before pressing Space.
+                        base = mix(start,end,36/run)
+                        for dy in (3.,9.,18.,30.):
+                            top = XYZ(start.x,start.y+dy,start.z)
+                            mid = XYZ(base.x,max(top.y,base.y),base.z)
+                            if mid.distance(end)>=start.distance(end)-5:
+                                continue
+                            line = (start,top,mid)
+                            if ground_route.flight_grades(line)!=list(line):
+                                continue
+                            frame,check = self.passage_query(frame,line,"SWEEP")
+                            if check.status=="CLEAR":
+                                self.log("传送落点转向受限 · 已验证原位直升及前方续段")
+                                return frame,airpath.PassagePlan(line,source="prefix")
+                    exc.frame = frame
+                    raise
+            else:
+                raise
+        if (part.flight[-1].distance(end)>=start.distance(end)-5
+                or run<96 and (part.flight[-1].x-start.x)*(end.x-start.x)
+                    +(part.flight[-1].z-start.z)*(end.z-start.z) >= run*(run-3)):
+            error = airpath.QueryError("blocked")
+            error.frame = frame
+            raise error
+        return frame,replace(part,source="prefix")
+
+    def plan_departure(self, frame, route):
+        """Sweep from the mounted sole to an airborne contact, not into the floor."""
+        import safe_route
+
+        start = XYZ(*frame.mount_feet)
+        pin = self.ground_destination or route.points[-1]
+        contact = XYZ(pin.x,pin.y+frame.mount_below+.65,pin.z)
+        confirmed = self.spawn_pin and self.spawn_pin.confirmed and start.flat(pin)<=100
+        if confirmed and 32 <= start.flat(pin) <= 100 and not self.mounted_route:
+            # A newly streamed spawn can replace the target at a prefix
+            # boundary. Do not block on a distant landing search if we can
+            # already prove the next stretch of the approach.
+            direct = ground_route.flight_grades([start, contact])
+            try:
+                frame, check = self.passage_query(frame, direct, "SWEEP")
+            except airpath.QueryError as exc:
+                if exc.code not in ("blocked", "timeout", "unloaded", "contact"):
+                    raise
+                frame, check = getattr(exc, "frame", frame), None
+            if check and check.status == "CLEAR":
+                return frame, safe_route.Flight(direct, route.transfer)
+            if frame.mount_feet and start.distance(XYZ(*frame.mount_feet)) <= .35:
+                frame, part = self.advance_from_feet(frame, start, contact, route.transfer)
+                if part is not None:
+                    return frame, part
+            if frame.mount_feet and start.distance(XYZ(*frame.mount_feet)) > .35:
+                error = airpath.QueryError("moved")
+                error.frame = frame
+                raise error
+        try:
+            if confirmed and start.flat(pin)<=24:
+                # A spawn has an arrival cylinder. Near a roof, search
+                # the clear drop columns before insisting on its centre.
+                frame,plan = self.passage_query(frame,(start,pin),"LAND")
+            else:
+                frame,plan = self.plan_chord(frame,start,contact)
+        except airpath.QueryError as exc:
+            if self.spawn_pin and exc.code=="contact" and start.flat(pin)>100:
+                frame,part = self.plan_section(getattr(exc,"frame",frame),start,contact)
+                return frame,safe_route.Flight(list(part.flight),route.transfer,pending_terrain=True)
+            if not confirmed or exc.code not in ("blocked","contact","changed","launch","floor","no_exit","goal"):
+                raise
+            frame = getattr(exc,"frame",frame)
+            try:
+                if start.flat(pin)<=24:
+                    frame,plan = self.plan_chord(frame,start,contact)
+                else:
+                    frame,plan = self.passage_query(frame,(start,pin),"LAND")
+            except airpath.QueryError as blocked:
+                if blocked.code not in ("blocked","contact","changed","launch","floor","no_exit","goal"):
+                    raise
+                frame = getattr(blocked,"frame",frame)
+                for height in (3.,7.,12.,20.):
+                    top = XYZ(start.x,start.y+height,start.z)
+                    frame,check = self.passage_query(frame,(start,top),"SWEEP")
+                    if check.status!="CLEAR":
+                        continue
+                    try:
+                        frame,tail = self.passage_query(frame,(top,pin),"LAND")
+                    except airpath.QueryError as err:
+                        if err.code not in ("blocked","floor","no_exit","goal","contact","launch"):
+                            raise
+                        frame = getattr(err,"frame",frame)
+                        continue
+                    line = [start,*tail.flight]
+                    if ground_route.flight_grades(line)!=line or len(line)>98:
+                        continue
+                    frame,check = self.passage_query(frame,line,"SWEEP")
+                    if check.status=="CLEAR":
+                        self.log("转向空间不足 · 已验证起飞、绕行和下落通道")
+                        return frame,safe_route.Flight(line,route.transfer)
+                blocked.frame = frame
+                raise
+        return frame,safe_route.Flight(list(plan.flight),route.transfer,pending_terrain=plan.source=="prefix")
+
+    def refresh_flight_start(self, frame, line):
+        """Recheck a short join from the current feet, discarding passed bends."""
+        start = XYZ(*frame.mount_feet)
+        if line[0].distance(start)>8 or start.flat(line[-1])>105 or len(line)>98:
+            return frame,None
+        i = 1
+        while i<len(line)-1:
+            a,b = line[i-1:i+1]
+            if a.flat(b)<FOOT_RADIUS:
+                passed = (start.y-b.y)*(b.y-a.y)>=0
+            else:
+                passed = (start.x-b.x)*(b.x-a.x)+(start.z-b.z)*(b.z-a.z)>=0
+            if not passed:
+                break
+            i += 1
+        points = [start,*line[i:]]
+        if points[0].distance(points[1])<.02 or ground_route.flight_grades(points)!=points:
+            return frame,None
+        try:
+            frame,check = self.passage_query(frame,points,"SWEEP")
+        except airpath.QueryError as exc:
+            # A stale join is expendable. The caller must regenerate if
+            # the measured sole is no longer on the original start.
+            if exc.code not in ("changed","moved","unloaded","blocked","timeout"):
+                raise RetrySegment(f"重接起点时无法确认净空（{exc}）") from exc
+            return getattr(exc,"frame",frame),None
+        if (check.status!="CLEAR" or not frame.mounted or not frame.mount_feet or not frame.foot_sweep
+                or not self.travel_clear(frame) or frame.swimming or start.distance(XYZ(*frame.mount_feet))>.35):
+            return frame,None
+        self.log(f"已从实际脚底重接前方路段 · 跳过 {i-1} 个已越过的顶点")
+        return frame,points
+
+    def replan_suffix(self, frame, start, remaining):
+        """Keep only forward bends. Certify the new chord and all remaining edges together."""
+        points = [start, *remaining]
+        while len(points)>2:
+            a,b = points[1:3]
+            # If we have already entered the next edge, do not fly back
+            # to its start. Only skip a shaft after clearing its height.
+            if a.flat(b)<FOOT_RADIUS or (start.x-a.x)*(b.x-a.x)+(start.z-a.z)*(b.z-a.z)<=0:
+                break
+            if mix(a,b,project(a,b,start)).distance(start)>3:
+                break
+            points.pop(1)
+        if (not 2<=len(points)<=98 or start.distance(points[1])<.05
+                or any(start.flat(p)>105 for p in points[1:])
+                or ground_route.flight_grades(points)!=points):
+            return frame,None
+        try:
+            moving=(frame.mount_speed or 0.)>2 and start.distance(points[1])>=6
+            frame,check=self.passage_query(frame,points,"REJOIN" if moving else "SWEEP")
+            if moving and check.status=="BUFFERED":
+                if frame.mount_feet:
+                    from boss_avoid import crosses
+                    actual=XYZ(*frame.mount_feet)
+                    updated=[actual,*points[1:]]
+                    if (actual.distance(start)<=check.margin and ground_route.flight_grades(updated)==updated
+                            and not any(crosses(actual,updated[1],zone) for zone in self.zones or ())):
+                        return frame,updated
+                # The original line still passed the normal sweep.
+                return frame,points
+            if (check.status=="HIT" and check.edge==1 and check.contact=="LINE"
+                    and len(points)>2 and 6<=start.flat(points[1])<=46
+                    and frame.mount_feet and start.distance(XYZ(*frame.mount_feet))<=.35):
+                # Try a short detour to the next bend or an unobstructed
+                # later bend. Never skip the entrance to a vertical shaft.
+                fan=[start,points[1]]
+                for p in points[2:5]:
+                    if p.flat(fan[-1])<FOOT_RADIUS or start.flat(p)>46:
+                        break
+                    fan.append(p)
+                if len(fan)>2:
+                    frame,choice=self.passage_query(frame,fan,"AHEAD")
+                    if choice:
+                        i,actual,*via=choice
+                        joined=[start,*via,*points[i:]]
+                        if (actual.distance(start)<=.35 and len(joined)<=98
+                                and ground_route.flight_grades(joined)==joined):
+                            frame,check=self.passage_query(frame,joined,"SWEEP")
+                            points=joined
+        except airpath.QueryError as exc:
+            if exc.code not in ("blocked","moved","changed","unloaded","timeout","request","query"):
+                raise
+            return getattr(exc,"frame",frame),None
+        return frame,points if check.status=="CLEAR" else None
+
+    def generated_flight(self, frame, route):
+        """Generate one loaded section at a time outside the movement controller."""
+        from contextlib import nullcontext
+
+        restarts = 0
+        replans = launch_retries = slides = 0
+        drift_since = None
+        drift_braked = False
+        new_landing = False
+        last_replan = None
+        last_location = None
+        blocked_exits = []
+        continuation = replan_started = None
+        local_resets = 0
+        previous = None
+        use_template = True
+        template_tail = None
+        best_flat = math.inf
+        while True:
+            if (not frame.mounted or not frame.mount_feet or not frame.foot_sweep
+                    or not frame.airpath or frame.airpath=="UNAVAILABLE"
+                    or frame.swimming or not self.travel_clear(frame)):
+                self.keys()
+                raise RetrySegment("无法确认坐骑净空，未执行候选线")
+            if self.spawn_pin:
+                self.apply_ground_destination()
+                if (landing := self.reach_spawn(frame)) is not None:
+                    return landing
+            origin = XYZ(*frame.mount_feet)
+            target = self.ground_destination or route.points[-1]
+            if previous is not None and origin.distance(target) >= previous.distance(target)-5:
+                # A climb over a ridge can mask forward progress. Measure
+                # against the closest approach so circling cannot earn it twice.
+                if origin.flat(target) >= best_flat-5:
+                    raise SectionBlocked("分段生成后没有接近目标，取消重复飞行")
+                self.log(f"跨越障碍期间水平推进 {best_flat-origin.flat(target):.1f} m · 从脚底续算")
+            best_flat = min(best_flat,origin.flat(target))
+            preview_base = ()
+            self.template_direct_hit = False
+            try:
+                flight = None
+                if use_template:
+                    import task_flights
+                    use_template = False
+                    candidate = task_flights.candidate(self, frame, route, template_tail)
+                    if candidate:
+                        import safe_route
+                        section, tail = candidate
+                        full = (task_flights.candidate(self, frame, route, template_tail, whole=True)
+                                if tail else None)
+                        prepared = None
+                        if full:
+                            frame, prepared = self.checked_template(frame, full[0], extended=True)
+                        if prepared:
+                            template_tail = ()
+                            preview_base = full[0]
+                        else:
+                            if not frame.mount_feet or origin.distance(XYZ(*frame.mount_feet))>.35:
+                                continue
+                            frame, prepared = self.checked_template(frame, section)
+                            template_tail = tail
+                            preview_base = section
+                        if prepared:
+                            flight = safe_route.Flight(prepared, route.transfer, pending_terrain=bool(template_tail))
+                            use_template = bool(template_tail)
+                            self.log("基础路线净空通过 · 按本轮预生成路线飞行")
+                        elif frame.mount_feet and origin.distance(XYZ(*frame.mount_feet))>.35:
+                            continue
+                if continuation is not None:
+                    old_target, remaining, partial = continuation
+                    continuation = None
+                    if target==old_target:
+                        frame,joined=self.replan_suffix(frame,origin,remaining)
+                        if joined:
+                            import safe_route
+                            origin=joined[0]
+                            flight=safe_route.Flight(joined,route.transfer,pending_terrain=partial)
+                            self.log("已验证前方剩余路段 · 从实际脚底续飞")
+                        elif not frame.mount_feet or origin.distance(XYZ(*frame.mount_feet))>.35:
+                            continue
+                if flight is None and blocked_exits and origin.distance(blocked_exits[-1][0])<=6:
+                    frame,flight = self.advance_from_feet(frame,origin,target,route.transfer,avoid=blocked_exits)
+                    if flight is not None:
+                        self.log("先前方向持续无位移 · 选用已验通的不同方向")
+                if flight is None and new_landing and self.spawn_pin and self.spawn_pin.confirmed and self.ground_destination:
+                    import safe_route
+                    frame,plan = self.passage_query(frame,(origin,self.ground_destination),"LAND")
+                    flight = safe_route.Flight(list(plan.flight),route.transfer)
+                elif flight is None:
+                    frame, flight = self.plan_departure(frame, route)
+            except (OSError, ValueError) as exc:
+                self.keys()
+                fresh = getattr(exc,"frame",frame)
+                moved = fresh.mount_feet and origin.distance(XYZ(*fresh.mount_feet))>.35
+                if ((moved or getattr(exc,"code",None) in ("launch","moved")) and fresh.seq!=frame.seq
+                        and launch_retries < 2):
+                    launch_retries += 1
+                    frame = self.next(fresh)
+                    self.log(f"起点净空待复核 · 刷新脚底和坐骑姿态 {launch_retries}/2")
+                    continue
+                if ((getattr(exc,"code",None)=="launch" or
+                        getattr(exc,"code",None)=="blocked" and self.spawn_pin and self.spawn_pin.confirmed
+                        and not self.mounted_route and origin.flat(target)<100) and hasattr(exc,"frame")
+                        and not moved and slides<2 and fresh.mounted and fresh.mount_feet
+                        and fresh.in_battle is False and not fresh.swimming):
+                    fan = exit_headings(fresh,target)
+                    if fan:
+                        try:
+                            fresh,choice = self.passage_query(fresh,fan,"EXIT")
+                        except airpath.QueryError:
+                            pass
+                        else:
+                            frame = self.slide_exit(fresh,fan,choice)
+                            slides += 1
+                            previous = None
+                            continue
+                flight = None
+                if (hasattr(exc,"frame") and not moved and fresh.mounted and fresh.mount_feet
+                        and getattr(exc,"code",None) in ("blocked","launch","contact","unloaded","no_exit")
+                        and self.travel_clear(fresh) and not fresh.swimming):
+                    frame,flight = self.advance_from_feet(fresh,origin,target,route.transfer)
+                if flight is None:
+                    if previous is not None:
+                        raise SectionBlocked(f"从当前脚底 {terrain_routes.position(origin)} 未找到安全续段（{exc}）") from exc
+                    if getattr(exc,"code",None) in ("blocked","launch","timeout","contact","no_exit","unloaded"):
+                        raise SectionBlocked(f"起飞前未找到完整净空通道（{exc}）· 未执行候选线") from exc
+                    raise RetrySegment(f"起飞前未找到完整净空通道（{exc}）· 未执行候选线") from exc
+            if (not frame.mount_feet or not frame.mounted or not frame.foot_sweep
+                    or frame.swimming or not self.travel_clear(frame)):
+                raise RetrySegment("生成期间骑乘状态改变，取消飞行")
+            line = flight.points
+            launch_retries = 0
+            if (flight is route or len(line)<2 or line[0].distance(origin)>.02
+                    or ground_route.flight_grades(line)!=line):
+                raise RetrySegment("飞行段未通过净空或坡度检查，取消候选线")
+            if origin.distance(XYZ(*frame.mount_feet))>.35:
+                frame,joined = self.refresh_flight_start(frame,line)
+                if joined:
+                    line,origin = joined,joined[0]
+            if not frame.mounted or not frame.mount_feet:
+                raise RetrySegment("重接时骑乘状态改变，取消过期路径")
+            if origin.distance(XYZ(*frame.mount_feet))>.35:
+                # Several short queries can finish during a single coast.
+                # Bound by elapsed motion, not the number of reader ticks.
+                now = time.monotonic()
+                if drift_since is None:
+                    drift_since = now
+                if (not drift_braked and now-drift_since>.6 and (frame.mount_speed or 0.)>=6.
+                        and frame.mount==6 and not self.held and frame.in_battle is False
+                        and not frame.swimming and frame.top_page in ("","pageMainCity")):
+                    # A skipped station can hand off an already latched W
+                    # even when the previous controller has released it.
+                    self.cancel_auto_flight()
+                    drift_braked = True
+                    frame = self.next(frame)
+                    continue
+                if now-drift_since > 2.5:
+                    raise SectionBlocked("脚底持续移动，无法确认安全的动态起点")
+                self.keys()
+                if (frame.mount_speed or 0.)>2:
+                    frame = self.next(frame)
+                continue
+            drift_since = None
+            drift_braked = False
+            if self.spawn_pin and self.apply_ground_destination():
+                restarts += 1
+                if restarts>3:
+                    raise RetrySegment("生成时起点或目标仍在移动，取消过期路径")
+                continue
+            restarts = 0
+            new_landing = False
+            path = Path(line,preserve=True,strict=True,strict_height=self.strict_height,vertices=line[1:-1])
+            path.drops.clear()
+            path.climbs.clear()
+            path.surveyed = True
+            path.partial = flight.pending_terrain
+            if replan_started is not None:
+                self.log(f"重新规划完成 · 含等待游戏返回 {(time.monotonic()-replan_started)*1000:.0f} ms")
+                replan_started = None
+            self.log(f"净空检查通过 · {'分段' if path.partial else '整段'} {path.length:.1f} m"
+                     f" · {len(line)-2} 个绕障点 · {terrain_routes.position(origin)} → {terrain_routes.position(path.end)}")
+            if self.navigation is not None:
+                self.navigation.advance(path,0.)
+            overlay = (route_preview.flight(self.spot,line) if self.navigation is not None
+                       and not self.mounted_route and not self.spawn_pin else nullcontext())
+            compare = (route_preview.comparison(frame.world, line, preview_base,
+                         blocked=self.template_direct_hit and bool(preview_base)
+                         and origin.distance(preview_base[0])<.02 and path.end.distance(preview_base[-1])<.02)
+                       if self.navigation is not None and (len(line)>2 or len(preview_base)>2)
+                       else nullcontext())
+            with overlay, compare:
+                try:
+                    if path.partial:
+                        previous = origin
+                        frame = self.track_chest_path(path,frame,0.,window=FlightRoute(path,path.length,(3.,3.)))
+                        continue
+                    follow = self.follow_chest_path if self.mounted_route else self.follow_flight_path
+                    return follow(path,frame,0.)
+                except ReplanFlight as change:
+                    use_template = False
+                    frame = change.frame
+                    replan_started = time.monotonic()
+                    if change.resume_index is not None:
+                        continuation = target, path.points[change.resume_index:], path.partial
+                    new_landing = isinstance(change,ReplanLanding)
+                    location = XYZ(*frame.mount_feet)
+                    remaining = location.distance(target)
+                    if last_replan is None or remaining < last_replan-5:
+                        last_replan,last_location,replans,local_resets = remaining,location,0,0
+                    elif last_location.distance(location)>12 and local_resets<2:
+                        # A real climb around a cliff can temporarily move
+                        # away from the goal. Don't charge the old stall to
+                        # the new location. Bound detours until net progress.
+                        last_location,replans = location,0
+                        local_resets += 1
+                    if isinstance(change,ReplanStall):
+                        blocked_exits = [(p,q) for p,q in blocked_exits if p.distance(location)<6]
+                        blocked_exits.append((location,change.toward))
+                        self.reset_chest_input(frame,(location,change.toward),departure=False)
+                    replans += 1
+                    if replans>4:
+                        raise SectionBlocked("连续重规划未接近目标，取消原地循环")
+                    previous = None
+                    self.log(f"{change} · 从脚底 {terrain_routes.position(XYZ(*frame.mount_feet))} 重新规划至目标")
+                except NewFlightTarget as changed:
+                    frame = changed.frame
+                    previous = None
+                    restarts += 1
+                    if restarts>3:
+                        raise RetrySegment("目标连续变化，取消过期路径")
+
+    def checked_template(self, frame, points, *, extended=False):
+        """Compare a local, swept shortcut with the automatic graph hints."""
+        fallback = None
+        if not extended and len(points)>2:
+            direct = [points[0], points[-1]]
+            if ground_route.flight_grades(direct)==direct:
+                frame, check = self.passage_query(frame, direct, "SWEEP")
+                if check.status == "CLEAR":
+                    return frame, direct
+                self.template_direct_hit = check.status=="HIT"
+        if extended or len(points)>2:
+            try:
+                frame, plan = self.passage_query(frame, points, "SHORTCUT")
+            except airpath.QueryError as exc:
+                if exc.code not in ("blocked","unloaded","timeout","launch","contact",
+                                    "changed","request","query"):
+                    raise
+                frame = getattr(exc,"frame",frame)
+            else:
+                short = list(plan.flight)
+                original = sum(p.distance(q) for p,q in zip(points,points[1:]))
+                if ground_route.flight_grades(short)==short:
+                    if (plan.length < original-.005 or
+                            (plan.length <= original+.005 and len(short)<=len(points))):
+                        self.log(f"净空航线 · {original:.1f} → {plan.length:.1f} m · "
+                                 f"中间点 {len(points)-2} → {len(short)-2}")
+                        return frame, short
+                    fallback = short
+        if extended:
+            # Beyond the normal sweep radius only the extended check can
+            # certify a line. Unknown terrain falls back to the local prefix.
+            return frame, fallback
+        # A tight corridor may pass the normal body sweep but not the wider
+        # steering reserve. Compare only complete, independently swept paths.
+        frame, check = self.passage_query(frame, points, "SWEEP")
+        return frame, points if check.status=="CLEAR" else fallback
+
+    def query_chord(self, frame, start, end):
+        try:
+            return self.passage_query(frame, [start,end], "SHORTCUT")
+        except airpath.QueryError as exc:
+            frame = getattr(exc, "frame", frame)
+            if (exc.code not in ("query","request") and exc.code in airpath.ERRORS
+                    or start.flat(end)>105):
+                raise
+            frame, check = self.passage_query(frame, [start,end], "SWEEP")
+            if check.status == "CLEAR":
+                return frame, airpath.PassagePlan((start,end))
+            reason = {"START":"launch","END":"contact"}.get(check.contact,"blocked")
+            error = airpath.QueryError("unloaded" if check.status=="UNKNOWN" else reason)
+            error.frame = frame
+            raise error from exc
+
+    def passage_query(self, raw, points, kind):
+        """Wait at rest for a repair, or for a landing/foot confirmation."""
+        if raw.mounted and ord("W") in self.held:
+            self.replay_speed(raw,set(),0.,time.monotonic())
+        else:
+            self.keys()
+        probe = airpath.Passage(raw, points, self.zones, kind=kind)
+        probe_origin = XYZ(*raw.mount_feet) if raw.mount_feet else None
+        started = time.monotonic()
+        waiting = False
+        try:
+            probe.begin()
+            while True:
+                raw = self.next(raw)
+                if raw.swimming or not self.travel_clear(raw):
+                    raise RetrySegment("复查通道时战斗或水面状态变化")
+                answer = probe.check(raw)
+                if answer is not None:
+                    return raw, answer
+                elapsed = time.monotonic() - started
+                if elapsed >= .65 and not waiting:
+                    waiting = True
+                    self.log(f"等待地形查询 · {kind} · {points[0].flat(points[-1]):.1f} m")
+                if (elapsed >= .35 and kind in ("SHORTCUT", "LAND", "MEND")
+                        and self.spawn_pin and raw.mount_feet and not self.mounted_route
+                        and XYZ(*raw.mount_feet).distance(points[0]) > .35
+                        and probe_origin and probe_origin.distance(points[0]) <= .35):
+                    raise airpath.QueryError("moved")
+        except airpath.QueryError as exc:
+            exc.frame = raw
+            raise
+        finally:
+            probe.close()
+            if waiting:
+                self.log(f"地形查询结束 · {kind} · {(time.monotonic()-started)*1000:.0f} ms")
+
+    def slide_exit(self, raw, candidates, exit_choice):
+        """Leave an obstructed turn in one checked direction without panning."""
+        i, origin = exit_choice
+        exit_point = candidates[i]
+        f = flight_feet(raw)
+        if not f.tracking_feet or origin.distance(f) > .24 or not f.forward:
+            raise RetrySegment("实测起点变化，取消窄处平移")
+        direction = toward(f,exit_point)
+        length = origin.flat(exit_point)
+        dx, dz = (exit_point.x-origin.x)/length, (exit_point.z-origin.z)/length
+        yaw = math.atan2(f.forward[0],f.forward[2])
+        rig = airpath.occupants(raw)
+        self.log(f"原地转向受阻 · 保持朝向平移 {length:.1f} m 至已验通的转向区")
+        if self.navigation is not None:
+            self.navigation.advance(Path([origin,exit_point], preserve=True, strict=True),0.)
+        try:
+            for _ in range(23):
+                self.keys(direction)
+                raw = self.next(raw)
+                f = flight_feet(raw)
+                if (not f.tracking_feet or airpath.occupants(raw) != rig or not f.forward
+                        or f.in_battle is not False or f.swimming or f.walk_enabled is False
+                        or abs(yaw_delta(f,yaw)) > 8):
+                    raise RetrySegment("平移过程中状态或视角变化，取消转向")
+                x, z = f.x-origin.x, f.z-origin.z
+                advance = x*dx + z*dz
+                if advance < -.45 or abs(x*dz-z*dx) > .8 or abs(f.y-origin.y) > 1.35:
+                    break
+                if advance >= length-min(1.,.12*(raw.mount_speed or 0)):
+                    break
+        finally:
+            self.keys()
+        # The pair can turn once the entire yaw envelope is free. The
+        # follow-up query will use the actual sole after key-up, never
+        # assume we arrived at the predicted end of this slide.
+        for _ in range(12):
+            raw = self.next(raw)
+            if (not raw.mounted or not raw.mount_feet or raw.in_battle is not False
+                    or raw.swimming or airpath.occupants(raw) != rig):
+                raise RetrySegment("平移后骑乘状态变化")
+            if (raw.mount_speed or 0) < 1.:
+                return raw
+        raise RetrySegment("窄处平移后未能确认实际位置")
+
+    def stop_for_repair(self, hit, raw):
+        self.keys()
+        for _ in range(20):
+            last = flight_feet(raw)
+            raw = self.next(raw)
+            f = flight_feet(raw)
+            if not f.tracking_feet or f.in_battle is not False or f.swimming:
+                raise RetrySegment("绕行前骑乘状态变化")
+            here = XYZ(f.x, f.y, f.z)
+            if here.distance(last) < .12 and (raw.mount_speed or 0) < 2:
+                break
+        else:
+            raise RetrySegment("重新规划前未能停稳")
+        a, b = hit.edge
+        if hit.contact == "VERTICAL":
+            self.log(f"升降输入重置后仍未移动 · 从脚底 {terrain_routes.position(here)} 另找通道")
+        elif hit.contact == "REJOIN":
+            self.log(f"越点后直连受阻 · 从当前脚底重新接向 {terrain_routes.position(b)}")
+        else:
+            self.log(f"脚底线碰撞 · {terrain_routes.position(a)} → {terrain_routes.position(b)}"
+                     f" · {dict(START='起点', END='终点', LINE='线段')[hit.contact]}")
+        return raw, here
+
+    def repair_flight(self, window, hit, raw, s, *, terminal):
+        """Retain the graph beyond the repair. Only try walking after air fails."""
+        raw, here = self.stop_for_repair(hit, raw)
+        path = window.path
+        a, b = hit.edge
+        if (hit.contact != "VERTICAL" and terminal and self.spawn_pin and self.ground_destination and not self.surface_route
+                and raw.surface_nav and here.flat(self.ground_destination) <= 100):
+            # A canopy may cover both a bend and the old high approach.
+            # Search the ground graph to the real station before treating
+            # the obstructed air gate as a required endpoint.
+            raw, low = self.choose_surface(raw, path.points, blocked=True)
+            if low and len(low) >= 2:
+                self.log("上方受阻 · 改沿已复查的地面路线低飞")
+                return raw, airpath.PassagePlan(tuple(low))
+            here = XYZ(*raw.mount_feet)
+
+        def attempt(mode, points):
+            nonlocal raw
+            try:
+                raw, result = self.passage_query(raw, points, mode)
+                return result
+            except airpath.QueryError as exc:
+                if exc.code not in ("blocked", "no_exit", "goal", "floor", "changed"):
+                    raise
+                raw = self.next(raw)
+
+        def suffix(mark):
+            return tuple(p for p, m in zip(path.points, path.marks) if mark < m <= window.end)
+
+        if hit.contact == "VERTICAL":
+            # The game did not move along a clear shaft. Do not report a
+            # wall or return the identical vertical chord from a MEND query.
+            tail = suffix(hit.beyond)
+            if tail and not path.edited and not path.near_hover(b):
+                next_point = tail[0]
+                run = b.flat(next_point)
+                if run >= 3.:
+                    join = mix(b, next_point, min(1., 10./run))
+                    if abs(join.y-here.y) <= 1.65*here.flat(join):
+                        direct = attempt("AHEAD", (here, join))
+                        if direct:
+                            _, start, *via = direct
+                            rest = tail[1:] if run <= 10. else tail
+                            self.log("直升降无响应 · 已复查斜向接回下一段")
+                            return raw, airpath.PassagePlan((start, *via, join, *rest))
+            # Keep a mandatory gate. Check both chords, including the
+            # departure from the measured sole, before taking a side exit.
+            heading = math.atan2(tail[0].x-b.x, tail[0].z-b.z) if tail else 0.
+            for angle in (90, -90, 0, 180):
+                axis = heading + math.radians(angle)
+                side = XYZ(here.x+3.5*math.sin(axis), here.y, here.z+3.5*math.cos(axis))
+                route = (here, side, b)
+                clear = attempt("SWEEP", route)
+                if clear and clear.status == "CLEAR":
+                    self.log("直升降无响应 · 已复查侧向绕行和接入段")
+                    return raw, airpath.PassagePlan((*route, *tail))
+            # Continue with the normal air and supported walk search,
+            # leaving the stalled column behind.
+            hit = airpath.Obstruction(hit.edge, hit.at, hit.beyond, "REJOIN")
+
+        spawn_approach = (terminal and self.spawn_pin and self.spawn_pin.confirmed and self.ground_destination
+                          and here.flat(self.ground_destination) <= 92 and window.arrival
+                          and window.arrival[1] == SPAWN_DROP_HEIGHT)
+        if spawn_approach and (hit.contact == "REJOIN" or
+                               hit.contact == "END" and b.flat(self.ground_destination) < 4):
+            landing = attempt("LAND",(here,self.ground_destination))
+            if landing:
+                self.log("原进场点空间不足 · 已验证侧向进场与角色下落通道")
+                return raw, airpath.PassagePlan((*landing.flight,self.ground_destination))
+        if hit.contact == "LINE" and s <= hit.at + .01:
+            choices = attempt("OPTIONS", (a, b))
+            if choices:
+                name, best = choices[0]
+                label = {"LEFT": "左绕", "RIGHT": "右绕", "OVER": "上绕", "UNDER": "下绕"}[name]
+                self.log(f"可行方案 {len(choices)} 条 · 选用{label} {best.length:.1f} m")
+                prefix = tuple(p for p, m in zip(path.points, path.marks) if s < m < hit.at)
+                line = (here, *prefix, *best.flight, *suffix(hit.beyond))
+                return raw, airpath.PassagePlan(line)
+            if hit.at > s+2.:
+                # When an artificial scan boundary lies inside an obstacle,
+                # repair from the last clear corner, not across earlier turns.
+                prefix = tuple(p for p,m in zip(path.points,path.marks) if s+.01<m<hit.at-.01)
+                for join,point in window.beyond_obstacle(hit,hit.at):
+                    fixed = attempt("MEND",(a,point))
+                    if fixed:
+                        self.log(f"已从前方转角绕过连续障碍 · 局部路线 {fixed.length:.1f} m")
+                        return raw,airpath.PassagePlan((here,*prefix,*fixed.flight,*suffix(join)))
+
+        # A blocked vertex cannot be the endpoint of either adjacent
+        # bypass. Advance to a safe station on the far side of that vertex.
+        end = hit.beyond
+        if hit.contact == "REJOIN":
+            end = window.forward_join(here,end)
+        if hit.contact == "END" and end < window.end:
+            end = min(window.end, path.marks[path.segment(end)+1], end+18)
+            if hit.at > s+2. and hit.at-s < 90. and end-hit.at <= 94.:
+                # Repair the obstructed section locally. The new flight
+                # window re-sweeps from the actual feet to the retained bends.
+                cut = path.at(hit.at)
+                join = window.approach(cut,path.at(end),end)
+                if cut.distance(join)>.35:
+                    local = attempt("MEND",(cut,join))
+                    if local:
+                        head = tuple(p for p,m in zip(path.points,path.marks) if s+.01<m<hit.at-.01)
+                        tail = (path.at(end),) if end==window.end and window.arrival else suffix(end)
+                        self.log(f"保留前方通道 · 仅绕开局部受阻线段 {end-hit.at:.1f} m")
+                        return raw, airpath.PassagePlan((here,*head,*local.flight,*tail))
+        end = min(end, s+94)
+        marks = window.stations(s, end)
+        end = marks[-1]
+        part = (here, *(path.at(m) for m in marks[1:]))
+        final = terminal and end == window.end
+        part = (*part[:-1],window.approach(part[-2],part[-1],end))
+        fixed = attempt("MEND", part)
+        if fixed:
+            self.log(f"已复查空中绕行 · {fixed.length:.1f} m")
+            tail = (path.at(end),) if final and window.arrival else suffix(end)
+            return raw, airpath.PassagePlan(fixed.flight + tail)
+        for join, point in window.beyond_obstacle(hit,s):
+            fixed = attempt("MEND", (here,point))
+            if fixed:
+                self.log(f"绕开连续受阻顶点 · 已复查 {fixed.length:.1f} m · 接回前方路径")
+                return raw, airpath.PassagePlan(fixed.flight + suffix(join))
+        if hit.contact in ("START", "REJOIN"):
+            # The failed vertical spur is expendable. Search toward the
+            # next useful chord without ever restoring an overrun vertex.
+            join, target = end, part[-1]
+            for p, mark in zip(path.points, path.marks):
+                if target.flat(here) >= 1. or mark > window.end:
+                    break
+                if mark > join and here.flat(p) < 90.:
+                    join, target = mark, window.approach(here,p,mark)
+            for _ in range(3):
+                fan = exit_headings(raw,target)
+                choice = attempt("EXIT",fan) if fan else None
+                if not choice:
+                    break
+                prev = here
+                raw = self.slide_exit(raw,fan,choice)
+                here = XYZ(*raw.mount_feet)
+                if spawn_approach:
+                    landing = attempt("LAND",(here,self.ground_destination))
+                    if landing:
+                        self.log("已移出窄处 · 已复查直达目标的进场与下落通道")
+                        return raw, airpath.PassagePlan((*landing.flight,self.ground_destination))
+                later = window.forward_join(here,join)
+                if later > join:
+                    join, target = later, window.approach(here,path.at(later),later)
+                fixed = attempt("MEND",(here,target))
+                if fixed:
+                    self.log("已移出窄处 · 从实际脚底接回前方路线")
+                    tail = (path.at(join),) if terminal and join == window.end and window.arrival else suffix(join)
+                    return raw, airpath.PassagePlan(fixed.flight + tail)
+                part = (here,*part[1:])
+                if here.flat(prev)<.45:
+                    break
+        if (hit.contact in ("START", "REJOIN") and part[-1].y > here.y+.3
+                and here.flat(part[-1]) > .5):
+            # A transfer slab or ledge can intersect the yaw envelope at
+            # the live origin. Prove a vertical exit in the current pose
+            # and the whole outgoing chord before commanding any movement.
+            for rise in (1.25, 2.5, 4., 6.):
+                lift = XYZ(here.x, here.y+rise, here.z)
+                tested = attempt("SWEEP", (here, lift, part[-1]))
+                if tested and tested.status == "CLEAR":
+                    self.log(f"当前位置转向空间不足 · 已复查直升 {rise:.2f} m 后接回前方")
+                    tail = (path.at(end),) if final and window.arrival else suffix(end)
+                    return raw, airpath.PassagePlan((here, lift, part[-1], *tail))
+        if terminal and self.spawn_pin and self.ground_destination and here.flat(self.ground_destination) <= 85:
+            # A covered station may have no airborne contact at the gate.
+            # Preserve the pin, search lower approaches, then a floor walk.
+            p = self.ground_destination
+            for gap in (1.1, .55, 1.85):
+                low = XYZ(p.x, p.y+raw.mount_below+gap, p.z)
+                fixed = attempt("MEND", (here, low))
+                if fixed:
+                    self.log(f"上方受阻 · 选用低位进场，坐骑底部离地 {gap:.2f} m")
+                    return raw, airpath.PassagePlan((*fixed.flight, p))
+            if not self.keep_for_capture and getattr(self.d,"capture_only",False) is not True:
+                mixed = attempt("HYBRID",(here,p))
+                if mixed:
+                    name = {"UNITY":"Unity 导航网格","WORLD":"世界导航网格","DIRECT":"连续地面通道"}[mixed.source]
+                    self.log(f"已复查下骑点 · 飞行接{name}步行至奇波地面位置")
+                    return raw,mixed
+            bridge = attempt("FINISH", (here, p))
+            if bridge and not bridge.resume:
+                return raw, bridge
+        bridge = attempt("FINISH" if final else "CROSS", part)
+        if not bridge:
+            raise ChestFlightStalled("坐骑无法绕行，未找到有地面支撑的步行通道",
+                                     edge=hit.edge, departure=self.departure and hit.at < .1)
+        self.log("空中无可用通道，已复查落脚点、步行路段及出口")
+        return raw, airpath.PassagePlan(bridge.flight, bridge.walk, bridge.resume + suffix(end))
+
+    def checked_walk(self, raw, points):
+        """Revalidate the real drop position, then the actual walking pose."""
+        raw, check = self.passage_query(raw, points, "STRIDE")
+        if check.status != "CLEAR" or (raw.mount_speed or 0) >= WALK_DISMOUNT_SPEED:
+            raise RetrySegment("下骑口未能通过复查")
+        off = self.land_for_walk(raw, points[0])
+        walk = (XYZ(off.x, off.y, off.z), *points[1:])
+        off, check = self.passage_query(off, walk, "STRIDE")
+        if check.status != "CLEAR" or off.mount != 0 or off.grounded is not True:
+            raise RetrySegment("实际落脚点与已测步道不符")
+        floor = Path(walk, preserve=True, strict=True, vertices=walk[1:-1])
+        return self.walk_corridor(off, floor, 0, len(floor.points)-1, require_floor=True)
+
+    def flight_arrival(self, path):
+        if self.spawn_pin:
+            return SPAWN_RADIUS, SPAWN_DROP_HEIGHT
+        return 3., min(3.,path.strict_height)
+
+    def follow_flight_path(self, path, raw, s, *, walk_gate=None):
+        end = path.length if walk_gate is None else path.marks[walk_gate]
+        arrival = self.flight_arrival(path) if walk_gate is None else None
+        window = FlightRoute(path, end, arrival)
+        return self.track_chest_path(path, raw, s, walk_gate=walk_gate, window=window)
+
+    def steer_chest(self, f, path, points, index, t, now, radius, height, *, tight):
+        """Track a checked chord from the current feet. No velocity projection."""
+        a, b = points[index-1:index+1]
+        flat, run = b.flat(f), a.flat(b)
+        aim = mix(a, b, min(1., t+6./max(.01,run)))
+        if aim.flat(f) < .35:
+            aim = b
+        keys = set()
+        shaft = path.column(index) or (getattr(path,"surveyed",False) and run<=3.
+            and abs(b.y-a.y)>max(3.,2.15*run) and flat<=3.)
+        final = index == len(points)-1
+        passed = run >= FOOT_RADIUS and (b.x-f.x)*(b.x-a.x)+(b.z-f.z)*(b.z-a.z) <= 0
+        docking = ((final and not getattr(path,"partial",False) and (flat <= 3. or passed))
+                   or (path.near_hover(b) and flat <= 3. and not shaft))
+        delta = b.y-f.y
+        self.view.tracking = True
+        self.view.chest_guide = not (tight or shaft)
+        if docking:
+            # S reverses a steep camera grade too. Level only the pitch so
+            # small lateral dock corrections cannot send us up or down.
+            if shaft and abs(delta)>1. and flat <= radius:
+                self.pan_route(f,None,now,points=points,index=index)
+            elif f.forward and not f.locked and (not shaft or abs(f.forward[1]) >= .48):
+                start = XYZ(f.x,f.y,f.z)
+                level = XYZ(f.x+10*f.forward[0],f.y,f.z+10*f.forward[2])
+                self.pan_route(f,bearing(a,b) if not shaft else None,now,points=(start,level))
+            if flat > radius and (flat > 3. or abs(delta) <= max(1.,flat)):
+                keys = toward(f,b)
+            if delta > height:
+                keys.add(vk.VK_SPACE)
+            elif delta < -height and not f.mount_floor:
+                keys.add(vk.VK_CONTROL)
+            return keys
+        yaw = self.view.guide_yaw(f,a,b) if self.view.chest_guide else None
+        if self.view.chest_guide and (arc_yaw := path.arc_yaw(index,t,f)) is not None:
+            yaw = arc_yaw
+        pan = self.pan_route(f, yaw, now, points=points, index=index,
+                             at_rest=not self.held)
+        if not shaft or (flat > radius and (flat > 3. or abs(b.y-f.y) <= height or tight)):
+            course = heading(f,aim)
+            if (passed or flat <= radius) and flat <= 3.:
+                # A near miss on a ramp is not a vertical shaft. Keep the
+                # directed heading and let the next checked chord take over.
+                course = math.radians(yaw_delta(f,bearing(a,b))) if run >= .25 else course
+            if yaw is not None and not f.locked and flat > 3.:
+                corrected = math.radians(yaw_delta(f,yaw))
+                if abs(math.remainder(corrected-heading(f,b),2*math.pi)) < math.radians(45):
+                    course = corrected
+            angle = math.remainder(course-pan, 2*math.pi)
+            sector = round(angle/(math.pi/4)) % 8
+            if not tight and not shaft and flat > 3 and ord("W") in self.held:
+                if (yaw is not None and not f.locked and abs(angle) <= math.radians(52)
+                        and abs(math.remainder(heading(f,b)-pan,2*math.pi)) <= math.radians(60)):
+                    # Keep W through a pan. One frame of A/D followed by
+                    # its release can cancel forward movement in the game.
+                    sector = 0
+                elif (sector in (2,6) and abs(angle) <= math.radians(96)
+                      and not getattr(path,"surveyed",False)):
+                    sector = 1 if sector == 2 else 7
+            keys.update(map(ord, DIRECTIONS[sector]))
+        # For ordinary flight the camera supplies the slope. Keep both
+        # altitude keys up throughout the height band. Outside it correct
+        # the actual cross-track error, never alternate on opposite sides
+        # of the centre line. Narrow approaches retain their own tolerance.
+        if keys and not shaft:
+            if self.view.chest_guide and not f.locked:
+                if run >= FOOT_RADIUS:
+                    # A steep ramp can start while boarding still locks
+                    # pitch. Compare the measured sole to the grade at the
+                    # current XZ, never a projected velocity or old vertex.
+                    along = ((f.x-a.x)*(b.x-a.x)+(f.z-a.z)*(b.z-a.z))/(run*run)
+                    grade = (b.y-a.y)/run
+                    error = a.y+(b.y-a.y)*min(1.,max(0.,along))-f.y
+                    assist = vk.VK_SPACE if error > 0 else vk.VK_CONTROL
+                    # Use a smaller release band so a slow camera neither
+                    # toggles height keys nor sacrifices forward motion.
+                    band = .35 if assist in self.held else (.75 if abs(grade) >= .28 else 1.1)
+                    if (abs(error) > band and error*delta > 0 and abs(delta) > .55
+                            and (error > 0 or not f.mount_floor)):
+                        keys.add(assist)
+                return keys
+            guide = a.y + t*(b.y-a.y)
+            band = min(path.strict_height, 3.)
+            if tight:
+                band = min(band, .65)
+            if flat > 3:
+                delta = guide-f.y
+                height = band
+            elif index < len(points)-1 and not tight:
+                height = band
+        if delta > height:
+            keys.add(vk.VK_SPACE)
+        elif delta < -height and not f.mount_floor:
+            keys.add(vk.VK_CONTROL)
+        return keys
+
+    def track_chest_path(self, path, raw, s, *, walk_gate=None, window=None):
         """Follow one directed edge at a time, in the rider's foot coordinates."""
-        points = path.points
-        index = path.segment(s) + 1
+        points = path.points if walk_gate is None else path.points[:walk_gate+1]
+        partial = getattr(path,"partial",False)
+
+        def next_vertex(progress):
+            # Contact exactly at an intermediate gate must still pass the
+            # stop check before we let go of the mount.
+            return min(path.segment(progress) + 1, len(points)-1)
+
+        def switch_route(station):
+            nonlocal path, points, walk_gate, index, s, best, progress, sector, trim_index, report, reset_at
+            path = window.path
+            if walk_gate is not None:
+                walk_gate = min(range(len(path.marks)), key=lambda j: abs(path.marks[j]-window.end))
+            points = path.points if walk_gate is None else path.points[:walk_gate+1]
+            s = report = station
+            index = next_vertex(s)
+            best, progress, sector, trim_index, reset_at = math.inf, now, None, None, None
+            if self.navigation is not None:
+                self.navigation.advance(path, s)
+
+        if len(points) < 2:
+            self.keys()
+            return raw
+        index = next_vertex(s)
         motion = FlightMotion()
         interrupted = getattr(self.d, "interrupted", 0)
         best, progress = math.inf, time.monotonic()
         sector = missing = None
         braking = False
         self.view = FlightView()
-        retried = False
+        reset_at = None
+        trim_index, settle_until = None, 0.
+        walked = False
         forward_since = None
+        check_brake = False
         report = s
+        still = FlightStillness()
+        still_index = index
+        settled_at = None
+        landing_since = None
+        align_until = time.monotonic()+.65 if getattr(path,"surveyed",False) and not self.held else 0.
         try:
             while index < len(points):
                 now = time.monotonic()
@@ -2298,15 +4213,18 @@ class Travel:
                     if self.resume_nearest:
                         self.resume_nearest = False
                         s, raw = self.rejoin(path, raw, minimum=s)
-                        index = path.segment(s) + 1
+                        index = next_vertex(s)
                     interrupted = None
                     continue
                 if interrupted != getattr(self.d, "interrupted", 0):
+                    still = FlightStillness()
                     interrupted = getattr(self.d, "interrupted", 0)
                     best, progress, sector, motion = math.inf, now, None, FlightMotion()
                     self.view = FlightView()
-                    retried = False
+                    trim_index = None
+                    reset_at = None
                     braking = False
+                    check_brake = False
                 f = flight_feet(raw)
                 if not f.tracking_feet or not f.mounted:
                     self.keys()
@@ -2317,29 +4235,110 @@ class Travel:
                     raw = self.next(raw)
                     continue
                 missing = None
+                if not self.mounted_route and walk_gate is None and not partial:
+                    if self.spawn_pin and self.apply_ground_destination() and window:
+                        if getattr(path,"surveyed",False):
+                            raise NewFlightTarget(raw)
+                        if path.end.distance(self.ground_destination) > .05:
+                            revised = window.retarget(f,s,self.ground_destination)
+                            switch_route(revised)
+                            if len(points)<2:
+                                return raw
+                    if self.spawn_pin and not self.spawn_pin.confirmed and path.end.flat(f) <= 5:
+                        self.keys()
+                        if now-progress > 4:
+                            raise RuntimeError("未读到奇波位置下方的地面，未按空中坐标到站")
+                        raw = self.next(raw)
+                        continue
+                    if (self.spawn_pin and (not self.pass_through or self.route_test) and not self.keep_for_capture
+                            and getattr(self.d,"capture_only",False) is not True
+                            and getattr(path,"surveyed",False) and self.over_spawn(raw)
+                            and (raw.mount_speed or 0.)>2.5):
+                        # A valid drop at 10 m/s can drift onto an upper
+                        # platform during T. Recheck the actual column after
+                        # releasing movement before committing to the drop.
+                        self.replay_speed(raw,set(),0.,now)
+                        for _ in range(9):
+                            raw = self.next(raw)
+                            if not raw.mounted or not raw.mount_feet or raw.swimming:
+                                raise RetrySegment("减速时骑乘状态改变，取消下落")
+                            if not self.over_spawn(raw) or (raw.mount_speed or 0.)<=2.5:
+                                break
+                        if not self.over_spawn(raw) or (raw.mount_speed or 0.)>2.5:
+                            raise ReplanLanding(raw,"减速时离开下落通道，复查实际脚底至地面")
+                        f = flight_feet(raw)
+                    if self.spawn_pin and (landing := self.reach_spawn(raw)) is not None:
+                        return landing
+                    if (window and self.ground_destination and index == len(points)-1
+                            and path.end.flat(f) <= SPAWN_RADIUS and window.arrival
+                            and window.arrival[1] == SPAWN_DROP_HEIGHT):
+                        # A roof blocks the jump. Verify the whole remaining
+                        # approach, including the route under the overhang.
+                        self.log("下方未确认可落地 · 保持骑乘，沿原路线接近")
+                        window.arrival = (.65, 1.)
+                    if self.pass_station(raw,path,s) or (
+                            (not self.spawn_pin or self.spawn_pin.confirmed)
+                            and self.at_combat_station(raw,path.end,path,s)):
+                        return raw
                 if ord("W") not in self.held:
                     forward_since = None
                 motion.observe(f, now, released=self.used_forward and not self.held)
-                if motion.run_on >= .18 or motion.auto_flying:
-                    self.keys()
-                    self.used_forward = False
-                    self.log("松键后仍在前飞，轻点 S 取消自动飞行")
-                    self.d.key(ord("S"))
+                if check_brake:
+                    if self.held or (motion.step_start is not None and motion.horizontal < .85):
+                        check_brake = False
+                    elif motion.moving_after_brake(f, self.held):
+                        # Never toggle auto-flight twice on the same release.
+                        self.log("取消自动飞行后仍持续移动，重置输入并按当前位置修正")
+                        self.reset_chest_input(f, None, departure=False)
+                        check_brake = False
+                        raw = self.next(raw)
+                        continue
+                if self.used_forward and (motion.run_on >= .18 or motion.auto_flying):
+                    self.cancel_auto_flight(motion)
+                    motion.brake_drift = None
+                    check_brake = True
                     # Preserve the velocity history. Resetting it here would
                     # report a false stop if the next sample crosses the goal.
-                    motion.run_on = motion.free_flight = 0.
                     braking = True
                     raw = self.next(raw)
                     continue
 
-                # The incoming vertex is irrelevant once the rider is on
-                # a later checked line. Keep the actual destination stop.
-                contact = path.forward_contact(f, s, previous=motion.step_start)
+                # Check an actual handoff before treating a crossed plane
+                # as a miss. A distant crossing or another floor is not a join.
+                contact = path.forward_contact(f, s, stop_at=walk_gate, previous=motion.step_start)
+                if window and walk_gate is None and getattr(path,"surveyed",False):
+                    a,b = points[index-1:index+1]
+                    through = partial or index < len(points)-1
+                    run = a.flat(b)
+                    # Crossing the XZ plane of a tall, narrow shaft does
+                    # not mean we have climbed it. A 2.7 m run on a 27 m
+                    # ascent can be traversed in three frames.
+                    steep = run<=3. and abs(b.y-a.y)>max(3.,2.15*run)
+                    crossed = ((f.y-b.y)*(b.y-a.y) >= 0 if path.column(index) or steep
+                               else run > .01 and (f.x-b.x)*(b.x-a.x)+(f.z-b.z)*(b.z-a.z) >= 0)
+                    if partial and index == len(points)-1 and (crossed or
+                            (b.flat(f)<=3 and abs(b.y-f.y)<=3)):
+                        self.log("已越过分段衔接点 · 从当前脚底续算" if crossed else "已进入衔接范围 · 从当前脚底续算")
+                        self.replay_speed(raw,set(),0.,now)
+                        return raw
+                    joined = (index < len(points)-1 and not path.column(index)
+                              and not path.column(index+1) and contact is not None
+                              and path.marks[index] < contact <= path.marks[index+1]
+                              and path.at(contact).distance(f) <= FOOT_RADIUS
+                              and b.distance(f)<=4.)
+                    if through and crossed and not joined and not path.column(index) and not path.column(index+1):
+                        self.replay_speed(raw,set(),0.,now)
+                        raise ReplanFlight(raw,f"越过顶点 {index}，不折返",resume_index=index+1)
+                    q = mix(a,b,project(a,b,f))
+                    if (not joined and b.distance(f)>3 and (q.flat(f)>3 or abs(q.y-f.y)>3)
+                            and not (not through and b.flat(f)<=3)):
+                        self.replay_speed(raw,set(),0.,now)
+                        raise ReplanFlight(raw,f"偏离第 {index} 段 {q.distance(f):.1f} m",resume_index=index)
                 if contact is not None:
                     s = contact
-                    index = path.segment(s) + 1
+                    index = next_vertex(s)
                     best, progress, sector = math.inf, now, None
-                    braking = retried = False
+                    braking = False
                     self.log(f"已接上后续路径线 · 沿线 {s:.1f} m · 继续前往顶点 {index}")
                 while index < len(points):
                     a, b = points[index-1:index+1]
@@ -2348,11 +4347,70 @@ class Travel:
                                                     or b.distance(points[index+1]) < 3)
                     radius = (.55 if final else .48) if tight else FOOT_RADIUS
                     height = min(.25 if tight else FOOT_HEIGHT, path.strict_height)
+                    if final and window and window.arrival:
+                        radius, height = window.arrival
+                    if final and not partial and self.spawn_pin and self.ground_destination is not None:
+                        # Until a same-frame clear vertical column is seen,
+                        # continue to the next approach instead of assuming
+                        # that an overhead XZ match reaches the cave floor.
+                        margin = SPAWN_RADIUS-b.flat(self.ground_destination)
+                        radius = min(radius, .75, max(.15,margin-.05))
+                        height = min(height, 1.)
                     inside = b.flat(f) <= radius and abs(b.y-f.y) <= height
-                    if final and inside:
+                    if (window and not final and not path.edited and a.distance(b) <= .55
+                            and b.flat(f) <= 3.):
+                        # Graph joins can contain two nearly identical
+                        # vertices. Do not orbit a sub-metre height seam.
+                        inside = True
+                    if (window and self.mounted_route and walk_gate is None
+                            and index == len(points)-2 and window.arrival
+                            and path.column(index+1) and points[-1].flat(f) <= window.arrival[0]
+                            and abs(points[-1].y-f.y) <= window.arrival[1]):
+                        # Coast can carry the sole straight into a short final
+                        # drop. Retire its entrance, then check the normal
+                        # terminal speed and position on the next iteration.
+                        inside = True
+                    if inside and final and not partial and walk_gate is None and self.spawn_pin and not self.over_spawn(raw):
+                        self.replay_speed(raw,set(),0.,now)
+                        if landing_since is None:
+                            landing_since = now
+                        if now-landing_since<.55:
+                            raw = self.next(raw)
+                            break
+                        if getattr(path,"surveyed",False):
+                            raise ReplanLanding(raw,"下方未确认净空，保持骑乘并换落点")
+                        raise RetrySegment("下方通道被遮挡或落地层未确认，已保留骑乘状态")
+                    if (window and not final and not tight and not path.edited
+                            and not path.near_hover(b)):
+                        # The follower can pass a straight splice without
+                        # stopping to match its coordinates exactly.
+                        after = points[index+1]
+                        if path.column(index+1) and b.flat(f) <= radius:
+                            inside |= abs(b.y-f.y) <= min(3.,path.strict_height)
+                        elif (not path.column(index+1) and not path.column(index)
+                              and b.flat(f) <= airpath.TRACK_XZ and abs(b.y-f.y) <= airpath.TRACK_Y):
+                            inside = True
+                        elif (not path.column(index+1) and airpath.within_track(b,after,f)
+                              and (path.passing_turn(f,index) or path.beyond_vertex(f,index))):
+                            # The feet already occupy the swept outgoing
+                            # chord. A delayed intercept must not brake or
+                            # steer back to this bend.
+                            inside = True
+                        elif path.passed_forward(motion.step_start, f, index):
+                            inside = True
+                            self.log(f"已顺向越过顶点 {index} · 继续沿下一段飞行")
+                        elif bend(a,b,after) < math.radians(45):
+                            inside |= b.flat(f) <= radius and abs(b.y-f.y) <= min(3., path.strict_height)
+                    if final and inside and not partial and (self.mounted_route or walk_gate is not None):
                         # Entering the end cylinder at speed is not a stop.
                         inside = ((not braking or motion.step_start is not None)
                                   and motion.horizontal < 2 and abs(motion.vertical) < 1.5)
+                        if walk_gate is not None:
+                            # At a short turn the measured displacement can
+                            # lag the mount's speed. Let go before handing
+                            # off to the same speed check used by dismount.
+                            inside = (inside and (f.mount_speed or 0) < WALK_DISMOUNT_SPEED
+                                      and not self.held.intersection(MOVE_DIRECTIONS))
                     if not inside and (final or not motion.crossed_turn(f, b, height, radius)):
                         break
                     s = path.marks[index]
@@ -2367,40 +4425,223 @@ class Travel:
                         braking = ((braking and (reverse or motion.run_on > 0))
                                    or (b.flat(after) < FOOT_RADIUS and motion.horizontal > 2))
                     best, progress = math.inf, now
+                if landing_since is not None and inside and index < len(points):
+                    continue
+                landing_since = None
                 if index == len(points):
                     if self.navigation is not None:
-                        self.navigation.advance(path, path.length)
+                        self.navigation.advance(path, path.marks[index-1])
+                    if partial and self.held:
+                        self.replay_speed(raw,set(),0.,now)
                     return raw
+                if (window and not final and not tight and not path.edited
+                        and not path.near_hover(b) and (path.beyond_vertex(f,index)
+                            or (not path.column(index) and a.flat(b) >= FOOT_RADIUS
+                                and (f.x-b.x)*(b.x-a.x)+(f.z-b.z)*(b.z-a.z) >= a.flat(b)))):
+                    # Retire only the crossed vertex. Join the next edge
+                    # from the live feet without skipping a later bend.
+                    s = path.marks[index]
+                    index += 1
+                    best, progress, sector = math.inf, now, None
+                    self.log(f"已越过顶点 {index-1} · 顺向跟随下一段")
+                    continue
                 t = project(a, b, f)
                 s = max(s, min(math.nextafter(path.marks[index], 0),
                                path.marks[index-1] + t * a.distance(b)))
                 if self.navigation is not None:
                     self.navigation.advance(path, s)
                 distance = b.distance(f)
+                # On a diagonal final descent the mount can cross the lid
+                # before it enters the 3 m vertical band. Brake the horizontal
+                # approach early enough for the remaining height correction.
+                brake = (window and self.mounted_route and final and not partial and not walk_gate
+                         and getattr(path,"surveyed",False) and motion.horizontal>6
+                         and b.flat(f)<=4.8 and abs(b.y-f.y)<=6.5)
+                docking = (window and not partial and (self.mounted_route or walk_gate is not None)
+                           and (brake or b.flat(f) <= 3. and abs(b.y-f.y) <= 3.)
+                           and (final or (path.near_hover(b) and not path.column(index))))
+                if (docking and settled_at != (path,index) and motion.horizontal < 1.5
+                        and abs(motion.vertical) < 1.5 and not self.held):
+                    # A moving pass can briefly graze the exact point. Only
+                    # judge final adjustments from the first slow sample.
+                    settled_at = path,index
+                    best, progress, reset_at = math.inf, now, None
+                idle = (background.enabled or window is not None) and motion.lost_movement(f, self.held)
+                unresponsive = background.enabled and reset_at is None and idle
+                if index != still_index:
+                    still, still_index = FlightStillness(), index
+                immobile = still.observe(f,self.held,pulsed=getattr(path,"surveyed",False))
+                if (window and self.mounted_route and walk_gate is None and not final and not getattr(path,'surveyed',False)
+                        and (f.mount_floor or immobile >= 1.2)
+                        and (ramp := self.resume_uphill(f,path,index,immobile)) is not None):
+                    self.log(f"宝箱坡底 · 顶点 {index}/{len(points)-1} · 已到地面或持续无法下降"
+                             f" · 脚底高于顶点 {f.y-b.y:.2f} m · 从当前位置沿坡继续")
+                    window.path, window.end = ramp, ramp.length
+                    if self.navigation is not None:
+                        self.navigation.bind_chest_path(ramp)
+                    switch_route(0.)
+                    still, braking = FlightStillness(), False
+                    continue
+                # A supported mount cannot descend any farther. In that
+                # case there may be no held key to start the stall timer.
+                resting = (docking and f.mount_floor and motion.step_start is not None
+                           and motion.horizontal < .5 and abs(motion.vertical) < .5
+                           and now-progress >= .5)
+                if (window and final and walk_gate is None and (resting or immobile >= 3.)
+                        and self.stopped_at_pickup(f)):
+                    self.keys()
+                    self.log("已停在宝箱交互范围内，保持骑乘并复核提示")
+                    return raw
+                if window and immobile >= 3.:
+                    held = sorted(self.held)
+                    if (docking and final and self.mounted_route and self.pickup and not partial
+                            and walk_gate is None and getattr(path,"surveyed",False)
+                            and self.pickup.box.distance(f)<=3.
+                            and abs(f.y-self.pickup.box.y)<terrain_routes.CHEST_KEY_HEIGHT):
+                        self.replay_speed(raw,set(),0.,now)
+                        self.log("末段微调连续 3 秒脚底位移不足 0.5 m · 已在宝箱附近，停止点按并复核交互提示")
+                        return raw
+                    if getattr(path,"surveyed",False) and walk_gate is None and not docking:
+                        self.replay_speed(raw,set(),0.,now)
+                        raise ReplanStall(raw,f"持续移动 {immobile:.1f} 秒位移不足 0.5 m",b)
+                    self.keys()
+                    raise ChestFlightStalled(
+                        f"持续移动输入 {immobile:.1f} 秒，脚底位移不足 0.5 m · 顶点 {index}/{len(points)-1}"
+                        f" · 水平 {b.flat(f):.2f} m · 高差 {b.y-f.y:+.2f} m · 贴地 {f.mount_floor}"
+                        f" · 脚底 {terrain_routes.position(f)} · 按键 {held}",
+                        edge=(a,b), departure=self.departure and index == 1)
                 if distance < best - .08:
                     best, progress = distance, now
-                    retried = False
-                elif (now - progress >= 1.25 and b.y < f.y-height
-                      and (vk.VK_CONTROL in self.held or b.flat(f) <= radius or
-                           (self.held & MOVE_DIRECTIONS and f.forward and f.forward[1] < -.5))):
-                    if retried or f.mount_floor:
-                        raise ChestFlightStalled(f"沿线 {s:.1f} 米处下降受阻，已松开按键")
-                    # A background turn can cancel movement. Retry a fresh
-                    # press once instead of holding a dead input for 12 s.
-                    self.keys()
-                    retried, progress, sector = True, now, None
-                    raw = self.next(raw)
-                    continue
-                elif now - progress >= 12:
-                    raise ChestFlightStalled(f"沿线 {s:.1f} 米处持续 12 秒未接近下一顶点")
+                    reset_at = None
+                elif (window and idle and not docking and now-progress >= .65
+                      and self.held in ({vk.VK_SPACE}, {vk.VK_CONTROL})
+                      and b.flat(f) <= radius and abs(b.y-f.y) > height):
+                    # Re-sending an already held Space/Ctrl has no down
+                    # edge. Only a sustained, measured standstill qualifies.
+                    if reset_at is None:
+                        self.log("直升降持续无位移 · 松开升降键一帧后重新长按")
+                        self.keys()
+                        reset_at = now
+                        motion.idle_hold = None
+                        raw = self.next(raw)
+                        continue
+                elif now - progress >= 1.25 or (unresponsive and now - progress >= .55):
+                    stalled = now - progress
+                    descending = b.y < f.y-height and (
+                        vk.VK_CONTROL in self.held or b.flat(f) <= radius or
+                        (self.held & MOVE_DIRECTIONS and f.forward and f.forward[1] < -.5))
+                    stopped = motion.horizontal < 1 and abs(motion.vertical) < 1
+                    if (final and walk_gate is None and not tight and stopped and stalled >= 1.25
+                            and not path.edited and b.flat(f) <= 2 and abs(b.y-f.y) <= 1.25
+                            and self.at_pickup(f)):
+                        # A ground marker can lie below the mount's feet. Hand
+                        # the last metre to the live prompt loop, never to a
+                        # second transfer or a blind press of the pickup key.
+                        self.log("已停在宝箱附近，转入交互提示复核")
+                        return raw
+                    if window is None and reset_at is None and (descending or (stopped and self.held)):
+                        self.log(f"跟线停滞 · 顶点 {index} · 松键后重新输入")
+                        self.reset_chest_input(f, (a, b), departure=self.departure and index == 1)
+                        # Recover a lost press earlier, without shortening
+                        # the original collision or descent timeout.
+                        reset_at, sector, braking = max(now, progress + 1.25), None, False
+                        motion.idle_hold = None
+                        raw = self.next(raw)
+                        continue
+                    if window is None and stopped and not walked and walk_gate is None and stalled >= 2.5:
+                        exit_index = self.grounded_chest_exit(f, path, index)
+                        if exit_index is not None:
+                            self.log("坐骑贴地受阻，沿原路径步行通过窄段")
+                            self.keys()
+                            landed = self.land_for_walk(raw, XYZ(f.x, f.y, f.z), require_floor=True)
+                            raw = self.walk_corridor(landed, path, index-1, exit_index, require_floor=True)
+                            if exit_index == len(points)-1:
+                                return raw
+                            raw = self.restore_ride(raw, initial=True)
+                            walked, s, index = True, path.marks[exit_index], exit_index + 1
+                            interrupted = None
+                            continue
+                    retry_age = now-reset_at if reset_at is not None else 0.
+                    if not window and ((descending and retry_age >= 1.25) or stalled >= 12 or (stopped and retry_age >= 2.5)):
+                        reason = "下降受阻" if descending else f"持续 {stalled:.1f} 秒未接近下一顶点"
+                        raise ChestFlightStalled(
+                            f"沿线 {s:.1f} 米处{reason} · 顶点 {index}/{len(points)-1}"
+                            f" · 水平 {b.flat(f):.1f} m · 高差 {b.y-f.y:+.2f} m · 贴地 {f.mount_floor}"
+                            f" · 位置 {terrain_routes.position(f)} · 坐骑速度 {f.mount_speed}",
+                            edge=(a, b), departure=self.departure and index == 1)
                 if s >= report:
                     self.log(f"骑乘跟线 {s:.1f}/{path.length:.1f} m · 顶点 {index}/{len(points)-1}"
                              f" · 脚下高差 {b.y-f.y:+.2f} m")
                     report = s + 15
 
-                # Track a short lookahead on this edge only. Carry momentum
-                # through ordinary bends and brake for shafts and sharp exits.
                 flat, run = b.flat(f), a.flat(b)
+                if window:
+                    if (getattr(path,"surveyed",False) and not final and path.column(index+1)
+                            and not path.column(index) and motion.horizontal>5.5
+                            and flat<=3.6 and abs(b.y-f.y)<=3.):
+                        # Release on entry to a vertical shaft. Waiting for
+                        # the exact centre carries the mount past a narrow
+                        # drop before the first Ctrl sample can take effect.
+                        self.replay_speed(raw,set(),0.,now)
+                        raw = self.next(raw)
+                        continue
+                    if (now<align_until and index==1 and not self.held and (f.mount_speed or 0.)<.7
+                            and f.forward and not f.locked and run>=3. and flat>3.
+                            and abs(yaw_delta(f,bearing(a,b)))>28.):
+                        # A large pan after transfer may not apply on the
+                        # first sample. Don't start W on the previous bearing.
+                        self.view.tracking = self.view.chest_guide = True
+                        self.pan_route(f,bearing(a,b),now,points=points,index=index,at_rest=True)
+                        raw = self.next(raw)
+                        continue
+                    keys = self.steer_chest(f, path, points, index, t, now, radius, height, tight=tight)
+                    # In the interaction area check the actual stop, including
+                    # a walk gate. Intermediate points never use this mode.
+                    if docking:
+                        # The signed flight segment is complete. Meter the
+                        # last metre from measured rest, including a chest
+                        # directly under a vertical approach. Never apply
+                        # the en-route climb controller to this manoeuvre.
+                        if (motion.horizontal >= .7 or abs(motion.vertical) >= .7
+                                or self.held and (keys != self.held or distance < 1.5)):
+                            keys.clear()
+                    else:
+                        motion.trim_altitude(f,keys,a,b,now,column=path.column(index))
+                    runway = self.flight_runway(f,window,path,s,index) if not tight and not docking else 0.
+                    if (not docking and keys.intersection(MOVE_DIRECTIONS)
+                            and background.enabled and background.channel.pid
+                            and motion.resume_needed(f,self.held,keys,stalled=unresponsive)):
+                        self.d.guard()
+                        correction = math.remainder(heading(f,b),math.tau) if f.forward else 0.
+                        if background.channel.resume_motion(keys,correction):
+                            self.log(f"保持方向 · 刷新骑乘输入 · 当前速度 {f.mount_speed:.2f} m/s")
+                    self.replay_speed(f, keys, runway, now)
+                    raw = self.next(raw)
+                    continue
+                if final and walk_gate is not None and flat <= radius and abs(b.y-f.y) <= height:
+                    self.keys()
+                    raw = self.next(raw)
+                    continue
+                # A high-inertia mount can repeatedly coast through a close
+                # vertex. After an observed overshoot, separate corrections
+                # by neutral frames so delayed input cannot build up speed.
+                if (trim_index != index and best <= 2.5 and best+.4 < distance <= 5
+                        and now-progress >= (.45 if final or tight else 1.5)):
+                    # A fast pass may have set a near-zero minimum. Measure
+                    # the return from rest instead, once for this vertex.
+                    trim_index, best, progress, reset_at = index, distance, now, None
+                if trim_index == index and distance <= 5:
+                    keys = set()
+                    if now >= settle_until and motion.horizontal < 1 and abs(motion.vertical) < 1:
+                        if flat > radius:
+                            keys = toward(f, b)
+                        if abs(b.y-f.y) > height:
+                            motion.pitch(f, keys, b.y, height*.85, column=not keys)
+                        if keys:
+                            settle_until = now + .35
+                    self.keys(keys)
+                    raw = self.next_with_direction_limit(raw, .13)
+                    continue
                 shaft = run < FOOT_RADIUS and abs(b.y-a.y)>run
                 if braking and motion.horizontal < .85 and abs(motion.vertical)<1.5:
                     braking = False
@@ -2417,7 +4658,8 @@ class Travel:
                 # After about three seconds of uninterrupted W, auto-flight
                 # can persist through release. Reserve two samples to verify
                 # it, without sending S unless the speed actually persists.
-                delay = .20 if forward_since is not None and now-forward_since >= 3.05 else 0.
+                auto = forward_since is not None and now-forward_since >= 3.05
+                delay = .21 if auto else 0.
                 stopping = (.105+delay)*approach_speed + approach_speed**2/38
                 rise = b.y-a.y
                 diagonal = not shaft and abs(rise) > .5*run and motion.vertical*rise > 0
@@ -2483,7 +4725,8 @@ class Travel:
                 raw = self.next(raw)
             return raw
         finally:
-            self.keys()
+            if vars(self.d).get("_crossing_flight") is not self:
+                self.keys()
 
     def replay(self, route, f, *, direct=False):
         from boss_avoid import crosses
@@ -2491,8 +4734,9 @@ class Travel:
         joining = self.rejoin_route and self.transit and not self.departure and not direct
         from_here = (self.departure or self.live_start) and not direct and not joining
         saved_chest = self.mounted_route and self.auto_terrain
-        use_feet = saved_chest and self.following_vertices
-        if from_here:
+        checked = getattr(f, "foot_sweep", False)
+        use_feet = checked or saved_chest and self.following_vertices
+        if from_here and not (use_feet and terrain_routes.walk_out(f.world, route.points) is not None):
             import safe_route
 
             # Resolve contact on the original geometry before inserting a
@@ -2500,9 +4744,13 @@ class Travel:
             # and would otherwise send us backwards to the first old bend.
             start = flight_feet(f) if use_feet else f
             targets = safe_route.departure_targets(route, start)
+            if (checked and self.auto_terrain and ground_route.lift_column(route.points)
+                    and targets and targets[0] == route.points[1]):
+                targets = ground_route.departure(route.points, XYZ(start.x, start.y, start.z))[1:]
             if len(route.points) > 2:
                 original = Path(route.points, preserve=True, strict_height=self.strict_height)
-                contact = original.forward_contact(start, 0.)
+                stop = terrain_routes.walk_in(f.world, original.points) if use_feet else None
+                contact = original.forward_contact(start, 0., stop_at=stop)
                 if contact is not None:
                     targets = original.points[original.segment(contact)+1:]
             samples = [XYZ(start.x, start.y, start.z), *targets]
@@ -2515,15 +4763,12 @@ class Travel:
                 import safe_route
 
                 samples = safe_route.guide(samples, f.world, zones=self.zones)
-        if saved_chest and self.zones and any(
-            crosses(a, b, zone) for a, b in zip(samples, samples[1:]) for zone in self.zones
-        ):
-            self.keys()
-            raise RetrySegment("已保存的宝箱路线进入避让区域，请重新生成路径")
+        if checked and len(samples) > 1:
+            samples = ground_route.flight_grades(samples)
         system = hasattr(route, "knots") and not getattr(route, "recorded", False)
         diversion = bool(getattr(route, "preserve", False))
         edited = system and bool(getattr(route, "edited", False) or getattr(route, "knots", ()))
-        cruise = self.transit and not self.strict
+        cruise = self.transit and not self.strict and not checked
         vertices = getattr(route, "knots", ())[1:-1]
         if self.following_vertices:
             vertices = samples[1:-1]
@@ -2540,25 +4785,70 @@ class Travel:
             path.drops.clear()
             path.climbs.clear()
             if saved_chest:
-                path.hover_stops = tuple(terrain_routes.hover_stops(f.world).values())
-        allow_walk = self.following_vertices and not self.mounted_route
+                # Only this leg's stop requires precision. Valley #32 passes
+                # within 12 m of #30, which must never trigger docking here.
+                path.hover_stops = tuple(p for p in terrain_routes.hover_stops(f.world).values()
+                                         if p.distance(path.end) < .05)
+        allow_walk = self.following_vertices and (not self.mounted_route or saved_chest)
         walk_gate = terrain_routes.walk_in(f.world, path.points) if allow_walk else None
         walking_in = False
-        kind = "已生成路径" if self.following_vertices else "默认曲线" if system else "录制坐标"
+        generate = (not getattr(route,"edited",False) and not self.drawing and not self.surface_route
+                    and (self.auto_terrain or diversion or self.sweep_leg)
+                    and walk_gate is None and terrain_routes.walk_out(f.world,path.points) is None
+                    and terrain_routes.catalog(f.world).get("direct_baselines")
+                    and bool((f.foot_sweep and f.airpath) or f.airpath=="UNAVAILABLE"
+                             or getattr(route,"pending_terrain",False)))
+        # Baselines are only headings. The planner and returned chords
+        # enforce the zones even when a straight heading crosses one.
+        if not generate and saved_chest and self.zones and any(
+            crosses(a, b, zone) for a, b in zip(samples, samples[1:]) for zone in self.zones
+        ):
+            self.keys()
+            raise RetrySegment("已保存的宝箱路线进入避让区域，请重新生成路径")
+        kind = "待检查路径" if generate else "已生成路径" if self.following_vertices else "默认曲线" if system else "录制坐标"
         self.log(
             f"沿{kind}跟随 · {len(samples)} 个采样 → {len(path.points)} 个路点 · {path.length:.1f} m"
         )
         s = 0.0
-        if self.mounted_route and self.navigation is not None:
+        if self.mounted_route and self.navigation is not None and not generate:
             self.navigation.bind_chest_path(path)
         walk_exit = (terrain_routes.walk_out(f.world, path.points)
-                     if allow_walk and self.auto_terrain and not f.mounted else None)
+                     if allow_walk and self.auto_terrain and (not f.mounted or saved_chest) else None)
         if walk_exit is not None:
+            if f.mounted:
+                start = path.points[0]
+                at = flight_feet(f)
+                if start.flat(at) > 3 or abs(at.y - start.y) > 3:
+                    raise RetrySegment("当前位置偏离已测步行出口，取消下骑")
+                f = self.land_for_walk(f, start)
+            self.rejoin_route = False
             f = self.walk_to_launch(f, path, walk_exit)
             s = path.marks[walk_exit]
             joining = False
+        elif (generate and joining and not f.mounted and not self.mounted_route
+              and checked and self.spawn_pin and self.spawn_pin.confirmed and self.ground_destination
+              and abs(f.y-self.ground_destination.y)>2.8 and self.travel_clear(f)):
+            # A generated baseline through a steep bank isn't a walkable
+            # corridor. The measured surface alternative already ran first.
+            self.log("刷新点跨层且未选中地面通道 · 从当前脚底规划飞行")
+            f = self.restore_ride(f,initial=True)
+            if not f.mounted:
+                raise SectionBlocked("未能确认跨层起飞，取消步行接回空中路线")
+            joining = False
+        elif generate and f.mounted:
+            # The only valid departure is the measured sole, including after combat.
+            joining = False
         elif joining and len(path.points) > 1:
-            s, f = self.rejoin(path, f)
+            if checked and f.mounted and f.mount_feet:
+                # Join from the actual feet without steering back to a passed vertex.
+                at = flight_feet(f)
+                s = path.forward_contact(at,0.,stop_at=walk_gate,include_current=True)
+                if s is None:
+                    s = path.nearest_flat(at)
+                    if walk_gate is not None:
+                        s = min(path.marks[walk_gate],s)
+            else:
+                s, f = self.rejoin(path, f)
             if self.navigation is not None:
                 self.navigation.advance(path, s)
         else:
@@ -2584,7 +4874,7 @@ class Travel:
         if cruise and f.mounted:
             path, s = cruise_path(path, f.y, s), 0.0
         first = path.at(s)
-        if not from_here and not joining and walk_exit is None and first.distance(position) > 18:
+        if not generate and not from_here and not joining and walk_exit is None and first.distance(position) > 18 and not direct:
             self.log("先接回指定路线")
             f = self.align_route(f, first)
             f = self.approach(f, first, keep_mount=f.mounted or path.length - s > MOUNT_DISTANCE)
@@ -2622,8 +4912,67 @@ class Travel:
         while True:
             # Older readers may supply only a rider centre. Switch as soon
             # as the feet are available and never switch back mid-flight.
-            if use_feet and f.mounted and f.mount_feet:
-                return self.follow_chest_path(path, f, s)
+            if generate and f.mounted and (not f.foot_sweep or not f.mount_feet or not f.airpath
+                                          or f.airpath=="UNAVAILABLE"):
+                self.keys()
+                raise RetrySegment("缺少脚底坐标或地形检测服务，取消未验证的飞行")
+            if use_feet and f.mounted and (f.mount_feet or checked):
+                # Boarding can relocate the player after the ground path was
+                # prepared. A saved vertical gate must never become a U-turn.
+                if (not generate and checked and self.auto_terrain and f.mount_feet and s < .01
+                        and walk_gate is None and ground_route.lift_column(path.points)):
+                    sole = XYZ(*f.mount_feet)
+                    if path.points[0].flat(sole) > .25 or (self.spawn_pin and path.points[0].distance(sole) > .25):
+                        line = ground_route.departure(path.points, sole)
+                        pin = self.ground_destination
+                        if self.spawn_pin and line[1].y <= sole.y+1.5 and len(line)>2:
+                            # The boarding jump already reached this short
+                            # gate. Sweep the outgoing edge from the sole
+                            # before using it, without a second Space input.
+                            line.pop(1)
+                        steep = any(abs(b.y-a.y) > .45*a.flat(b) and a.flat(b)>1.
+                                    for a,b in zip(line,line[1:]))
+                        if (not self.mounted_route and pin and self.spawn_pin and self.spawn_pin.confirmed
+                                and (path.points[0].flat(sole) > 1.25 or steep) and 3. < pin.flat(sole) <= 92.
+                                and (f.mount_speed or 0) < 1. and not self.held.intersection(MOVE_DIRECTIONS)):
+                            # A changed launch can turn a previously straight
+                            # climb into a right angle under a ledge. Compare
+                            # the whole remaining approach from the new sole.
+                            try:
+                                f, fresh = self.passage_query(f,(sole,pin),"LAND")
+                                old = sum(a.distance(b) for a,b in zip(line,line[1:]))
+                                if fresh.length+.12*fresh.flight[-1].distance(pin) <= old+.05:
+                                    line = [*fresh.flight,pin]
+                                    self.log("起飞点改变 · 已按新起点选择更短的无碰撞进场路线")
+                            except airpath.QueryError as exc:
+                                if exc.code not in ("blocked","floor","no_exit","goal","changed"):
+                                    raise
+                        revised = Path(line, preserve=True, strict=True, strict_height=path.strict_height,
+                                       vertices=line[1:-1])
+                        revised.hover_stops = path.hover_stops
+                        revised.drops.clear()
+                        revised.climbs.clear()
+                        path = revised
+                        self.log("起飞位置已改变 · 从当前脚底复查直升和出弯路线")
+                follow = self.follow_chest_path if self.mounted_route else self.follow_flight_path
+                if walk_gate is None:
+                    result = self.generated_flight(f,route) if generate else follow(path, f, s)
+                    if (not self.transit and not direct and result.mounted
+                            and not self.keep_for_capture and getattr(self.d, "capture_only", False) is not True):
+                        if self.spot.dist(result) < 12:
+                            result = self.descend(result,self.spot)
+                        if result.mounted:
+                            result = self.dismount()
+                    return result
+                if s > path.marks[walk_gate]:
+                    raise RetrySegment("接回位置已越过下骑点，取消进入地面通道")
+                f = follow(path, f, s, walk_gate=walk_gate)
+                at, top = flight_feet(f), path.points[walk_gate]
+                if top.flat(at) > FOOT_RADIUS or abs(at.y - top.y) > FOOT_HEIGHT:
+                    raise RetrySegment("未停稳在已测地面入口上方，取消下骑")
+                foot = walk_gate + 1
+                f = self.land_for_walk(f, path.points[foot])
+                return self.walk_corridor(f, path, foot, len(path.points)-1)
             if self.following_vertices and bool(motion) != f.mounted:
                 motion = FlightMotion() if f.mounted else None
                 departure_gate = None
@@ -3067,7 +5416,7 @@ class Travel:
                         now,
                         advancing=bool(self.held & MOVE_DIRECTIONS),
                         ride_seq=self.ride_seq,
-                        boosting=not f.boost_ready or now - self.last_boost < f.sprint_duration,
+                        boosting=False,
                     )
                 )
             ):
@@ -3231,7 +5580,7 @@ class Travel:
         if not f.mounted:
             f = self.restore_ride(f, initial=True)
         # Strict routes use the actual post-mount height, including on retries.
-        if self.strict or self.auto_terrain or self.drawing:
+        if self.strict or self.auto_terrain or self.drawing or f.foot_sweep:
             return f
         end = time.monotonic() + 2.3
         watch = MotionWatch()
@@ -3250,11 +5599,247 @@ class Travel:
         return f
 
     def follow_leg(self, f, goal, route):
-        """Execute saved geometry. Only the generator/editor may query scenery."""
+        """Choose a route only for this leg. Never persist a moving target."""
+        if getattr(f, "surface_nav", False) is not True or not f.foot_sweep or self.spawn_pin:
+            return self.follow_geometry(f, goal, route)
+        import safe_route
+        from region_bosses import boss_site
+
+        self.ground_destination = self.surface_route = None
+        at = flight_feet(f)
+        here = XYZ(at.x,at.y,at.z)
+        points = list(route.points) if route else [here, goal]
+        if len(points) < 2:
+            points = [here, goal]
+        self.launch_target = ground_route.launch_target(points) or goal
+        walking = (terrain_routes.walk_in(f.world, points) is not None
+                   or terrain_routes.walk_out(f.world, points) is not None)
+        automatic = (self.auto_terrain or not route) and not self.drawing
+        try:
+            if (not self.mounted_route and isinstance(goal, Spot) and goal.pet and goal.object_id
+                    and not boss_site(goal)):
+                self.spawn_pin = ground_route.SpawnPin(goal)
+                if isinstance(self.navigation, route_preview.Navigation):
+                    self.navigation.pin = self.spawn_pin
+                self.spawn_pin.update(f)
+                if here.flat(goal) < 96:
+                    # Only the spawn snapshot selects the pin. A roaming
+                    # actor cannot pull the follower off the chosen route.
+                    for _ in range(5):
+                        if self.spawn_pin.confirmed:
+                            break
+                        f = self.next(f)
+                if self.apply_ground_destination():
+                    # A recorded ground exit describes the old departure,
+                    # never the newly selected member or its bank.
+                    points = ground_route.destination(points,self.ground_destination)
+                    route = safe_route.Flight(points,self.departure)
+                    if (landing := self.reach_spawn(f)) is not None:
+                        return landing
+                    if (not f.mounted and f.grounded and ground_route.eligible(here, points[-1],False)):
+                        # Compare a complete local walk before committing to
+                        # the old walk-to-launch, flight and landing sequence.
+                        walking = False
+                    if (automatic and f.mounted and f.mount_feet and not self.departure and not self.held
+                            and (walking or here.flat(points[0]) > 6) and here.flat(points[-1]) <= 92
+                            and (f.mount_speed or 0) < 1.):
+                        # A resumed station can be far beyond the first
+                        # launch. Never pull it back to the old transfer gate.
+                        here = XYZ(*f.mount_feet)
+                        remaining = ground_route.remaining(points,here) if not walking else None
+                        if remaining:
+                            points = remaining
+                        else:
+                            try:
+                                f, approach = self.passage_query(f,(here,points[-1]),"LAND")
+                                points = [*approach.flight,points[-1]]
+                            except airpath.QueryError as exc:
+                                if exc.code not in ("blocked","no_exit","floor","goal","changed"):
+                                    raise
+                                pin = points[-1]
+                                points = [here, XYZ(pin.x,pin.y+f.mount_below+3.,pin.z),pin]
+                        route = safe_route.Flight(points,False)
+                        walking = False
+                        self.live_start = self.rejoin_route = False
+                        self.log("从当前脚底重新规划剩余进场路线")
+            if automatic and not walking and f.in_battle is False and not f.swimming:
+                if not route:
+                    route = safe_route.Flight(points,self.departure)
+                if (not f.mounted and f.grounded is True and not ground_route.eligible(here,points[-1],False)
+                        and ground_route.eligible(here,points[-1],True)
+                        and (not self.spawn_pin or self.spawn_pin.confirmed)):
+                    # The leg needs a mount but can still use Unity's
+                    # low corridor. Measure the actual pair before scoring it.
+                    f = self.restore_ride(f, initial=True)
+                f, choice = self.choose_surface(f,points)
+                if choice:
+                    if not f.mounted:
+                        try:
+                            return self.walk_surface(f,choice)
+                        except SurfaceBlocked as blocked:
+                            self.surface_route = None
+                            self.log("步行未能持续前进 · 从当前位置重新规划飞行")
+                            f = self.next(blocked.frame)
+                            if not f.mounted:
+                                f = self.restore_ride(f, initial=True)
+                            at = flight_feet(f)
+                            choice = (XYZ(at.x, at.y, at.z), points[-1])
+                    route = safe_route.Flight(list(choice), self.departure)
+                    self.live_start, self.rejoin_route = True, False
+            result = self.follow_geometry(f, goal, route)
+            if self.spawn_pin and not self.spawn_pin.confirmed and not self.flown_past:
+                for _ in range(5):
+                    result = self.next(result)
+                    if self.spawn_pin.confirmed:
+                        self.apply_ground_destination()
+                        break
+                if not self.spawn_pin.confirmed:
+                    raise RuntimeError("奇波脚下地面尚未确认，暂停到站判定")
+            return result
+        except MountUnavailable as blocked:
+            if not (self.spawn_pin and self.spawn_pin.confirmed and self.ground_destination
+                    and not self.mounted_route):
+                raise
+            fresh = self.next(f)
+            dest = self.ground_destination
+            if (fresh.mount!=0 or fresh.swimming or not fresh.grounded or not fresh.surface_nav
+                    or fresh.in_battle is not False or fresh.walk_enabled is False
+                    or dest.flat(fresh)>MOUNT_DISTANCE):
+                raise
+            # The normal ground-vs-flight estimate can reject a steep
+            # walk. At a blocked takeoff allow any fully verified walk
+            # within the pedestrian planner's distance limit.
+            here = XYZ(fresh.x,fresh.y,fresh.z)
+            try:
+                fresh,(_,mesh) = self.passage_query(fresh,(here,dest),"WALKTO")
+                if fresh.mounted or fresh.swimming or not fresh.grounded:
+                    raise blocked
+                self.log("上骑受限 · 改沿已验证的地面路径前往刷新点")
+                return self.walk_surface(fresh,mesh)
+            except (airpath.QueryError,SurfaceBlocked) as failure:
+                raise blocked from failure
+        finally:
+            if self.spawn_pin:
+                self.spawn_pin.close()
+                self.spawn_pin = None
+
+    def apply_ground_destination(self):
+        pin = self.spawn_pin
+        if not pin or not pin.confirmed or pin.point == self.ground_destination:
+            return False
+        point = self.ground_destination = pin.point
+        self.spot = replace(self.spot,x=point.x,y=point.y,z=point.z)
+        if pin.water:
+            self.log(f"刷新点超过当前角色可涉水深度（{pin.water[2]:.3f} m）"
+                     f" · 改至附近可站立地面，水平偏移 {pin.reference.flat(point):.2f} m")
+        self.log(f"奇波地面定位 · 刷新位置 #{pin.key[0]} 成员 {pin.key[2]+1} · {terrain_routes.position(point)}")
+        return True
+
+    def choose_surface(self, f, points, *, blocked=False, refreshed=False):
+        at = flight_feet(f)
+        here = XYZ(at.x,at.y,at.z)
+        b = points[-1]
+        end = XYZ(b.x,b.y,b.z)
+        if ((not blocked and not ground_route.eligible(here,end,f.mounted))
+                or here.flat(end) > 100 or f.in_battle is not False
+                or f.mounted and not f.mount_feet or not f.mounted and f.grounded is not True
+                or self.spawn_pin and not self.spawn_pin.confirmed):
+            return f, None
+        if (not f.mounted and not self.mounted_route and here.flat(end) <= 3
+                and abs(here.y-end.y) <= min(3.,self.strict_height)):
+            self.log("已在地面点位范围内 · 无需起飞")
+            return f,(here,end)
+        try:
+            try:
+                f, (source, mesh) = self.passage_query(f, (here,end), "GLIDE")
+            except airpath.QueryError as exc:
+                if (exc.code not in ("blocked","floor") or not self.spawn_pin or f.mounted
+                        or not self.spawn_pin.confirmed or here.flat(end)>MOUNT_DISTANCE):
+                    raise
+                f, (source, mesh) = self.passage_query(f,(here,end),"WALKTO")
+                self.log(f"刷新中心步行受限 · 改从同层可达一侧接近，距点位 {mesh[-1].flat(end):.2f} m")
+            raw_mesh = mesh
+            if f.mounted:
+                if self.spawn_pin:
+                    # The NavMesh ends on the ground. Keep the mounted
+                    # soles above it even when the rider sits high up.
+                    contact = XYZ(end.x,end.y+f.mount_below+1.05,end.z)
+                    mesh = (*ground_route.compact((*mesh[:-1],contact)),end)
+                else:
+                    mesh = ground_route.compact(mesh)
+            direct = (here, *(XYZ(p.x,p.y,p.z) for p in points[1:]))
+            # A two-point local preview has already omitted the redundant
+            # vertical pair. Compare against the original airborne alternative.
+            if len(direct) == 2 and terrain_routes.level_link(direct):
+                direct = (here, XYZ(here.x,here.y+terrain_routes.ALTITUDE,here.z),
+                          XYZ(end.x,end.y+terrain_routes.ALTITUDE,end.z), end)
+            air = ground_route.seconds(direct, board=not f.mounted)
+            ground = ground_route.seconds(mesh[:-1] if f.mounted and self.spawn_pin else mesh,
+                                          walk=not f.mounted)
+            label = {"UNITY":"Unity 导航网格", "WORLD":"世界地面导航网格", "DIRECT":"直连地面"}[source]
+            if not blocked and ground > air + .01:
+                self.log(f"{label}预计 {ground:.2f} 秒 · 飞行 {air:.2f} 秒 · 选用飞行")
+                return f,None
+            if f.mounted:
+                # NavMesh is for pedestrians. Recheck the actual rider and
+                # mount all the way to the arrival boundary before changing legs.
+                path = Path(mesh,preserve=True,strict=True,strict_height=self.strict_height)
+                if self.mounted_route:
+                    path.hover_stops = tuple(p for p in terrain_routes.hover_stops(f.world).values()
+                                             if p.distance(path.end) < .05)
+                check = airpath.FlightWindow(path,path.length,self.zones,arrival=self.flight_arrival(path))
+                last = check.approach(mesh[-2],mesh[-1],path.length)
+                cast = mesh[:-1] if len(mesh)>2 and last.distance(mesh[-2]) < .001 else (*mesh[:-1],last)
+                f, clear = self.passage_query(f,cast,"SWEEP")
+                if clear.status == "HIT" and self.spawn_pin:
+                    # Near the foot of a slope a straight line to the
+                    # ground crosses the slope before the arrival circle.
+                    # Search through the mesh corners with room for the rig.
+                    here = XYZ(*f.mount_feet)
+                    contact = XYZ(end.x,end.y+f.mount_below+1.05,end.z)
+                    samples = [p for p in raw_mesh[1:-1] if p.flat(end)>.5 and p.flat(here)>.5]
+                    f, repaired = self.passage_query(f,(here,*samples,contact),"MEND")
+                    mesh = (*repaired.flight,end)
+                    ground = ground_route.seconds(repaired.flight)
+                    self.log(f"{label}局部绕障 · 正反向复查角色和坐骑后保留 {len(repaired.flight)} 点")
+                    if not blocked and ground > air+.01 and len(points)>2:
+                        self.log(f"地面绕行预计 {ground:.2f} 秒 · 飞行 {air:.2f} 秒 · 选用飞行")
+                        return f,None
+                elif clear.status != "CLEAR":
+                    self.log(f"{label}坐骑净空不足 · 继续规划空中绕行")
+                    return f,None
+            elif f.grounded is not True or f.swimming or f.mount != 0:
+                return f,None
+            self.surface_route = source
+            kind = "骑乘低飞" if f.mounted else "步行"
+            self.log(f"{label}预计 {ground:.2f} 秒 · 飞行 {air:.2f} 秒 · 选用{kind}")
+            return f, mesh
+        except airpath.QueryError as exc:
+            if exc.code=="moved":
+                latest = getattr(exc,"frame",f)
+                if (latest.world!=f.world or latest.mode!="play" or latest.swimming
+                        or not self.travel_clear(latest)):
+                    raise RetrySegment(f"地面路线复查时状态变化 · {exc}") from exc
+                if refreshed:
+                    return latest,None
+                self.log("地面规划期间位置变化 · 从实际脚底复核")
+                return self.choose_surface(self.next(latest),points,blocked=blocked,refreshed=True)
+            if exc.code not in ("floor","blocked","unloaded","changed"):
+                raise RetrySegment(f"地面路线复查失败 · {exc}") from exc
+            self.log(f"未获得可通行地面路线 · {exc}")
+            f = self.next(f)
+            if f.mount == 0 and f.in_battle is False and not f.swimming:
+                f = self.restore_ride(f,initial=True)
+                if f.mounted:
+                    return self.choose_surface(f,points,blocked=blocked)
+            return f,None
+
+    def follow_geometry(self, f, goal, route):
+        """Follow the selected geometry without querying flight collisions."""
         if not route:
             return self.approach(f, goal, keep_mount=self.transit)
         points = route.points
-        if (self.auto_terrain or self.drawing) and len(points) >= 2:
+        if (self.auto_terrain or self.drawing or f.foot_sweep) and len(points) >= 2:
             if self.auto_terrain and terrain_routes.high_exit(points):
                 # The generator deliberately omits these incomplete cave
                 # edges from the map. Do not execute an unbuilt connection.
@@ -3265,7 +5850,10 @@ class Travel:
             if self.auto_terrain and len(points) > 2:
                 import safe_route
                 adjusted = points
-                if self.pass_through and self.next_station is not None:
+                # A real stop keeps its original XYZ even when the next
+                # task follows immediately. Only bypass a landing for a
+                # skipped station or a legacy, centre-based recording.
+                if self.pass_through and self.next_station is not None and not f.foot_sweep:
                     adjusted = terrain_routes.pass_over(points)
                 if (f.mounted and not (self.mounted_route and f.mount_feet)
                         and not self.departure and (self.rejoin_route or self.live_start)
@@ -3293,7 +5881,8 @@ class Travel:
             # saved heights, including on links for which flight is optional.
             saved = self.strict, self.strict_height, self.following_vertices
             self.strict, self.following_vertices = True, True
-            self.strict_height = min(1.1, self.strict_height)
+            if not self.mounted_route and not f.foot_sweep:
+                self.strict_height = min(1.1, self.strict_height)
             try:
                 return self.replay(route, f)
             finally:
@@ -3357,6 +5946,16 @@ class Travel:
             f = self.finish_battle(f)
         if long_leg and f.mount == 0 and not self.combat_blocks_mount(f):
             f = self.restore_ride(f, goal, initial=True)
+        if f.mounted and f.foot_sweep:
+            from safe_route import Flight, guide
+            sole = flight_feet(f)
+            line[0] = XYZ(sole.x,sole.y,sole.z)
+            if self.zones:
+                line = guide(line, f.world, zones=self.zones)
+            f = self.replay(Flight(line,False),f,direct=True)
+            if keep_mount or self.transit or not f.mounted:
+                return f
+            f = self.dismount()
         start = time.monotonic()
         progress = last_report = start
         best = math.inf
@@ -3497,7 +6096,7 @@ class Travel:
                         now,
                         advancing=bool(self.held & MOVE_DIRECTIONS),
                         ride_seq=self.ride_seq,
-                        boosting=not f.boost_ready or now - self.last_boost < f.sprint_duration,
+                        boosting=False,
                     )
                 )
             ):
@@ -3545,21 +6144,5 @@ class Travel:
                     if dist <= 3.5:
                         keys.update(toward(f, goal, pan))
                 self.keys(watch.steer(f, keys))
-                if not f.boost_ready:
-                    self.boost_armed = True
-                if (
-                    f.boost_ready
-                    and len(watch.cruise) >= 2
-                    and self.boost_armed
-                    and now - self.last_boost > f.sprint_duration
-                    and dist > 55
-                    and now - start > 0.5
-                    and error - best < 1
-                    and abs(f.forward[1]) < 0.45
-                ):
-                    self.log("飞行加速就绪，按 Shift")
-                    self.d.key(vk.VK_SHIFT)
-                    self.last_boost = now
-                    self.boost_armed = False
             else:
                 self.sprint(f, keys, dist, now)

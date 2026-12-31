@@ -139,7 +139,7 @@ enabled=true
         self.installed["mod.ini"] = self.manifest
         self.reloading = None
 
-    def connect(self, *, background=False):
+    def connect(self, *, background=False, dynamic_preview=False):
         if self.reloading is not None:
             raise ValueError("正在自动重载助手读取模块")
         if not valid(self.root):
@@ -152,9 +152,36 @@ enabled=true
         if background:
             controller = (BASE / "background.lua").read_text("utf8").replace("__PROFILE__", folder)
             overlay = controller + "\n" + overlay
-        planner = (BASE / "airpath_session.lua").read_text("utf8").replace("__PROFILE__", folder)
+        if dynamic_preview and background:
+            raise ValueError("动态预览不能接管移动")
+        session = "dynamic_preview.lua" if dynamic_preview else "airpath_session.lua"
+        planner = (BASE / session).read_text("utf8").replace("__PROFILE__", folder)
         planner = planner.replace("-- AIR_QUERY", (BASE / "airpath.lua").read_text("utf-8-sig"))
-        overlay += "\n" + planner
+        if dynamic_preview:
+            planner = planner.replace("-- DRIVE_MODULE", (BASE / "route_drive.lua").read_text("utf8"))
+        else:
+            planner = planner.replace("-- FIXED_SWEEP", (BASE / "fixed_sweep.lua").read_text("utf8"))
+            planner = planner.replace("-- NETWORK_MODULE", (BASE / "sweep_network.lua").read_text("utf8"))
+        planner = planner.replace("-- FOLLOW_MODULE", (BASE / "route_follow.lua").read_text("utf8"))
+        if dynamic_preview:
+            overlay = overlay.replace("-- DYNAMIC_PREVIEW", planner)
+        else:
+            overlay = overlay.replace("-- DYNAMIC_PREVIEW", """
+                local active=rawget(_G,'KiboAirPath')
+                if active and active.world==world and active.fixed and active.fixed.rows then
+                    pcall(function()
+                        local status=folder..'preview.status'
+                        if S.IO.File.Exists(status) and S.IO.File.Exists(active.file)
+                                and S.IO.File.ReadAllText(active.file)==active.data then
+                            v.liveHeader=S.IO.File.ReadAllText(status):gsub('^(%d+) %S+ ', '%1 fixed:end ')
+                            liveRows=active.fixed.rows
+                        end
+                    end)
+                end
+            """)
+            overlay += "\n" + planner
+        overlay = (BASE / "flight_lane.lua").read_text("utf8") + "\n" + overlay
+        files["reader.lua"] = files["reader.lua"].replace(b"__PROFILE__", folder.encode("utf8"))
         files["reader.lua"] = files["reader.lua"].replace(b"-- ROUTE_PREVIEW", overlay.encode("utf8"))
         files["mod.ini"] = self.manifest
         if not self.owned and not self.lock.tryLock(0):

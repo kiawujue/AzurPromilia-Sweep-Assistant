@@ -69,17 +69,18 @@ def start(
     origin=None,
     transfers=None,
     family=False,
-    recorded=False,
     shared=None,
     combat_targets=None,
+    itinerary=None,
     mixed=None,
     system=False,
     scheduled=False,
     next_sweep=False,
-    precise=None,
     task_started=None,
     test_path=False,
+    boss_types=None,
     chest_route=None,
+    egg_route=None,
     special_task=None,
     scan_maps=False,
     daily_scan=False,
@@ -118,8 +119,6 @@ def start(
         args.append("--scheduled")
         if sweep and next_sweep:
             args.append("--next-sweep")
-        if precise is not None:
-            args.append("--precise" if precise else "--normal-navigation")
     if task_started is not None:
         args.extend(["--task-started", str(task_started)])
     if test_path:
@@ -130,8 +129,6 @@ def start(
         args.append("--from-menu")
     if shared:
         args.extend(["--shared", json.dumps(shared, separators=(",", ":"))])
-    if recorded:
-        args.extend(["--recorded-sweep", recorded])
     if family:
         args.append("--family")
     if pet:
@@ -159,6 +156,13 @@ def start(
         args.append("--pause")
     elif resume_only:
         args.append("--resume")
+    elif egg_route is not None:
+        from eggs import validate
+        token, types = egg_route
+        args.extend(["--eggs", token, ",".join(validate(types))])
+    elif boss_types is not None:
+        from boss_sweep import validate
+        args.extend(["--boss-sweep", ",".join(validate(boss_types))])
     elif scan_maps:
         args.append("--scan-maps")
         if daily_scan:
@@ -176,7 +180,13 @@ def start(
     payload = None
     mix_file = None
     combat_file = None
+    plan_file = None
     try:
+        if itinerary:
+            token = uuid4().hex
+            plan_file = DATA / f"itinerary-{token}.json"
+            plan_file.write_text(json.dumps(itinerary, allow_nan=False), "utf8")
+            args.extend(["--itinerary", token])
         if combat_targets:
             token = uuid4().hex
             combat_file = DATA / f"combat-{token}.json"
@@ -202,6 +212,8 @@ def start(
         )
         return result["hProcess"]
     except Exception:
+        if plan_file:
+            plan_file.unlink(missing_ok=True)
         if combat_file:
             combat_file.unlink(missing_ok=True)
         if mix_file:

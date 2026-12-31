@@ -1,5 +1,7 @@
 """Single worker, one outstanding request. Never dispatch to the desktop."""
 import ctypes
+from ctypes import wintypes
+import threading
 import math
 import os
 import time
@@ -28,6 +30,41 @@ def stop_pressed():
 
 def reset_shortcut():
     win32api.GetAsyncKeyState(win32con.VK_F5 if enabled else win32con.VK_ESCAPE)
+
+
+class StopShortcut:
+    """Latch a brief Ctrl+F5 even when the worker is waiting for a game reply."""
+
+    def __init__(self):
+        self.pressed = threading.Event()
+        self.closed = threading.Event()
+        self.ready = threading.Event()
+        self.thread = threading.Thread(target=self._listen, name="Ctrl+F5", daemon=True)
+        self.thread.start()
+        self.ready.wait(.3)
+
+    def _listen(self):
+        user = ctypes.windll.user32
+        # Register only for the lifetime of this background worker. If another
+        # application owns the chord, leave it alone and sample the held keys.
+        registered = user.RegisterHotKey(None, 1, 0x4002, win32con.VK_F5)  # NOREPEAT | CONTROL
+        self.ready.set()
+        msg = wintypes.MSG()
+        try:
+            while not self.closed.is_set():
+                hot = registered and user.PeekMessageW(
+                    ctypes.byref(msg), None, win32con.WM_HOTKEY, win32con.WM_HOTKEY, 1)
+                if (hot and msg.wParam == 1) or (not registered and stop_pressed()):
+                    self.pressed.set()
+                    return
+                self.closed.wait(.01)
+        finally:
+            if registered:
+                user.UnregisterHotKey(None, 1)
+
+    def close(self):
+        self.closed.set()
+        self.thread.join(.3)
 
 
 KEYS = {n: chr(n) for n in range(65, 91)}
@@ -125,21 +162,28 @@ class CameraFeedback:
         self.previous = None
         self.misses = self.resets = 0
 
-    def recover(self, frame, log):
+    def recover(self, frame, log, *, flying=False):
         if not enabled or not frame.forward:
             return False
-        x, _, z = frame.forward
+        x, y, z = frame.forward
         yaw = math.degrees(math.atan2(x, z))
+        pitch = math.degrees(math.atan2(y, math.hypot(x,z)))
         previous = self.previous
-        self.previous = frame.seq, yaw
+        self.previous = frame.seq, yaw, pitch
         if previous is None or previous[0] == frame.seq:
             return False
-        if abs(math.remainder(yaw - previous[1], 360)) >= 0.6:
+        if (abs(math.remainder(yaw - previous[1], 360)) >= .6
+                or flying and abs(pitch-previous[2]) >= .6):
             self.misses = 0
             return False
         self.misses += 1
-        if (self.misses < 3 or self.resets >= 2 or frame.locked
-                or channel.held.intersection(("left", "middle", "right", "mapdrag"))):
+        if self.misses < 3 or self.resets >= 2 or frame.locked:
+            return False
+        if channel.held and not (flying and frame.mounted and frame.in_battle is False
+                and not frame.swimming and frame.walk_enabled is not False
+                and frame.top_page in ("","pageMainCity") and (frame.mount_speed or 0)>2.
+                and channel.held & {65,68,83,87}
+                and channel.held <= {65,68,83,87,17,162,32}):
             return False
         channel.send("recenter")
         self.resets += 1
@@ -196,6 +240,14 @@ class Channel:
                     raise
                 raise MotionLeaseTimeout(pid, exc) from exc
 
+    def resume_motion(self, held, side=0):
+        """Refresh only the same active flight controls, without releasing direction."""
+        if (not self.pid or held != self.held or not held
+                or held - {65, 68, 83, 87, 17, 162, 32}):
+            return False
+        self.send("resume", (side > 0) - (side < 0))
+        return True
+
     def send(self, op, *args):
         if not self.pid:
             raise RuntimeError("Lua 后台输入未连接或已停止")
@@ -223,9 +275,11 @@ class Channel:
                 except (OSError, UnicodeError):
                     reply = ""
                 if reply == tag + " OK":
-                    self.last = time.monotonic()
                     if op == "turn":
-                        self.last_turn = self.last
+                        # A mouse-only update never refreshes the keyboard.
+                        self.last_turn = time.monotonic()
+                    elif op in ("buttons", "resume"):
+                        self.last = time.monotonic()
                     return
                 if reply.startswith(tag + " ERR ") and reply.endswith("\n"):
                     error = reply[len(tag + " ERR "):].strip()

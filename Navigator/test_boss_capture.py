@@ -86,7 +86,8 @@ class BossCaptureTests(TestCase):
         self.driver.pause.side_effect = self.sim.sleep
         self.driver.key.side_effect = self.toggle_capture
         self.runner = catching.Catcher(
-            self.driver, catch_rules.active([catch_rules.Rule((BOSS.key,), enabled=True)]), Mock()
+            self.driver, catch_rules.for_station(catch_rules.Rules(
+                [catch_rules.Rule((BOSS.key,), enabled=True)], catch_boss=True), SPOT), Mock()
         )
         self.runner.inputs = self.sim
         self.runner.watch = Mock()
@@ -102,6 +103,12 @@ class BossCaptureTests(TestCase):
         self.active = False
         self.thrown = False
         self.reject = 0
+
+    def test_disabled_global_option_overrides_species_rule(self):
+        rules = catch_rules.Rules([catch_rules.Rule((BOSS.key,), enabled=True)], catch_boss=False)
+        self.assertFalse(catch_rules.for_station(rules, SPOT))
+        self.assertEqual(catching.choose(SPOT, catch_rules.active(rules), self.snapshot(), self.f, set()),
+                         (None, None))
 
     def toggle_capture(self, key):
         self.assertEqual(key, ord("G"))

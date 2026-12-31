@@ -1,12 +1,19 @@
 -- The standalone preview supplies a numeric header. The session also passes
 -- options for short ground checks, local planning and protected areas.
 local options=... or {}
+-- A streaming boundary can move. Use the same full mounted clearances
+-- as SHORTCUT, but never treat a projected sample as the destination.
+local prefix=options.sweep=='PREFIX'
+if prefix then options.sweep='SHORTCUT' end
 local U=CS.UnityEngine
 local V=U.Vector3
 local P=U.Physics
 local ignore=U.QueryTriggerInteraction.Ignore
 -- Static scenery, water, world objects, air walls, terrain, brush, height limits.
 local mask=1+16+512+1024+4096+16384+131072
+-- Only a measured pedestrian GLIDE may wade. Its floor samples check
+-- water depth separately. Every flight sweep retains the water layer.
+if (options.sweep=='GLIDE' or options.sweep=='BOARD' or options.sweep=='WALKTO') and options.wadeDepth then mask=mask-16 end
 local W=CS.Lens.Gameplay.Modules.Azur.AzurWorld
 local E=CS.Lens.Gameplay.Modules.BigWorld.EntityManager
 local function here()
@@ -25,6 +32,7 @@ local tick
 -- Keep the game responsive. Movement is waiting for this answer, whereas
 -- the editor can afford more slices while the user works elsewhere.
 local interactive=options.rolling or options.depart or options.walk or options.dock or options.drop or options.park
+    or options.sweep
 local slice=interactive and 0.0026 or 0.0018
 local function budget()
     calls=calls+1
@@ -41,6 +49,7 @@ local flight,straight,approach,launch,walker,hover,graphRadius,mounted,minimumLi
 -- mount have different axes and offsets. Keep their rounded ends separate.
 local function ridingProfile(hero,ride,ref)
     local shapes={}
+    local pose={capsules={}}
     local reach,foot=0,0
     local bodies={}
     local sole
@@ -59,18 +68,28 @@ local function ridingProfile(hero,ride,ref)
         local h=math.max(0,c.height*along*0.5-r)
         if r<0.05 or r>5 or h+r>6 then return end
         local center=t:TransformPoint(c.center)
-        local y=center.y-math.abs(axis.y)*h-r
-        if not sole or y<sole.y then sole=V(center.x,y,center.z) end
-        bodies[#bodies+1]={center=center,axis=axis,h=h,r=r}
+        local bottom=V(center.x,center.y-math.abs(axis.y)*h-r,center.z)
+        -- Use exactly the anchor published as MOUNT_FEET. Disabled map
+        -- colliders have no bounds, so reconstruct those from the pose.
+        if c.enabled and c.bounds and c.bounds.min and c.bounds.size.y>=0.1 then
+            local b=c.bounds
+            bottom=V(b.center.x,b.min.y,b.center.z)
+        end
+        if entity==hero then sole=bottom end
+        bodies[#bodies+1]={center=center,axis=axis,h=h,r=r,bottom=bottom.y}
     end
-    -- Chest waypoints describe the bottom of the combined physical rig.
-    -- Rebase both capsules together before adding any clearance padding.
-    if options.mountedOnly then ref=sole end
+    -- Keep the route at the hero's sole. A seated mount can extend metres
+    -- below it. Rebase both bodies together, preserving that entire volume.
+    if options.mountedOnly then
+        if heroSole then sole=heroSole(hero,sole) end
+        ref=sole
+    end
     for _,part in ipairs(bodies) do
         local axis,h,r=part.axis,part.h,part.r
         local d=part.center-ref
         local lo,hi=d-axis*h,d+axis*h
         if lo.y>hi.y then lo,hi=hi,lo end
+        pose.capsules[#pose.capsules+1]={lo=lo,hi=hi,r=r}
         local offset=math.sqrt(math.max(lo.x^2+lo.z^2,hi.x^2+hi.z^2))
         local padding=0.12
         -- Idle animation moves the collider slightly relative to the tracked
@@ -87,27 +106,44 @@ local function ridingProfile(hero,ride,ref)
         -- Bound yaw without extending the bottom into the platform. First
         -- try a single conservative capsule, then resolve tight spots using
         -- overlapping positions around the axis of rotation.
-        local body={lo=V(0,lo.y,0),hi=V(0,hi.y,0),r=r+padding+offset}
+        local below=math.max(0,ref.y-part.bottom)
+        if options.mountedOnly then foot=math.max(foot,below) end
+        -- Clip only artificial padding at each body's physical bottom.
+        -- In particular never clip the lower mount to the rider's feet.
+        local function padded(a,b,size)
+            if options.mountedOnly then
+                local bottom=size+0.012-below
+                if a.y<bottom then a=V(a.x,bottom,a.z) end
+                if b.y<bottom then b=V(b.x,bottom,b.z) end
+            end
+            return {lo=a,hi=b,r=size}
+        end
+        -- Leave steering room on a newly generated flight. Do not enlarge
+        -- the parked pose used exclusively for a straight takeoff.
+        if options.sweep=='SHORTCUT' then padding=padding+0.45 end
+        local body=padded(V(0,lo.y,0),V(0,hi.y,0),r+padding+offset)
         if offset>0.08 then
             local n=math.min(32,math.max(8,math.ceil(math.pi*offset/0.09)))
             -- Cover the arc between adjacent orientations, including a
             -- horizontal or tilted capsule with off-axis endpoints.
             local margin=math.max(padding,2*offset*math.sin(math.pi/(2*n))+(upright and 0.09 or 0))
-            body.r=r+margin+offset
+            -- This broad phase must enclose even the bottom of every
+            -- off-axis cap. A hit is resolved against the rotated pair.
+            body={lo=V(0,lo.y,0),hi=V(0,hi.y,0),r=r+margin+offset}
             for i=1,n do
                 local angle=2*math.pi*i/n
                 local cs,sn=math.cos(angle),math.sin(angle)
                 local function rotate(p)
                     return V(p.x*cs-p.z*sn,p.y,p.z*cs+p.x*sn)
                 end
-                body[i]={lo=rotate(lo),hi=rotate(hi),r=r+margin}
+                body[i]=padded(rotate(lo),rotate(hi),r+margin)
             end
         end
         reach=math.max(reach,body.r)
-        foot=math.max(foot,(body[1] or body).r-lo.y)
+        if not options.mountedOnly then foot=math.max(foot,(body[1] or body).r-lo.y) end
         shapes[#shapes+1]=body
     end
-    return {capsules=shapes,foot=foot},reach,foot
+    return {capsules=shapes,foot=foot,sole=sole,pose=pose},reach,foot
 end
 
 local function profile()
@@ -141,6 +177,17 @@ local function profile()
     local ok,h=pcall(collider,hero)
     if not ok or not h then h={0.5,0,1.75} end
     walker={layer(h[1]+0.5,0.17,math.max(h[3],1.75)+0.15,0.75)}
+    if options.sweep then
+        -- A hanging hero is offset from GetPosition(). Use the dimensions
+        -- of the hero alone for a prospective walking passage.
+        local c=hero.characterMovement.collider
+        if c and c.enabled and not c.isTrigger then
+            local e=c.bounds.extents
+            local r=math.max(0.42,e.x,e.z)+0.16
+            local hgt=math.max(1.8,e.y*2)+0.15
+            walker={capsules={{lo=V(0,r+0.11,0),hi=V(0,math.max(r+0.11,hgt-r),0),r=r}}}
+        end
+    end
     local ride
     if hero.data.OnMount and hero.data.mountPetEntity and hero.data.mountPetEntity:IsValid() then
         ride=hero.data.mountPetEntity.entity
@@ -307,6 +354,17 @@ end
 -- vertical exit check the live capsules and oriented meshes in place.
 local function verticalExit(a,b)
     if transit(launch,a,b) then return true end
+    if options.mountedOnly and flight.pose then
+        -- A transfer can leave the stationary mount against the pad rim.
+        -- At this one live origin, sweep the two real, unrotated capsules
+        -- straight up. A turn is permitted only at a fully clear upper end.
+        local sole=flight.sole
+        if (sole-a).magnitude>.22 or (b.x-a.x)^2+(b.z-a.z)^2>.16^2
+                or b.y<=sole.y+.20 or not fits(flight,b) then return false end
+        local top=V(sole.x,b.y,sole.z)
+        return fits(flight,top) and transit(flight.pose,sole,top)
+            and transit(flight,top,b)
+    end
     if not mounted or (a-here()).magnitude>0.25 or b.y<=a.y then return false end
     local hero=E.ControllingHeroEntity.entity
     local mount=hero.data.mountPetEntity.entity
@@ -389,17 +447,17 @@ local function verticalExit(a,b)
 end
 -- Clip the segment below each protected cylinder's ceiling. Endpoints
 -- alone cannot rule out crossing a boss arena on a sloped shortcut.
-local function protected(a,b)
+local function protected(a,b,margin,only)
     if not options.zones then return false end
     local ax,ay,az,bx,by,bz=a.x,a.y,a.z,b.x,b.y,b.z
     local dx,dz=bx-ax,bz-az
     for _,z in ipairs(options.zones) do
-        if math.min(ay,by)<z.top then
+        if (not only or only==z) and math.min(ay,by)<z.top then
             local x,y=ax-z.x,az-z.z
             local t=math.min(1,math.max(0,-(x*dx+y*dz)/math.max(0.0001,dx*dx+dz*dz)))
             if ay>=z.top then t=math.max(t,(z.top-ay)/(by-ay))
             elseif by>=z.top then t=math.min(t,(z.top-ay)/(by-ay)) end
-            if (x+t*dx)^2+(y+t*dz)^2<z.r^2 then return true end
+            if (x+t*dx)^2+(y+t*dz)^2<(z.r+(margin or 0))^2 then return true,z end
         end
     end
     return false
@@ -413,12 +471,17 @@ local function clear(a,b,r,shape)
         and (r<radius or sweep(shape or flight,a,b))
 end
 local function near(a)
-    return (a.x-start.x)^2+(a.z-start.z)^2<=110^2
+    local range=options.sweep=='SHORTCUT' and 220 or 110
+    return (a.x-start.x)^2+(a.z-start.z)^2<=range^2
 end
 local function loaded(a)
     budget()
-    -- No solid terrain evidence, or near the streaming frontier: never mark clear.
-    return near(a) and P.Raycast(flight.foot and a+V(0,0.16,0) or a,V(0,-1,0),200,4097,ignore)
+    -- The endpoint probe spans 120 m above the route to 360 m below.
+    -- Use its lower limit on high crossings too. A 200 m cutoff creates
+    -- a band of UNKNOWN points above a loaded valley. Still require a
+    -- real hit below every sample; the body sweeps are independent.
+    return near(a) and P.Raycast(flight.foot and a+V(0,0.16,0) or a,V(0,-1,0),
+                                options.mountedOnly and 360 or 200,4097,ignore)
 end
 local function streamed(p)
     budget()
@@ -446,7 +509,15 @@ end
 local function coverage(a,b)
     local n=math.max(1,math.ceil((b-a).magnitude/4))
     for j=0,n do
-        if not loaded(a+(b-a)*(j/n)) then return false end
+        local p=a+(b-a)*(j/n)
+        if not loaded(p) then return false end
+        -- A long preflight chord also needs loaded terrain on both
+        -- shoulders. Never take an empty cast in a missing tile as clearance.
+        if options.sweep=='SHORTCUT' and (p.x-start.x)^2+(p.z-start.z)^2>110^2 then
+            local d=b-a
+            local side=V(-d.z,0,d.x).normalized*3
+            if not streamed(p+side) or not streamed(p-side) then return false end
+        end
     end
     return true
 end
@@ -479,6 +550,7 @@ end
 -- support point, never an arbitrary collision beside a wall or below ground.
 local supports={}
 local function ridingOrigin(p)
+    if options.mountedOnly then return fits(flight,p) and p end
     if supports[p]~=nil then return supports[p] end
     if fits(flight,p) then return p end
     local floor=groundAt(p)
@@ -494,6 +566,19 @@ local function ridingOrigin(p)
 end
 
 local function markerClear(a,b,u,v)
+    if options.mountedOnly then
+        -- Trace the sole even in the gap between two offset colliders.
+        -- Only the numerical skin clears a coplanar support surface.
+        local skin=V(0,0.012,0)
+        if (b-a).magnitude>=0.0001 then
+            budget()
+            if P.Linecast(a+skin,b+skin,mask,ignore) then return false end
+            budget()
+            if P.Linecast(b+skin,a+skin,mask,ignore) then return false end
+        end
+        local cap=V(0,0.067,0)
+        return verified(a+cap,b+cap,0.055)
+    end
     -- Sweep the displayed chord independently of the raised rider. Cast
     -- from both ends: a one-sided mesh may only be visible on the way out.
     if (b-a).magnitude<0.0001 then return true end
@@ -510,7 +595,22 @@ end
 
 local function ridingChord(a,b)
     local u,v=ridingOrigin(a),ridingOrigin(b)
-    return u and v and markerClear(a,b,u,v) and not protected(u,v) and transit(flight,u,v)
+    if not (u and v and markerClear(a,b,u,v) and not protected(u,v) and transit(flight,u,v)) then
+        return false
+    end
+    if options.sweep=='SHORTCUT' then
+        local d=v-u
+        local run=math.sqrt(d.x*d.x+d.z*d.z)
+        if run>3 and math.abs(d.y)>math.max(9,2.15*run) then return false end
+        -- A tangent to a ridge is not enough for a moving mount. Reserve
+        -- vertical tracking error along the interior, keeping real contacts.
+        if run>6 then
+            local trim=d*(math.min(.25,3/run))
+            local down=V(0,.45,0)
+            if not transit(flight,u+trim-down,v-trim-down) then return false end
+        end
+    end
+    return true
 end
 
 -- A ground coordinate is not a flying coordinate. Sample the floor layer
@@ -675,14 +775,26 @@ local function failedRepair(reason)
     end
     return 'ERR '..reason
 end
-local function walkLine(a,b)
+local function walkLine(a,b,strict)
     local previous,first
     local up=V(0,0.85,0)
-    local n=math.max(1,math.ceil((b-a).magnitude/1.15))
+    local n=math.max(1,math.ceil((b-a).magnitude/(strict and 0.40 or 1.15)))
     for i=0,n do
-        local point=groundAt(a+(b-a)*(i/n))
+        local at=a+(b-a)*(i/n)
+        local point=groundAt(at)
         if not point or not fits(walker,point) then return end
-        if previous and (math.abs(previous.y-point.y)>0.62
+        if strict then
+            if math.abs(point.y-at.y)>0.6 then return end
+            budget()
+            if options.wadeDepth then
+                local ceiling=math.max(2.5, options.wadeDepth+1)
+                local hits=P.RaycastAll(point+V(0,ceiling,0),V(0,-1,0),ceiling+.025,16,U.QueryTriggerInteraction.Collide)
+                for j=0,hits.Length-1 do
+                    if hits[j].point.y-point.y>options.wadeDepth+.00005 then return end
+                end
+            elseif P.Raycast(point+up,V(0,-1,0),0.9,16,ignore) then return end
+        end
+        if previous and (math.abs(previous.y-point.y)>(strict and 0.36 or 0.62)
                or not transit(walker,previous,point)
                or not verified(previous+up,point+up,0.55)) then return end
         first,previous=first or point,point
@@ -1014,26 +1126,38 @@ local function visible(a,b,r)
     end
     return clear(a,b,r) and (not avoidGaps or coverage(a,b))
 end
-local function graph(a,b,walking)
+local function graph(a,b,walking,rawPreview)
     -- Keep callbacks local. A late answer must not complete a later chord.
     local result,done
     local function found(list)
         if done then return end
         done=true
         if not list or list.Count<2 or list.Count>480 then return end
-        if (list[0]-a).magnitude>4 or (list[list.Count-1]-b).magnitude>2 then return end
+        if rawPreview and options.preview then
+            result={}
+            for i=0,list.Count-1 do result[#result+1]=list[i] end
+            return
+        end
+        local first,last=list[0],list[list.Count-1]
+        local batch=options.sweep=='ROUTES'
+        if (first-a).magnitude>(batch and 12 or 4) or (last-b).magnitude>(batch and 12 or 2) then return end
         result={a}
+        -- Preserve a graph's snapped entry and exit as provisional bends.
+        -- Neither one substitutes for the actual station / chest coordinate.
+        if batch and (first-a).magnitude>4 then result[#result+1]=first end
         for i=1,list.Count-2 do result[#result+1]=list[i] end
+        if batch and (last-b).magnitude>2 then result[#result+1]=last end
         result[#result+1]=b
     end
     local ok=pcall(function()
         local manager=CS.Lens.Gameplay.Modules.BigWorld.NavMeshManager
         local kind=walking and CS.PathFinder.GraphType.World or CS.PathFinder.GraphType.Air
         if walking and not CS.PathFinder.GraphType.World then done=true;return end
-        manager.CalculatePath(a,b,found,function() done=true end,walking and 0.65 or graphRadius,1,kind)
+        local clearance=walking and .65 or (options.preview and not mounted and 1.7 or graphRadius)
+        manager.CalculatePath(a,b,found,function() done=true end,clearance,1,kind)
     end)
     if not ok then return end
-    local untilTime=U.Time.realtimeSinceStartup+(walking and 0.45 or 1.2)
+    local untilTime=U.Time.realtimeSinceStartup+(options.preview and 1.5 or options.sweep=='ROUTES' and .40 or walking and 0.45 or 1.2)
     while not done and U.Time.realtimeSinceStartup<untilTime do coroutine.yield('WAIT') end
     done=true
     return result
@@ -1984,7 +2108,14 @@ local function checkedPath(path)
         local q=options.mountedOnly and v or rounded('%.5f')
         if saved and not coverage(saved,q) then return nil,'unloaded' end
         if saved and (not ridingChord(saved,q) or
-            (not options.mountedOnly and not ridingChord(shown,v))) then return nil,'changed' end
+            (not options.mountedOnly and not ridingChord(shown,v))) then
+            -- The parked, unrotated mount may clear a straight lift before
+            -- it has room to turn. Only permit the actual departure column.
+            if not (i==2 and options.sweep=='SHORTCUT' and mounted and flight.pose
+                    and q.y>saved.y+.2 and (q.x-saved.x)^2+(q.z-saved.z)^2<.0001
+                    and not protected(saved,q) and markerClear(saved,q,saved,q)
+                    and verticalExit(saved,q)) then return nil,'changed' end
+        end
         saved,shown=q,v
         local fmt=options.mountedOnly and '%.3f %.3f %.3f %s' or '%.5f %.5f %.5f %s'
         out[#out+1]=string.format(fmt,q.x,q.y,q.z,i==1 and 'START' or 'CLEAR')
@@ -1992,10 +2123,151 @@ local function checkedPath(path)
     return table.concat(out,'\n')
 end
 
+-- Search left, right, above and below a blocked chord. Subcasts
+-- locate the first and last obstruction even if both endpoints are clear.
+-- Distances include the entry and return legs, in full 3D.
+local function bypasses(a,b,limit,single)
+    local delta=b-a
+    local run=math.sqrt(delta.x^2+delta.z^2)
+    local result={}
+    if run<1.5 or not ridingOrigin(a) or not ridingOrigin(b) then return result end
+    -- A straight line through a hillside can be below its surface. Only
+    -- the actual candidate needs support below it, including the lifted arc.
+    if not limit and not coverage(a,b) then return result end
+    local function lip(p,q)
+        local lo,hi=0,1
+        for _=1,8 do
+            local mid=(lo+hi)*0.5
+            if ridingChord(p,p+(q-p)*mid) then lo=mid else hi=mid end
+        end
+        return lo
+    end
+    local first,last=lip(a,b),1-lip(b,a)
+    local left=V(-delta.z/run,0,delta.x/run)
+    local function search(name,axis)
+        local best,cost,params=nil,limit or math.huge
+        local function point(t,w)
+            local p=a+delta*t+axis*w
+            local function snap(x) return tonumber(string.format('%.3f',x)) end
+            return V(snap(p.x),snap(p.y),snap(p.z))
+        end
+        local function attempt(t,u,w)
+            if single~=nil and (t==u)~=single then return end
+            if t<0 or u>1 or u<t or w<0.5 then return end
+            local p=point(t,w)
+            local path=t==u and {a,p,b} or {a,p,point(u,w),b}
+            local distance=length(path)
+            if distance>=cost then return end
+            for i=2,#path do
+                if not ridingChord(path[i-1],path[i]) then return end
+            end
+            if limit then
+                for i=2,#path do
+                    if not coverage(path[i-1],path[i]) then return end
+                end
+            elseif not checkedPath(path) then return end
+            best,cost,params=path,distance,{t,u,w}
+        end
+        local mid=(first+last)*0.5
+        for _,w in ipairs(limit and {1,2,3,4,5.5,7,9,11,16,23,32,44} or {1.5,3,4.5,6,8,11,15,20}) do
+            -- Project the offset perpendicular to the chord. An upward
+            -- offset on an incline is partly along the direction of travel.
+            local offset=axis.y==0 and w or w*run/delta.magnitude
+            if limit and 2*math.sqrt((delta.magnitude/2)^2+offset^2)>=cost+.002 then break end
+            -- An obstruction near one end can need an immediate sideways
+            -- move. For a long wall use two turns along its outer edge.
+            attempt(mid,mid,w)
+            if limit then attempt(.5,.5,w) end
+            attempt(first,first,w)
+            attempt(last,last,w)
+            attempt(first,last,w)
+            attempt(math.max(0,first-3/run),math.min(1,last+3/run),w)
+            if best and not limit and 2*math.sqrt((delta.magnitude/2)^2+w^2)>=cost then break end
+        end
+        for _,step in ipairs({2,1,0.5,0.25}) do
+            if not params then break end
+            local t,u,w=params[1],params[2],params[3]
+            local d=step/run
+            attempt(t,u,w-step)
+            attempt(t+d,u+d,w)
+            attempt(t-d,u-d,w)
+            if t~=u then
+                attempt(t+d,u,w)
+                attempt(t,u-d,w)
+            end
+        end
+        if best then
+            result[#result+1]={name=name,path=best,distance=cost}
+            if limit then limit=cost end
+        end
+    end
+    search('LEFT',left)
+    search('RIGHT',left*(-1))
+    search('OVER',V(0,1,0))
+    search('UNDER',V(0,-1,0))
+    table.sort(result,function(x,y)
+        if x.distance~=y.distance then return x.distance<y.distance end
+        local sideX=x.name=='LEFT' or x.name=='RIGHT'
+        local sideY=y.name=='LEFT' or y.name=='RIGHT'
+        if sideX~=sideY then return sideX end
+        return x.name<y.name
+    end)
+    return result
+end
+
+local function alternatives(a,b)
+    local choices=bypasses(a,b)
+    if #choices==0 then return 'ERR blocked' end
+    local rows={'OPTIONS'}
+    for _,choice in ipairs(choices) do
+        rows[#rows+1]=choice.name..' '..#choice.path
+        for _,p in ipairs(choice.path) do
+            rows[#rows+1]=string.format('%.6f %.6f %.6f',p.x,p.y,p.z)
+        end
+    end
+    return table.concat(rows,'\n')
+end
+
+-- Pull a free bend toward the straight chord, staying on the verified side.
+-- Keep the short-path steering reserve. Do not move vertical takeoff gates.
+local function trimFlight(path)
+    if #path<3 or #path>10 then return end
+    local out={}
+    for i,p in ipairs(path) do out[i]=p end
+    local i=2
+    while i<#out do
+        local a,p,b=out[i-1],out[i],out[i+1]
+        local d=b-a
+        if (p.x-a.x)^2+(p.z-a.z)^2<.01 or (p.x-b.x)^2+(p.z-b.z)^2<.01 then
+            i=i+1
+        elseif #out>3 and d.magnitude>.05 and ridingChord(a,b) and coverage(a,b) then
+            table.remove(out,i)
+        else
+            local t=math.max(0,math.min(1,V.Dot(p-a,d)/math.max(.0001,V.Dot(d,d))))
+            local diff=a+d*t-p
+            local lo,hi=0,1
+            for k=1,6 do
+                if (hi-lo)*diff.magnitude<.08 then break end
+                local u=(lo+hi)*.5
+                local q=p+diff*u
+                if (q-a).magnitude>.1 and (b-q).magnitude>.1 and
+                    ridingChord(a,q) and ridingChord(q,b) and coverage(a,q) and coverage(q,b) then
+                    lo=u
+                else
+                    hi=u
+                end
+            end
+            if lo>0 then out[i]=p+diff*lo end
+            i=i+1
+        end
+    end
+    if length(out)<length(path)-.002 then return checkedPath(out) end
+end
+
 -- Generated routes have no mandatory takeoff height. Search a visibility
 -- graph in the loaded scene, with the actual contacts as the two endpoints.
 -- Manually placed knots and TRACE requests never enter this search.
-local function systemFlight()
+local function systemFlight(approach,lifted)
     local function contact(p,fixed,low,chest,pin)
         if low then return low[1] end
         if not fixed then return p end
@@ -2014,8 +2286,8 @@ local function systemFlight()
         local _,q=gate(p,p==base and dockB or base,pin)
         return q
     end
-    local a=contact(base,options.fromGround,lowA,options.chestA,options.pinA)
-    local b=contact(dockB,options.toGround,lowB,options.chestB,options.pinB)
+    local a=lifted or contact(base,options.fromGround,lowA,options.chestA,options.pinA)
+    local b=approach or contact(dockB,options.toGround,lowB,options.chestB,options.pinB)
     if not a or not b or (b-a).magnitude<0.01 then return end
     local function snap(p)
         return V(tonumber(string.format('%.3f',p.x)),tonumber(string.format('%.3f',p.y)),
@@ -2031,7 +2303,13 @@ local function systemFlight()
         end
         return true
     end
-    if approachFits(1,2,a,b) and ridingChord(a,b) then return checkedPath({a,b}) end
+    if approachFits(1,2,a,b) and ridingChord(a,b) then
+        return checkedPath(lifted and {base,a,b} or {a,b})
+    end
+    if options.mountedOnly and not fixedA and not fixedB and not options.sweep then
+        local paths=bypasses(a,b)
+        if paths[1] then return checkedPath(paths[1].path) end
+    end
     local nodes,seen={},{}
     local function add(p)
         p=snap(p)
@@ -2046,7 +2324,7 @@ local function systemFlight()
         for _,p in ipairs(line) do add(p) end
         if #line>0 then add(line[#line]+V(0,5.5,0)) end
     end
-    local drawn=options.drawn
+    local drawn=approach and {a,b} or options.drawn
     for i=2,#drawn-1,math.max(1,math.ceil(#drawn/40)) do add(drawn[i]) end
     local delta=b-a
     local run=math.sqrt(delta.x^2+delta.z^2)
@@ -2091,6 +2369,7 @@ local function systemFlight()
     local cruise=10.1
     local function cost(p,q)
         local d=q-p
+        if options.mountedOnly then return d.magnitude/cruise end
         local flat=math.sqrt(d.x*d.x+d.z*d.z)
         local rise=math.abs(d.y)
         local seconds=d.magnitude/cruise
@@ -2107,7 +2386,7 @@ local function systemFlight()
     local function expand(i)
         for j,q in ipairs(nodes) do
             if not closed[j] and approachFits(i,j,nodes[i],q) then
-                local g=dist[i]+cost(nodes[i],q)+0.16
+                local g=dist[i]+cost(nodes[i],q)+(options.mountedOnly and 0 or 0.16)
                 -- The trim and shaft overheads are not lower bounds.
                 edges[#edges+1]={i,j,g,g+(b-q).magnitude/cruise}
             end
@@ -2134,6 +2413,11 @@ local function systemFlight()
                     table.insert(path,1,nodes[j])
                     j=parent[j]
                 end
+                if lifted then table.insert(path,1,base) end
+                if options.sweep=='SHORTCUT' and not prefix then
+                    local improved=trimFlight(path)
+                    if improved then return improved end
+                end
                 return checkedPath(path)
             end
             expand(j)
@@ -2155,8 +2439,957 @@ local function reduceDrawn()
     return checkedPath(short) or 'KEEP'
 end
 
+-- Check the *composed* line the follower was given, including shared
+-- junctions, cropped chords and the connector from the live sole. The
+-- returned edge is 1-based. Missing scenery is never a clear result.
+local function inspectFlight(path)
+    for i=2,#path do
+        local a,b=path[i-1],path[i]
+        if not streamed(a) or not streamed(b) then return 'UNKNOWN '..(i-1) end
+        local clear=ridingChord(a,b)
+        if not clear and i==2 and mounted and flight.pose and b.y>a.y+.2
+                and (b.x-a.x)^2+(b.z-a.z)^2<=.16^2 and not protected(a,b)
+                and markerClear(a,b,a,b) and verticalExit(a,b) then
+            clear=true
+        end
+        if not clear then
+            local where=not fits(flight,a) and 'START' or not fits(flight,b) and 'END' or 'LINE'
+            return string.format('HIT %d %s',i-1,where)
+        end
+        if not coverage(a,b) then return 'UNKNOWN '..(i-1) end
+    end
+    return 'CLEAR '..(#path-1)
+end
+
+-- Check support separately from clearance. Never infer a walkable floor
+-- just because the flight capsule hit something (especially a tree).
+local function inspectWalk(path)
+    local total=0
+    for i=2,#path do
+        local a,b=path[i-1],path[i]
+        total=total+(b-a).magnitude
+        if total>42 or not near(a) or not near(b) or protected(a,b) then return false end
+        local p,q=walkLine(a,b,true)
+        if not q or math.abs(p.y-a.y)>0.24 or math.abs(q.y-b.y)>0.24 then return false end
+    end
+    return true
+end
+
+-- Let Unity find the turns. Some world tiles only expose the game's
+-- World graph. Reject partial paths and keep the exact requested pins.
+local function meshCorners(a,b)
+    local ok,points=pcall(function()
+        local ai=U.AI
+        local path=ai.NavMeshPath()
+        if not ai.NavMesh.CalculatePath(a,b,-1,path)
+            or path.status~=ai.NavMeshPathStatus.PathComplete then return end
+        local corners=path.corners
+        local n=corners.Length
+        if n<2 or n>128 or (corners[0]-a).magnitude>1.25
+            or (corners[n-1]-b).magnitude>1.25 then return end
+        local result={a}
+        for i=1,n-2 do result[#result+1]=corners[i] end
+        result[#result+1]=b
+        return result
+    end)
+    if ok and points then return points,'UNITY' end
+    local worldPath=graph(a,b,true)
+    if worldPath then return worldPath,'WORLD' end
+    return {a,b},'DIRECT'
+end
+
+-- A ground path suggests a route, never permission to fly through a wall.
+-- Mounted lines go through the same complete sole + two-body sweeps as air
+-- paths. Pedestrian lines need continuous ground support and water checks.
+local function glide(dockB,boarding)
+    if not near(base) or not near(dockB) then return 'ERR unloaded' end
+    local left,right=floorLayer(base-V(0,mounted and flight.foot or 0,0)),floorLayer(dockB)
+    if not left or not right or math.abs(base.y-left.y)>(mounted and flight.foot+4.5 or 0.65)
+        or math.abs(dockB.y-right.y)>1.2 then return 'ERR floor' end
+    if boarding then
+        -- A walkable point can still be under a branch. Reserve space for
+        -- the rider's jump, unfolding mount and the first metres of ascent.
+        local open=right+V(0,hover+0.25,0)
+        local top=open+V(0,2,0)
+        if mounted or protected(right,top) or (right-base).magnitude>9
+            or not transit(walker,right,right+V(0,2.2,0))
+            or not transit(launch,open,top) then return 'ERR blocked' end
+    end
+    local path,source=meshCorners(left,right)
+    if not path or #path>128 then return 'ERR blocked' end
+    local total=0
+    for i=2,#path do
+        total=total+(path[i]-path[i-1]).magnitude
+        if total>(boarding and 11 or mounted and 155 or 42) or not near(path[i]) then return 'ERR blocked' end
+    end
+    local line={base}
+    if not mounted then
+        -- Preserve the graph's turns. A clear chord can still leave the
+        -- walkable polygon at a ledge or pass the wrong side of a prop.
+        for i=2,#path do
+            local p=groundAt(path[i])
+            if not p or #line>=33 then return 'ERR floor' end
+            if i==#path or (p-line[#line]).magnitude>.3 then line[#line+1]=p end
+        end
+        if not inspectWalk(line) then return 'ERR blocked' end
+    else
+        local clearance=flight.foot+math.min(1.25,math.max(0.55,base.y-left.y-flight.foot))
+        local function add(p)
+            if (line[#line]-p).magnitude>0.45 then line[#line+1]=p end
+        end
+        for i=2,#path do
+            local a,b=path[i-1],path[i]
+            local n=math.max(1,math.ceil((b-a).magnitude/1.1))
+            local last=groundAt(a)
+            if not last then return 'ERR floor' end
+            for j=1,n do
+                local q=a+(b-a)*(j/n)
+                local floor=groundAt(q)
+                if not floor or math.abs(floor.y-last.y)>1.05 then return 'ERR floor' end
+                if j<n and math.abs(floor.y-q.y)>0.40
+                    and (floor-line[#line]).magnitude>2.5 then
+                    add(floor+V(0,clearance,0))
+                elseif j==n and i<#path then
+                    add(floor+V(0,clearance,0))
+                end
+                last=floor
+            end
+        end
+        line[#line+1]=dockB
+    end
+    if #line>96 then return 'ERR blocked' end
+    local rows={string.format('GLIDE %s %d',source,#line)}
+    for _,p in ipairs(line) do
+        rows[#rows+1]=string.format('%.6f %.6f %.6f',p.x,p.y,p.z)
+    end
+    return table.concat(rows,'\n')
+end
+
+-- A short ground bridge may replace the obstructed part only. Locate its
+-- lips with continuous subcasts, never by assuming two clear samples imply
+-- a clear gap. Keep the untouched prefix and suffix on the original graph.
+local function crossing(path,terminal)
+    local first,last
+    for i=2,#path do
+        local p,q=path[i-1],path[i]
+        if not streamed(p) or not streamed(q) then return 'ERR unloaded' end
+        if not ridingChord(p,q) then first,last=first or i,i end
+    end
+    if not first then return 'ERR changed' end
+    local function lip(a,b)
+        if not ridingOrigin(a) then return a end
+        local left,right=a,b
+        for _=1,9 do
+            if (right-left).magnitude<0.25 then break end
+            local mid=(left+right)*0.5
+            if ridingChord(a,mid) then left=mid else right=mid end
+        end
+        return left
+    end
+    local enter,leave=path[first-1],path[last]
+    local l=lip(enter,path[first])
+    local r=lip(leave,path[last-1])
+    local function floorAt(q)
+        local p=floorLayer(q)
+        if not p or p.y>q.y+0.24 or not fits(walker,p) then return end
+        return p
+    end
+    if not floorAt(l) or not floorAt(r) then return 'ERR floor' end
+    local function pads(at,toward,board)
+        local stops={}
+        local d=toward-at
+        for _,back in ipairs({2,4,6,9,12,0.7}) do
+            local p=at+d.normalized*math.min(back,d.magnitude)
+            local foot=floorAt(p)
+            if foot then
+                local stop=foot+V(0,flight.foot+0.32,0)
+                local top=foot+V(0,flight.foot+3.6,0)
+                if ridingChord(toward,stop) and coverage(toward,stop)
+                    and ridingChord(stop,top) and onFootDrop(top,foot)
+                    and (not board or ridingChord(foot+V(0,flight.foot+0.10,0),top)) then
+                    stops[#stops+1]={stop=stop,foot=foot}
+                end
+            end
+            if back>=d.magnitude or #stops==3 then break end
+        end
+        return stops
+    end
+    local entry=pads(l,enter,false)
+    if #entry==0 then return 'ERR no_exit' end
+    local exit=pads(r,leave,true)
+    if terminal and last==#path then
+        local p=floorAt(leave)
+        if p and math.abs(leave.y-p.y)<=1.2 then exit[#exit+1]={foot=p} end
+    end
+    for _,a in ipairs(entry) do
+        for _,b in ipairs(exit) do
+            local d=(b.foot-a.foot).magnitude
+            if d>1.2 and d<=36 then
+                local walk={a.foot,b.foot}
+                if not inspectWalk(walk) then
+                    local route=groundRoute(a.foot,b.foot,math.min(42,d*1.6+5))
+                    if route then
+                        table.insert(route,1,a.foot)
+                        walk=route
+                    end
+                end
+                if inspectWalk(walk) then
+                    local head,tail={},{}
+                    for i=1,first-1 do head[#head+1]=path[i] end
+                    head[#head+1]=a.stop
+                    if b.stop then
+                        tail[1]=b.stop
+                        for i=last,#path do tail[#tail+1]=path[i] end
+                    end
+                    if inspectFlight(head):match('^CLEAR') and
+                        (#tail==0 or inspectFlight(tail):match('^CLEAR')) then
+                        local rows={string.format('CROSS %d %d %d',#head,#walk,#tail)}
+                        for _,part in ipairs({head,walk,tail}) do
+                            for _,p in ipairs(part) do
+                                rows[#rows+1]=string.format('%.6f %.6f %.6f',p.x,p.y,p.z)
+                            end
+                        end
+                        return table.concat(rows,'\n')
+                    end
+                end
+            end
+        end
+    end
+    return 'ERR blocked'
+end
+
+-- The station remains on its ground layer. Search over a small landing
+-- disc, testing a mounted approach and a character-only drop separately.
+local function aerialArrival(floor)
+    if not mounted or not options.canDrop or not streamed(floor) then return 'ERR floor' end
+    local candidates={}
+    local angle=math.atan(base.z-floor.z,base.x-floor.x)
+    for _,r in ipairs({0,1.65,2.65}) do
+        local n=r==0 and 1 or 8
+        for i=0,n-1 do
+            local a=angle+2*math.pi*i/n
+            local above=floor+V(r*math.cos(a),0,r*math.sin(a))
+            for _,gap in ipairs({.65,2.8,4.5,6.5,9,13,18,26,38,55,78,96}) do
+                local p=above+V(0,flight.foot+gap,0)
+                if p.y-floor.y<=100 then
+                    candidates[#candidates+1]={p=p,cost=(p-base).magnitude+(p.y-floor.y)*.12}
+                end
+            end
+        end
+    end
+    table.sort(candidates,function(a,b) return a.cost<b.cost end)
+    local retry={}
+    for _,item in ipairs(candidates) do
+        local p=item.p
+        budget()
+        if streamed(p) and ridingOrigin(p) and options.canDrop(floor,p) then
+            if ridingChord(base,p) and coverage(base,p) then
+                local line=checkedPath({base,p})
+                if line then return line end
+            end
+            if #retry==0 or (p-retry[#retry]).magnitude>2 then retry[#retry+1]=p end
+            if #retry>=6 then break end
+        end
+    end
+    for _,p in ipairs(retry) do
+        local line=systemFlight(p)
+        if line then return line end
+    end
+    return 'ERR blocked'
+end
+-- The live origin can be far above the nearest walkable polygon. Look
+-- back from the ground pin for reachable dismounts on the same graph.
+local function hybridArrival(pin)
+    if not mounted or not options.canDrop then return 'ERR rig' end
+    local target=groundAt(pin)
+    if not target or math.abs(target.y-pin.y)>.35 then return 'ERR floor' end
+    local angle=math.atan(base.z-pin.z,base.x-pin.x)
+    local best,score
+    local trials=0
+    for _,r in ipairs({4,7,11,16,23,30}) do
+        for _,offset in ipairs({0,-1,1,-2,2,-3,3,4}) do
+            local a=angle+offset*math.pi/4
+            local foot=floorLayer(pin+V(math.cos(a)*r,0,math.sin(a)*r))
+            if foot and streamed(foot) and fits(walker,foot) then
+                local top=foot+V(0,flight.foot+.32,0)
+                local lower=(base-top).magnitude/10+r/5.6
+                if (not score or lower<score) and ridingOrigin(top)
+                    and options.canDrop(foot,top) and onFootDrop(top,foot) then
+                    local walk,source=meshCorners(foot,target)
+                    trials=trials+1
+                    if walk and #walk<=33 and inspectWalk(walk) then
+                        local line=systemFlight(top)
+                        if line then
+                            local head,total,previous={},0,nil
+                            for x,y,z in line:gmatch('\n([%d%.%-]+) ([%d%.%-]+) ([%d%.%-]+) %u+') do
+                                local p=V(tonumber(x),tonumber(y),tonumber(z))
+                                if previous then total=total+(p-previous).magnitude/10 end
+                                head[#head+1]=p
+                                previous=p
+                            end
+                            for j=2,#walk do total=total+(walk[j]-walk[j-1]).magnitude/5.6 end
+                            if #head>=2 and (not score or total<score) then
+                                local rows={string.format('HYBRID %d %d 0 %s',#head,#walk,source)}
+                                for _,part in ipairs({head,walk}) do
+                                    for _,p in ipairs(part) do
+                                        rows[#rows+1]=string.format('%.6f %.6f %.6f',p.x,p.y,p.z)
+                                    end
+                                end
+                                best,score=table.concat(rows,'\n'),total
+                            end
+                        end
+                    end
+                    if trials>=10 then return best or 'ERR blocked' end
+                end
+            end
+        end
+        if score and r>=7 then break end
+    end
+    return best or 'ERR no_exit'
+end
+-- The turn envelope can hit a wall though both real capsules still fit
+-- in their current pose. Prove a straight slide before allowing any yaw.
+-- Test the true sole as well as both bodies in both directions, then
+-- require the whole turn envelope at and around the handoff.
+local function exitFan(path)
+    local a=flight.sole
+    if not mounted or not a or not flight.pose or (a-base).magnitude>.24 then return 'ERR moved' end
+    if fits(flight,a) or not fits(flight.pose,a) or not streamed(a) then return 'ERR blocked' end
+    local winner,cost,direct
+    for i=2,#path-1 do
+        local p=path[i]
+        local d=p-a
+        local len=d.magnitude
+        if len>=3 and len<=10 and math.abs(d.y)<.25 then
+            local lead,extra=p-d.normalized*1.2,p+d.normalized*2.4
+            if streamed(extra) and not protected(a,extra) and coverage(a,extra)
+                    and fits(flight,p) and transit(flight.pose,a,p)
+                    and markerClear(a,p,a,p) and ridingChord(lead,extra) then
+                local joins=streamed(dockB) and ridingChord(p,dockB) and coverage(p,dockB)
+                local dist=len+(dockB-p).magnitude
+                if not winner or (joins and not direct) or (joins==direct and dist<cost) then
+                    winner,cost,direct=i-1,dist,joins
+                end
+            end
+        end
+    end
+    if not winner then return 'ERR no_exit' end
+    return string.format('EXIT %d %.5f %.5f %.5f',winner,a.x,a.y,a.z)
+end
+
+local function nextSection()
+    local delta=dockB-base
+    local run=math.sqrt(delta.x^2+delta.z^2)
+    if math.abs(run-96)>.01 then return 'ERR request' end
+    if not streamed(base) then return 'ERR unloaded' end
+    local origin=base
+    if not ridingOrigin(base) then
+        for _,h in ipairs({.5,1,2,3,5,8,12,18}) do
+            local q=base+V(0,h,0)
+            if ridingOrigin(q) and checkedPath({base,q}) then origin=q;break end
+        end
+        if origin==base then return 'ERR launch' end
+    end
+    local forward=V(delta.x/run,0,delta.z/run)
+    local side=V(-forward.z,0,forward.x)
+    local candidates={}
+    local function add(metres,offset,y)
+        if math.abs(y-base.y)>60 then return end
+        local q=base+forward*metres+side*offset+V(0,y-base.y,0)
+        local score=math.floor(((origin-q).magnitude+(dockB-q).magnitude)*1000+.5)
+        candidates[#candidates+1]={p=q,score=score,advance=metres}
+    end
+    for _,m in ipairs({96,72,48,28}) do
+        local y=base.y+delta.y*(m/run)
+        for _,lateral in ipairs({0,6,-6,14,-14,24,-24}) do
+            add(m,lateral,y)
+            add(m,lateral,origin.y)
+            add(m,lateral,origin.y+8)
+            if lateral==0 or math.abs(lateral)==14 then
+                add(m,lateral,origin.y+18)
+                add(m,lateral,origin.y+32)
+                add(m,lateral,origin.y+48)
+                add(m,lateral,origin.y-14)
+            end
+        end
+    end
+    table.sort(candidates,function(a,b)
+        if a.score==b.score then return a.advance>b.advance end
+        return a.score<b.score
+    end)
+    local retry,seen,turns={},{},{}
+    local function pathTo(p)
+        return checkedPath(origin==base and {base,p} or {base,origin,p})
+    end
+    for _,c in ipairs(candidates) do
+        local p=c.p
+        local key=string.format('%.2f %.2f %.2f',p.x,p.y,p.z)
+        if not seen[key] then
+            seen[key]=true
+            -- A safe point against a wall is a dead end. Require room for
+            -- another 6 m before handing it to the movement controller.
+            local lead=p+forward*6
+            if streamed(p) and ridingOrigin(p) then
+                local reachable=ridingChord(origin,p)
+                if reachable or #retry<3 then
+                    if ridingChord(p,lead) and coverage(p,lead) then
+                        if reachable then
+                            local result=pathTo(p)
+                            if result then return result end
+                        elseif #retry==0 or (retry[#retry]-p).magnitude>=12 then
+                            retry[#retry+1]=p
+                        end
+                    elseif reachable then
+                        turns[#turns+1]=p
+                    end
+                end
+            end
+        end
+    end
+    -- A bend can be the only exit from a narrow passage. Check the
+    -- continuation on both shoulders and above/below before giving up.
+    for _,p in ipairs(turns) do
+        for _,axis in ipairs({side,side*(-1),V(0,1,0),V(0,-1,0)}) do
+            local lead=p+forward*3.6+axis*4.8
+            if ridingChord(p,lead) and coverage(p,lead) then
+                local result=pathTo(p)
+                if result then return result end
+            end
+        end
+    end
+    for _,p in ipairs(retry) do
+        local detour=bypasses(origin,p,math.huge,true)[1]
+        if detour then
+            if origin~=base then table.insert(detour.path,1,base) end
+            local checked=checkedPath(detour.path)
+            if checked then return checked end
+        end
+        local result=systemFlight(p,origin~=base and origin or nil)
+        if result then return result end
+    end
+    return 'ERR blocked'
+end
+
+-- Automatic flight only. The first and last points are fixed feet, while
+-- intermediate graph points are optional. Test the original directed order
+-- with the same mounted envelope, protected zones and terrain coverage as
+-- a SHORTCUT. Never treat a missing edge as a free shortcut.
+local function bestHints(path,limit)
+    local n=#path
+    if n<3 then return end
+    local cost,nextIndex,count={[n]=0},{},{[n]=0}
+    local probes=0
+    for i=n-1,1,-1 do
+        local p=path[i]
+        local prefix=(p-path[1]).magnitude
+        local choices={}
+        for j=n,i+1,-1 do
+            if cost[j] and not (i==1 and j==n) then
+                local d=(path[j]-p).magnitude
+                if d>.05 and prefix+d+cost[j]<limit then
+                    choices[#choices+1]={j=j,d=d+cost[j],k=1+count[j]}
+                end
+            end
+        end
+        table.sort(choices,function(a,b)
+            if a.d==b.d then return a.k<b.k end
+            return a.d<b.d
+        end)
+        for _,choice in ipairs(choices) do
+            local j=choice.j
+            probes=probes+1
+            if probes>96 then return end
+            if ridingChord(p,path[j]) and coverage(p,path[j]) then
+                cost[i],nextIndex[i],count[i]=choice.d,j,choice.k
+                break
+            end
+        end
+    end
+    if not cost[1] then return end
+    local best,i={},1
+    while i do best[#best+1]=path[i]; i=nextIndex[i] end
+    return {path=best,distance=cost[1]}
+end
+
+local function inspectPassage()
+    local mode,path=options.sweep,options.drawn
+    -- The standalone viewer can reuse a single measured rig for several
+    -- short checks. No callback can be supplied by the route data files.
+    if options.preview and mode=='SWEEP' then
+        -- Edit only the incursion in the actual Air polyline. A straight
+        -- station-to-station chord cannot predict the game's obstacle bends.
+        local function buildAir(a,b,hints,lift,force)
+            local path
+            if lift then
+                local up=V(0,lift,0)
+                path={a}
+                for _,dest in ipairs({a+up,b+up,b}) do
+                    local from=path[#path]
+                    local part
+                    -- Same-XZ takeoff and descent can be outside the Air
+                    -- graph. Only bridge these columns after a full sweep.
+                    if math.abs(from.x-dest.x)<.01 and math.abs(from.z-dest.z)<.01
+                            and ((#path==1 and verticalExit(from,dest)) or transit(flight,from,dest))
+                            and markerClear(from,dest,from,dest)
+                            and not protected(from,dest) then
+                        part={from,dest}
+                    else
+                        part=graph(from,dest,false,false)
+                    end
+                    if not part or #part<2 then return end
+                    for i=2,#part do path[#path+1]=part[i] end
+                end
+                if #path>480 then return end
+            else
+                path=graph(a,b,false,false)
+            end
+            if not path or #path<2 then return end
+            if not options.zones or #options.zones==0 then return path end
+            local tested={}
+            -- Cache only for this request and this rig. A new graph query can
+            -- change corner positions even when its endpoints did not move.
+            local function physical(u,v)
+                local cache=tested[u]
+                if not cache then cache={};tested[u]=cache end
+                if cache[v]==nil then
+                    -- The stationary mount can fit on the transfer pad even
+                    -- when a full turn there would intersect its rim.
+                    local launchColumn=options.mountedOnly and (u-a).sqrMagnitude<.0001
+                        and v.y>u.y and (v.x-u.x)^2+(v.z-u.z)^2<.0001
+                    local tip=v
+                    if options.pickupEnd and (v-options.pickupEnd).magnitude<.05 then
+                        local len=(u-v).magnitude
+                        if len<=options.pickupRadius then cache[v]=true;return true end
+                        tip=v+(u-v).normalized*options.pickupRadius
+                    end
+                    cache[v]=(transit(flight,u,tip) or launchColumn and verticalExit(u,tip))
+                        and markerClear(u,tip,u,tip)
+                end
+                return cache[v]
+            end
+            local function inside(q,z)
+                return q.y<z.top and (q.x-z.x)^2+(q.z-z.z)^2<z.r^2
+            end
+            local edited=force or lift~=nil or (hints and #hints>0)
+            for pass=1,7 do
+                local left,right,z
+                for i=2,#path do
+                    local hit,zone=protected(path[i-1],path[i])
+                    if hit then left,right,z=i-1,i,zone;break end
+                end
+                if not z then
+                    if not edited then return path end
+                    local pending=false
+                    for i=2,#path do
+                        local u,v=path[i-1],path[i]
+                        if not FlightLane and not physical(u,v) then return end
+                        if not coverage(u,v) then pending=true end
+                    end
+                    return path,true,pending
+                end
+                if pass==7 then return end
+                while left>1 and inside(path[left],z) do left=left-1 end
+                while right<#path and inside(path[right],z) do right=right+1 end
+                local p,q=path[left],path[right]
+                if inside(p,z) or inside(q,z) then return end
+                local dx,dz=q.x-p.x,q.z-p.z
+                local span=math.sqrt(dx*dx+dz*dz)
+                if span<.01 then return end
+                -- All offers share the same unaffected prefix and suffix.
+                -- Test both, including the vertices on either side of the cut.
+                for i=2,#path do
+                    -- Another incursion is replaced on a later pass. Its
+                    -- original edge is not part of the final flight.
+                    if not FlightLane and (i<=left or i>right) and not protected(path[i-1],path[i])
+                            and not physical(path[i-1],path[i]) then return end
+                end
+                local best,cost
+                local function offer(via)
+                    local candidate={p}
+                    local d=0
+                    for k=1,#via+1 do
+                        local last=candidate[#candidate]
+                        local dest=via[k] or q
+                        -- Even a perfectly straight remainder cannot win.
+                        if cost and d+(last-dest).magnitude+(dest-q).magnitude>=cost then return end
+                        local part=graph(last,dest,false,false)
+                        if not part or #part<2 then return end
+                        for j=2,#part do
+                            local u,v=candidate[#candidate],part[j]
+                            if protected(u,v,0,z) or not physical(u,v) then return end
+                            candidate[#candidate+1]=v
+                            d=d+(v-u).magnitude
+                        end
+                    end
+                    if not cost or d<cost then best,cost=candidate,d end
+                end
+                local atan=math.atan2 or math.atan
+                local a0=atan(p.z-z.z,p.x-z.x)
+                local a1=atan(q.z-z.z,q.x-z.x)
+                local da=math.sqrt((p.x-z.x)^2+(p.z-z.z)^2)
+                local db=math.sqrt((q.x-z.x)^2+(q.z-z.z)^2)
+                -- Tangent intersections on BOTH sides. The 1 cm numerical
+                -- skin survives millimetre serialization, not a body margin.
+                local function tangent(sign,extra)
+                    local r=math.min(z.r+extra,da,db)
+                    if r<z.r then return end
+                    local start=math.acos(math.min(1,r/da))
+                    local arc=((sign*(a1-a0))%(2*math.pi))-start-math.acos(math.min(1,r/db))
+                    if arc<=0 then return end
+                    local count=math.ceil(arc/.65)
+                    local half=arc/(2*count)
+                    local radius=r/math.cos(half)
+                    local lead=math.sqrt(math.max(0,da*da-r*r))
+                    local step=r*math.tan(half)
+                    local total=lead+2*count*step+math.sqrt(math.max(0,db*db-r*r))
+                    if cost and math.sqrt(total^2+(q.y-p.y)^2)>=cost then return end
+                    local via={}
+                    for j=1,count do
+                        local angle=a0+sign*(start+(2*j-1)*half)
+                        local y=p.y+(q.y-p.y)*(lead+(2*j-1)*step)/total
+                        via[j]=V(z.x+radius*math.cos(angle),y,z.z+radius*math.sin(angle))
+                    end
+                    offer(via)
+                end
+                for _,extra in ipairs({.01,1.5}) do
+                    tangent(1,extra);tangent(-1,extra)
+                end
+                local t=math.max(0,math.min(1,((z.x-p.x)*dx+(z.z-p.z)*dz)/(span*span)))
+                local y=p.y+(q.y-p.y)*t
+                for _,extra in ipairs({1,4,9,16}) do
+                    local r=(z.r+extra)/span
+                    for _,sign in ipairs({-1,1}) do
+                        offer({V(z.x-sign*dz*r,y,z.z+sign*dx*r)})
+                    end
+                end
+                for _,v in ipairs(hints or {}) do
+                    if (v.x-z.x)^2+(v.z-z.z)^2<(z.r+10)^2 then offer({v});break end
+                end
+                if not best then return end
+                local joined={}
+                for i=1,left-1 do joined[#joined+1]=path[i] end
+                for _,v in ipairs(best) do joined[#joined+1]=v end
+                for i=right+1,#path do joined[#joined+1]=path[i] end
+                if #joined>480 then return end
+                path,edited=joined,true
+            end
+        end
+        local function editAir(a,b,hints,lift,force)
+            local p,edited,pending=buildAir(a,b,hints,lift,force)
+            if not p or not FlightLane then return p,edited,pending end
+            local function launchClear(u,v)
+                return not protected(u,v) and (verticalExit(u,v) or transit(flight,u,v))
+            end
+            local path,changed=FlightLane.plan(U,p,protected,b,options.pickupRadius or 4,launchClear,budget)
+            if path then return path,edited or changed,pending end
+        end
+        return options.preview(inspectFlight,graph,groundAt,onFootDrop,walkLine,protected,editAir)
+    end
+    if mode=='NOSE' then
+        -- A parked mount can finish a short straight approach without
+        -- swinging the back of the mount through a wall. Never use this
+        -- clearance on a turn or on the way to the staging point.
+        local a=flight.sole
+        if not mounted or not flight.pose or not a or (a-base).magnitude>.14
+                or #path~=2 or math.abs(a.y-dockB.y)>5 then return 'ERR moved' end
+        local ride=E.ControllingHeroEntity.entity.data.mountPetEntity.entity
+        local dir=ride.characterMovement.collider.transform.forward
+        if not dir or dir.x^2+dir.z^2<.98 then return 'ERR blocked' end
+        local forward=V(dir.x,0,dir.z).normalized
+        local delta=V(dockB.x-a.x,0,dockB.z-a.z)
+        if delta.magnitude<=3 or delta.magnitude>4.85 or
+            delta.x*forward.x+delta.z*forward.z<.86*delta.magnitude then return 'ERR blocked' end
+        local body={capsules={}}
+        for _,part in ipairs(flight.pose.capsules) do
+            body.capsules[#body.capsules+1]={lo=part.lo,hi=part.hi,r=part.r+.05}
+        end
+        for i=14,2,-1 do
+            local b=a+forward*(i*.1)
+            if markerClear(a,b,a,b) and verified(a,b,radius,body) and coverage(a,b) then
+                return string.format('NOSE %.5f %.5f %.5f %.5f %.5f %.5f',a.x,a.y,a.z,b.x,b.y,b.z)
+            end
+        end
+        return 'ERR blocked'
+    end
+    if prefix then return nextSection() end
+    if mode=='SHORTCUT' then
+        if not streamed(base) or not streamed(dockB) then return 'ERR unloaded' end
+        if not ridingOrigin(dockB) then return 'ERR contact' end
+        local origin=base
+        if not ridingOrigin(base) then
+            for _,h in ipairs({.5,1,2,3,5,8,12,18}) do
+                local lift=base+V(0,h,0)
+                if ridingOrigin(lift) and checkedPath({base,lift}) then
+                    if origin==base then origin=lift end
+                    local raised=checkedPath({base,lift,dockB})
+                    if raised then return raised end
+                end
+            end
+            if origin==base then return 'ERR launch' end
+        else
+            local direct=checkedPath({base,dockB})
+            if direct then return direct end
+        end
+        -- Only the two endpoints enter the search. Bracket the blocked
+        -- interval on their chord and try a single apex before two bends.
+        local directLength=(dockB-origin).magnitude
+        local simple=bypasses(origin,dockB,math.huge,true)
+        local best=simple[1]
+        if not best or best.distance>directLength+.005 then
+            local limit=best and best.distance or math.huge
+            local other=bypasses(origin,dockB,limit,false)
+            if other[1] then best=other[1] end
+        end
+        if #path>2 and origin==base then
+            local hints=bestHints(path,best and best.distance or math.huge)
+            if hints then best=hints end
+        end
+        if best then
+            if origin~=base then table.insert(best.path,1,base) end
+            local result=trimFlight(best.path) or checkedPath(best.path)
+            if result then return result end
+        end
+        -- Several obstacles can require different directions. The graph
+        -- checks every edge and the composed result, including the lift.
+        return systemFlight(dockB,origin~=base and origin or nil) or 'ERR blocked'
+    end
+    if mode=='LAND' then return aerialArrival(dockB) end
+    if mode=='HYBRID' then return hybridArrival(dockB) end
+    if mode=='EXIT' then return exitFan(path) end
+    if mode=='GLIDE' then return glide(dockB) end
+    if mode=='WALKTO' then
+        -- The spawn is immutable. If its exact centre is inside a prop,
+        -- try the nearest reachable side of the same arrival cylinder.
+        if mounted or not options.wadeDepth or (start-base).magnitude>.45 then return 'ERR moved' end
+        local bearing=math.atan(base.z-dockB.z,base.x-dockB.x)
+        -- A dismount can coast a few centimetres out of the cylinder.
+        -- A short step on the same rock may be clear even though the
+        -- NavMesh only offers an approach through its lower face.
+        local run=math.sqrt((base.x-dockB.x)^2+(base.z-dockB.z)^2)
+        if #path==3 then
+            -- A moving unit may push against the hero even on a clear
+            -- NavMesh. Prove a side step and a new inward chord together.
+            local via=groundAt(path[2])
+            if not via or math.abs(via.y-base.y)>.89 or not inspectWalk({base,via}) then
+                return 'ERR blocked'
+            end
+            local d=via-dockB
+            local len=math.sqrt(d.x*d.x+d.z*d.z)
+            if len<2.4 or run>16.01 then return 'ERR blocked' end
+            for _,dist in ipairs({2.35,1.55,.75}) do
+                local p=groundAt(dockB+d*(dist/len))
+                if p and math.abs(p.y-dockB.y)<1.2 and inspectWalk({via,p}) then
+                    return string.format('GLIDE DIRECT 3\n%.6f %.6f %.6f\n%.6f %.6f %.6f\n%.6f %.6f %.6f',
+                        base.x,base.y,base.z,via.x,via.y,via.z,p.x,p.y,p.z)
+                end
+            end
+            return 'ERR blocked'
+        end
+        if run>3 and run<=4.5 then
+            for _,reach in ipairs({2.78,2.88}) do
+                for _,i in ipairs({0,1,-1,2,-2}) do
+                    local a=bearing+i*math.pi/12
+                    local p=groundAt(base-V(math.cos(a),0,math.sin(a))*(run-reach))
+                    if p and (p.x-dockB.x)^2+(p.z-dockB.z)^2<=2.9^2
+                            and math.abs(p.y-dockB.y)<1.2 and inspectWalk({base,p}) then
+                        return string.format('GLIDE DIRECT 2\n%.6f %.6f %.6f\n%.6f %.6f %.6f',
+                            base.x,base.y,base.z,p.x,p.y,p.z)
+                    end
+                end
+            end
+        end
+        for _,dist in ipairs({2.4,1.4}) do
+            for _,i in ipairs({0,1,-1,2,-2,3,-3,4,-4,5,-5,6}) do
+                local a=bearing+i*math.pi/6
+                local p=groundAt(dockB+V(dist*math.cos(a),0,dist*math.sin(a)))
+                if p and math.abs(p.y-dockB.y)<1.2 and fits(walker,p) then
+                    local result=glide(p)
+                    if result:sub(1,5)=='GLIDE' then return result end
+                end
+            end
+        end
+        return 'ERR blocked'
+    end
+    if mode=='BOARD' then
+        if mounted or (start-base).magnitude>0.45 then return 'ERR moved' end
+        -- Near candidates first. Evaluate the entire fan inside the same
+        -- time-sliced job instead of waiting a reader tick per rejected ray.
+        for i=2,#path do
+            local result=glide(path[i],true)
+            if result:sub(1,5)=='GLIDE' then return result end
+        end
+        return 'ERR blocked'
+    end
+    if mode=='STRIDE' then
+        if not inspectWalk(path) then return 'ERR blocked' end
+        if mounted then
+            -- Use the current pose again after braking, just before T.
+            local sole=flight.sole
+            local bottom=sole-V(0,flight.foot,0)
+            local floor=groundAt(bottom)
+            if not floor or (floor-path[1]).magnitude>1.1 or bottom.y-floor.y>0.90
+                or bottom.y-floor.y< -0.10 or not onFootDrop(start,floor)
+                or not inspectWalk({floor,path[1]}) then return 'ERR floor' end
+        end
+        return 'CLEAR '..(#path-1)
+    end
+    if mode=='SWEEP' then return inspectFlight(path) end
+    if mode=='REJOIN' then
+        local result=inspectFlight(path)
+        if result~='CLEAR '..(#path-1) or not flight.capsules then return result end
+        local a,b=path[1],path[2]
+        if (b-a).magnitude<6 then return result end
+        -- Moving the origin by d moves each point on the replacement
+        -- chord by at most d. Sweep the enclosing capsules with that
+        -- extra radius in both directions, including the sole line.
+        for _,margin in ipairs({2.7,1.6}) do
+            local wide={capsules={}}
+            for _,c in ipairs(flight.capsules) do
+                wide.capsules[#wide.capsules+1]={lo=c.lo,hi=c.hi,r=c.r+margin+.05}
+            end
+            if verified(a,b,margin+.2) and transit(wide,a,b) then
+                return 'BUFFERED '..(#path-1)..' '..margin
+            end
+        end
+        return result
+    end
+    if mode=='PADS' then
+        -- Independent parking candidates, never edges between neighbouring
+        -- probes. The selected approach still needs its own full sweep.
+        local bits={}
+        for i=2,#path do
+            local p=path[i]
+            bits[i-1]=inspectFlight({p,p+V(0,.06,0)})=='CLEAR 1' and '1' or '0'
+        end
+        return 'PADS '..table.concat(bits)
+    end
+    if mode=='AHEAD' then
+        -- A fan, not a polyline. The rider can move between posting this
+        -- query and reading it. Cast from the actual sole at query time.
+        local from=flight.sole
+        if not from or (from-base).magnitude>4 or not streamed(from)
+                or not ridingOrigin(from) then return 'AHEAD 0' end
+        for i=2,#path do
+            local p=path[i]
+            if (p-from).magnitude>0.35 and ridingChord(from,p) and coverage(from,p)
+                and streamed(p) then
+                return string.format('AHEAD %d %.5f %.5f %.5f',i-1,from.x,from.y,from.z)
+            end
+        end
+        -- Only free turns offer several intercepts. A shaft or mandatory
+        -- entrance supplies one destination and must keep its exact approach.
+        -- Try one short bend while still flying. Compare complete swept
+        -- detours to the same join, preferring lateral moves on ties.
+        if #path>2 then
+            for i=2,#path do
+                local p=path[i]
+                local d=p-from
+                local run=math.sqrt(d.x*d.x+d.z*d.z)
+                if run>=6 and run<=46 and streamed(p) and ridingOrigin(p) and coverage(from,p) then
+                    local left=V(-d.z/run,0,d.x/run)
+                    local mid=from+d*math.min(.5,7/run)
+                    local best,score
+                    for _,w in ipairs({2.4,4.8}) do
+                        for _,offset in ipairs({left*w,left*(-w),V(0,w,0),V(0,-w,0)}) do
+                            local q=mid+offset
+                            local distance=(q-from).magnitude+(p-q).magnitude
+                            if (not score or distance<score-.001) and streamed(q)
+                                    and ridingChord(from,q) and coverage(from,q)
+                                    and ridingChord(q,p) and coverage(q,p) then
+                                best,score=q,distance
+                            end
+                        end
+                    end
+                    if best then
+                        return string.format('AHEAD %d %.5f %.5f %.5f %.5f %.5f %.5f',
+                            i-1,from.x,from.y,from.z,best.x,best.y,best.z)
+                    end
+                    -- Bound the work per sample even if every probe hits.
+                    break
+                end
+            end
+        end
+        return 'AHEAD 0'
+    end
+    if mode=='OPTIONS' then return alternatives(base,dockB) end
+    if mode=='CROSS' or mode=='FINISH' then return crossing(path,mode=='FINISH') end
+    if mode=='MEND' then return systemFlight() or 'ERR blocked' end
+    return 'ERR request'
+end
+
 local function solve()
     profile()
+    if options.sweep=='ROUTES' then
+        -- Independent pairs of station anchors. No live position, combat
+        -- movement or repair ever becomes an input to another leg.
+        local pts,rows=options.drawn,{'ROUTES'}
+        if #pts%2~=0 then return 'ERR request' end
+        local untilTime=U.Time.realtimeSinceStartup+3.2
+        local function solvePair(i)
+            local a,b=pts[i],pts[i+1]
+            local result='-'
+            if (b-a).magnitude>.2 and U.Time.realtimeSinceStartup<untilTime then
+                local offset=V(0,math.max(4,minimumLift),0)
+                local p,q=a+offset,b+offset
+                local path=graph(p,q)
+                if not path then
+                    for _,h in ipairs({5,11,19}) do
+                        if U.Time.realtimeSinceStartup>=untilTime then break end
+                        local lift=V(0,h,0)
+                        path=graph(p+lift,q+lift)
+                        if path then
+                            table.insert(path,1,p)
+                            path[#path+1]=q
+                            break
+                        end
+                    end
+                end
+                if path and #path<=66 and length(path)<=(q-p).magnitude*2+12 then
+                    local parts={'G'}
+                    for j=2,#path-1 do
+                        local v=path[j]
+                        parts[#parts+1]=string.format('%.3f %.3f %.3f',v.x,v.y,v.z)
+                    end
+                    result=table.concat(parts,' ')
+                end
+            end
+            rows[(i+3)/2]=result
+        end
+        -- The world graph answers asynchronously. Keep up to four independent
+        -- callbacks in flight. Only the parent runs Unity physics and yields
+        -- at the normal frame budget, so one slow pair cannot starve the rest.
+        local jobs,queue,nextPair={},{},1
+        for i=1,#pts,2 do rows[#rows+1]='-';queue[#queue+1]=i end
+        while (nextPair<=#queue or #jobs>0) and U.Time.realtimeSinceStartup<untilTime do
+            while nextPair<=#queue and #jobs<4 do
+                local i=queue[nextPair]
+                nextPair=nextPair+1
+                local v=V(0,math.max(4,minimumLift),0)
+                if mounted and flight.capsules and inspectFlight({pts[i]+v,pts[i+1]+v})=='CLEAR 1' then
+                    rows[(i+3)/2]='D'
+                else
+                    local retry=nextPair-1>#pts/2
+                    jobs[#jobs+1]=coroutine.create(function()
+                        solvePair(i)
+                        if not retry and rows[(i+3)/2]=='-' then queue[#queue+1]=i end
+                    end)
+                end
+                budget()
+            end
+            for i=#jobs,1,-1 do
+                local ok=coroutine.resume(jobs[i])
+                if not ok or coroutine.status(jobs[i])=='dead' then table.remove(jobs,i) end
+            end
+            if #jobs>0 or nextPair<=#queue then coroutine.yield('WAIT') end
+        end
+        return table.concat(rows,'|')
+    end
+    -- The fallback boxes use the hero's tracking origin. They cannot
+    -- certify a foot-based line, even if a remote graph suggests one.
+    if options.mountedOnly and not flight.capsules and
+        (mounted or options.sweep~='STRIDE' and options.sweep~='GLIDE'
+         and options.sweep~='BOARD' and options.sweep~='WALKTO') then return 'ERR rig' end
+    if options.sweep then return inspectPassage() end
     if options.park then return park() end
     if options.depart then
         if mounted then return 'ERR moved' end

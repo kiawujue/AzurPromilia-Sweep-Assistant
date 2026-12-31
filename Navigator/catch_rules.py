@@ -54,9 +54,10 @@ def protection_percent(value):
 class Rules(list):
     """Keep the global preference separate from editable, ordered rows."""
 
-    def __init__(self, items=(), *, any_special=False, boss_protection=DEFAULT_BOSS_PROTECTION):
+    def __init__(self, items=(), *, any_special=False, catch_boss=False, boss_protection=DEFAULT_BOSS_PROTECTION):
         super().__init__(items)
         self.any_special = any_special
+        self.catch_boss = catch_boss
         self.boss_protection = protection_percent(boss_protection)
 
 
@@ -65,6 +66,8 @@ class ActiveRules(dict):
 
     def __init__(self, rules):
         super().__init__()
+        self.catch_boss = getattr(rules, "catch_boss", False)
+        self.boss_only = set()
         self.boss_protection = getattr(rules, "boss_protection", DEFAULT_BOSS_PROTECTION)
 
 
@@ -143,6 +146,7 @@ class StationRules(dict):
         super().__init__({key: shiny if key[0] in selected and key[1] == SHINY else normal
                           for key in SPECIAL_TARGETS})
         self.config = config
+        self.catch_boss = load().catch_boss
 
     def card_for_actor(self, pet, stock):
         if self.config["auto"]:
@@ -166,6 +170,25 @@ def active(rules):
     return result
 
 
+def for_station(rules, spot):
+    from region_bosses import boss_site
+    from model import RARITIES
+
+    options = active(rules)
+    if not boss_site(spot):
+        return options
+    target = family(spot.pet)
+    if not options.catch_boss or target is None:
+        return ActiveRules(rules)
+    # Only fill gaps for this particular boss. Never widen the ordinary rules.
+    for rarity in range(len(RARITIES)):
+        key = target, rarity
+        if key not in options:
+            options[key] = Rule(enabled=True)
+            options.boss_only.add(key)
+    return options
+
+
 def load(path=FILE):
     if not path.exists():
         return Rules()
@@ -174,9 +197,10 @@ def load(path=FILE):
         if obj["version"] != 1 or not isinstance(obj["rules"], list):
             raise ValueError
         any_special = obj.get("any_special", False)
-        if type(any_special) is not bool:
+        catch_boss = obj.get("catch_boss", False)
+        if type(any_special) is not bool or type(catch_boss) is not bool:
             raise ValueError
-        result = Rules(any_special=any_special,
+        result = Rules(any_special=any_special, catch_boss=catch_boss,
                        boss_protection=obj.get("boss_protection", DEFAULT_BOSS_PROTECTION))
         for item in obj["rules"]:
             rule = Rule(
@@ -208,7 +232,11 @@ def load(path=FILE):
         raise ValueError("捕捉配置无效，请检查 catch_rules.json") from exc
 
 
-def save(rules, path=FILE, *, any_special=None, boss_protection=None):
+def save(rules, path=FILE, *, any_special=None, boss_protection=None, catch_boss=None):
+    if catch_boss is None:
+        catch_boss = getattr(rules, "catch_boss", False)
+    if type(catch_boss) is not bool:
+        raise ValueError("BOSS 捕捉设置无效")
     if boss_protection is None:
         boss_protection = getattr(rules, "boss_protection", DEFAULT_BOSS_PROTECTION)
     if any_special is None:
@@ -219,7 +247,7 @@ def save(rules, path=FILE, *, any_special=None, boss_protection=None):
     tmp = path.with_suffix(".tmp")
     tmp.write_text(
         json.dumps(
-            {"version": 1, "any_special": any_special,
+            {"version": 1, "any_special": any_special, "catch_boss": catch_boss,
              "boss_protection": protection_percent(boss_protection),
              "rules": [asdict(r) for r in rules]},
             ensure_ascii=False,

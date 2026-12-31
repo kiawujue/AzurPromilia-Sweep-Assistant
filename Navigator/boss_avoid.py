@@ -7,7 +7,7 @@ from heapq import heappop, heappush
 from itertools import pairwise
 
 from following import XYZ
-from model import FORMS
+from model import DAILY_BOSSES, FORMS
 
 EPS = 1e-7
 RADIUS = 14.0
@@ -43,7 +43,9 @@ class Zone:
 
 
 def same_family(boss, pet):
-    """Unknown bosses never qualify for the target's family exemption."""
+    """Only the fixed, non-pet giant bird can be the explicit zero-form target."""
+    if pet == 0 and boss.id == 1001001 and not boss.pet:
+        return True
     return bool(boss.pet and boss.pet in FORMS.get(pet, {}).get("chain", ()))
 
 
@@ -63,8 +65,12 @@ def station_arena(spot):
                 return arena_for(boss)
 
 
-@lru_cache(maxsize=512)
 def zones_for(world, pet=None):
+    return _zones(world, pet, DAILY_BOSSES.get(world, ()))
+
+
+@lru_cache(maxsize=512)
+def _zones(world, pet, daily):
     # The centre of the encounter is independent of any teleport landing.
     from region_bosses import REGION_BOSSES
 
@@ -72,7 +78,7 @@ def zones_for(world, pet=None):
         Zone(b.x, b.y, b.z, name=b.name)
         for b in REGION_BOSSES.values()
         if b.world == world and not same_family(b, pet)
-    )
+    ) + tuple(Zone(b.x, b.y, b.z, name=b.name) for b in daily if not same_family(b, pet))
 
 
 def unsafe(spot, pet=None):

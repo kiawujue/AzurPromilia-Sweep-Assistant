@@ -7,20 +7,7 @@ from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("KIBO_USER_DATA", BASE))
-STRICT_NAVIGATION = DATA / "routes" / "strict-navigation"
-STRICT_HEIGHT_FILE = DATA / "routes" / "strict-height.json"
 DEFAULT_STRICT_HEIGHT = 3.0
-HEIGHT_RANGE = (0.1, 99.9)
-
-
-def read_strict_height():
-    try:
-        value = float(STRICT_HEIGHT_FILE.read_text("utf8"))
-        if HEIGHT_RANGE[0] <= value <= HEIGHT_RANGE[1]:
-            return round(value, 1)
-    except (OSError, ValueError):
-        pass
-    return DEFAULT_STRICT_HEIGHT
 
 
 SETTINGS = ("rotation.json", "tasks.json", "catch_rules.json", "refresh.json")
@@ -36,7 +23,11 @@ def initialize(target, *sources):
         for source in sources:
             routes = source / "routes"
             files = [source / name for name in SETTINGS]
-            files.extend(routes.glob("*.json"))
+            # A first launch must not import old route libraries, recordings
+            # or terrain caches from another version of the assistant.
+            files.extend(file for file in routes.glob("*.json")
+                         if file.name == "avoid-boss.json"
+                         or file.name.startswith(("ignored-","manual-ignored-","invalid-")))
             files.extend((routes / "chests").glob("*.json"))
             for file in files:
                 dest = stage / file.relative_to(source)
@@ -44,14 +35,3 @@ def initialize(target, *sources):
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(file, dest)
         stage.rename(target)
-
-
-def precise_navigation():
-    import sys
-
-    if "--scheduled" in sys.argv:
-        if "--precise" in sys.argv:
-            return True
-        if "--normal-navigation" in sys.argv:
-            return False
-    return STRICT_NAVIGATION.is_file()

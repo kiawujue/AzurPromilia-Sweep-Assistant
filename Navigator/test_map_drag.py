@@ -3,7 +3,7 @@
 import math
 from dataclasses import replace
 from unittest import TestCase
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import win32con as vk
 
@@ -13,6 +13,13 @@ from test_demo import SPOT, opened
 
 
 class MapDragTests(TestCase):
+    def test_connection_confirmation_requires_its_own_visible_dialog(self):
+        data = "1\nP\t100\t0\t0\t0\t1280\t720\tmap\nNETTIP\nNETRETRY\t839\t441\nEND\t100"
+        self.assertEqual(model.parse(data).network_retry,(839,441))
+        for invalid in (data.replace("NETTIP\n",""),data.replace("map","play"),
+                        data.replace("441","729"),data.replace("839","nan")):
+            self.assertIsNone(model.parse(invalid).network_retry)
+
     def test_extra_icons_are_only_obstacles(self):
         data = (
             "21\nP\t100\t0\t0\t0\t1920\t1080\tmap\n"
@@ -99,7 +106,8 @@ class TransferClickTests(TestCase):
         def advance(_):
             self.clock += 0.5
 
-        samples = [replace(f, seq=i) for i, f in enumerate(frames, self.panel.seq + 1)]
+        samples = [f if isinstance(f, Exception) else replace(f, seq=i)
+                   for i, f in enumerate(frames, self.panel.seq + 1)]
         with (
             patch.object(tracker.time, "monotonic", side_effect=lambda: self.clock),
             patch.object(tracker.time, "sleep", side_effect=advance),
@@ -120,6 +128,74 @@ class TransferClickTests(TestCase):
             self.arrival([self.panel] * 12)
         self.inputs.press.assert_called_once_with("left")
         self.assertLess(self.clock, 6)
+
+    def test_disconnect_blocks_clicking_the_transfer_button_underneath(self, _):
+        lost = replace(self.panel,network_tip=True,network_retry=(839,441))
+        self.assertFalse(tracker.same_transfer_panel(self.panel,lost))
+        with self.assertRaises(tracker.TransferDisconnected):
+            self.arrival([self.panel]*3+[lost])
+        self.inputs.press.assert_not_called()
+
+    def reconnect(self, *, changed=False, moved=False, twice=False):
+        first = replace(self.pad,world=100,in_battle=False,grounded=True)
+        panel = replace(self.panel,world=100,scene=100,in_battle=False,network_tip=True,
+                        network_retry=(839,441))
+        other = replace(panel,seq=panel.seq+1,selected=0 if changed else panel.selected)
+        error = tracker.TransferDisconnected(panel)
+        self.d.wait = Mock(return_value=replace(first,x=first.x+int(moved)*8))
+        self.d.mixed = None
+        self.d.release_inputs = Mock()
+        self.d.transfer_from_map = Mock(side_effect=[error,error if twice else first])
+        with (patch.object(tracker.background,"enabled",True),
+              patch.object(tracker.background,"channel",held=set()),
+              patch.object(tracker,"read",return_value=other),
+              patch.object(tracker,"Inputs",return_value=self.inputs)):
+            self.d.transfer(replace(SPOT,world=100),first,self.boss.id)
+
+    def test_single_reconnect_rechecks_origin_and_retries_same_destination(self, _):
+        self.reconnect()
+        self.inputs.press.assert_called_once_with("left")
+        self.assertEqual(self.d.move.call_args.args[1:],(839,441))
+        self.assertEqual(self.d.transfer_from_map.call_count,2)
+        self.assertEqual(self.d.transfer_from_map.call_args.args[-1],self.boss.id)
+
+    def test_reconnect_disarmed_by_new_selection_movement_or_second_loss(self, _):
+        with self.assertRaises(tracker.TransferDisconnected):
+            self.reconnect(changed=True)
+        self.inputs.press.assert_not_called()
+        with self.assertRaisesRegex(RuntimeError,"位置或骑乘状态"):
+            self.reconnect(moved=True)
+        self.assertEqual(self.d.transfer_from_map.call_count,1)
+        self.inputs.reset_mock()
+        with self.assertRaises(tracker.TransferDisconnected):
+            self.reconnect(twice=True)
+        self.inputs.press.assert_called_once()
+
+    def test_reader_restart_disarms_panel_retry_and_rechecks_landing(self, _):
+        landed = self.arrival([self.panel, model.ReaderStopped()] + [self.panel] * 6
+                              + [self.pad] * 3)
+        self.assertEqual(landed.x, self.pad.x)
+        self.inputs.press.assert_not_called()
+
+    def test_stopped_reader_does_not_report_an_old_distance(self, _):
+        old = replace(self.pad, x=self.pad.x+500)
+        with self.assertRaisesRegex(RuntimeError, "位置读取中断"):
+            self.arrival([old, model.ReaderStopped()] + [model.StaleSnapshot()] * 95)
+        self.inputs.press.assert_not_called()
+
+    def test_background_retry_recovers_idle_pointer_and_rechecks_selection(self, _):
+        channel = Mock(pid=7, held=set())
+        with (patch.object(tracker.background,"enabled",True),
+              patch.object(tracker.background,"channel",channel)):
+            self.arrival([self.panel] * 4 + [replace(self.panel,selected=1001004),self.busy] + [self.pad] * 3)
+            # The second reset runs only after arrival, to retire the map pointer.
+            self.assertEqual(channel.send.call_args_list, [call("recenter")]*2)
+            self.inputs.press.assert_not_called()
+            self.clock = 0
+            channel.reset_mock()
+            self.arrival([self.panel] * 5 + [self.busy] + [self.pad] * 3)
+            self.assertEqual(channel.send.call_args_list, [call("recenter")]*2)
+            self.inputs.press.assert_called_once_with("left")
 
     def test_loading_or_changed_panel_disarms_retry(self, _):
         for change in (self.busy, replace(self.panel, selected=1001004),
@@ -169,10 +245,47 @@ class MapIconTests(TestCase):
         self.assertEqual(self.inputs.press.call_count, 2)
 
     def test_missing_detail_after_retry_never_clicks_transfer(self, _):
-        with self.assertRaisesRegex(RuntimeError, "已选 #0"):
+        with self.assertRaisesRegex(tracker.MapIconUnresponsive, "已选 #0"):
             self.select([self.page] * 12)
         self.assertEqual(self.inputs.press.call_count, 2)
         self.assertTrue(all(c.args[1:] == self.node.screen for c in self.d.move.call_args_list))
+
+    def test_transient_selection_prevents_map_reset(self, _):
+        with self.assertRaises(RuntimeError) as result:
+            self.select([replace(self.page, selected=1001004)] + [self.page] * 12)
+        self.assertNotIsInstance(result.exception, tracker.MapIconUnresponsive)
+
+    def retry_transfer(self, current, *, fails_twice=False):
+        start = replace(self.page, mode="play", top_page="pageMainCity", in_battle=False)
+        ready = replace(start, seq=start.seq+5)
+        exc = tracker.MapIconUnresponsive("still on map", self.page, self.node)
+        self.d.mixed = None
+        self.d.key = Mock()
+        self.d.release_inputs = Mock()
+        self.d.transfer_from_map = Mock(side_effect=[exc, exc if fails_twice else ready])
+        self.d.wait = Mock(side_effect=[current, ready])
+        with patch.object(tracker.background, "enabled", True), patch.object(
+                tracker.background, "channel", held=set()):
+            return self.d.transfer(replace(SPOT, world=100), start, self.node.id)
+
+    def test_unresponsive_icon_reopens_once_before_confirming_transfer(self, _):
+        self.assertEqual(self.retry_transfer(self.page).mode, "play")
+        self.d.key.assert_called_once_with(ord("M"))
+        self.assertEqual(self.d.transfer_from_map.call_count, 2)
+        self.assertFalse(hasattr(self.d, "map_origin"))
+        with self.assertRaises(tracker.MapIconUnresponsive):
+            self.retry_transfer(self.page, fails_twice=True)
+        self.d.key.assert_called_once_with(ord("M"))
+        self.assertFalse(hasattr(self.d, "map_origin"))
+
+    def test_never_close_changed_map_or_late_panel(self, _):
+        for frame in (self.detail, replace(self.page, selected=self.node.id),
+                      replace(self.page, top_page="pageDialog"), replace(self.page, scene=101),
+                      replace(self.page, nodes={}), replace(self.page, button=(1001, 788))):
+            with self.subTest(frame=frame.top_page), self.assertRaises(tracker.MapIconUnresponsive):
+                self.retry_transfer(frame)
+            self.d.key.assert_not_called()
+            self.d.transfer_from_map.assert_called_once()
 
     @patch.object(tracker.background, "enabled", True)
     def test_background_recreates_pointer_then_checks_late_panel_before_retry(self, _):

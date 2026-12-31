@@ -7,8 +7,12 @@ local function source(name)
     file:close()
     return body
 end
-local request,running
-local S={IO={File={Exists=function(name) if name=='bg.active' then return running end return request~=nil end,ReadAllText=function() return request end}}}
+local request,running,passage
+local S={IO={File={Exists=function(name)
+    if name=='bg.active' then return running end
+    if name=='airpath.sweep' then return passage~=nil end
+    return request~=nil
+end,ReadAllText=function(name) return name=='airpath.sweep' and passage or request end}}}
 local U={Vector3=function() return setmetatable({},{__sub=function() return {magnitude=0} end}) end}
 local token=string.rep('a',32)
 local calls,reads,extra=0,0,0
@@ -36,6 +40,7 @@ function g.invoke(_,method,types,code,tag)
     elseif tag=='@AzurLua/kibo.navigator' then
         reads=reads+1
         poll(S,U,function(field,value)
+            if field=='FOOT_SWEEP' then assert(value==1);return end
             current='P\t100\tplay\n'..field..'\t'..value..'\nEND\t100\n'
         end,slice)
     else
@@ -87,6 +92,17 @@ interrupted()
 tick(0.1)
 assert(calls==count and not KiboAirPath and published:find('READY',1,true),
        'playback advanced a pending generation request')
+passage=token..suffix
+tick(0.1)
+assert(calls==count and published:find('ERR request',1,true),'editor request in safety mailbox')
+passage=token..' 100 SWEEP 1 2 3 4 5 6 3.5 4 1 2 3 4'
+tick(0.1)
+assert(calls==count+1 and published:find(token..' WAIT',1,true),'missing safety check')
+local stopped=KiboAirPath.advance
+passage=nil
+stopped()
+tick(0.1)
+assert(calls==count+1 and not KiboAirPath,'stale sweep resumed during playback')
 reader.on_stop(ctx)
 assert(published=='STOP')
 return 'ok: extra slices, no extra reads, completion, cancellation, loading and stop'

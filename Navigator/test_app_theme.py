@@ -1,6 +1,7 @@
 """Window-level integration of the responsive catalogue and page shortcuts."""
 
 import json
+from dataclasses import replace
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -19,6 +20,154 @@ from test_combat import state
 
 
 class WindowTests(TestCase):
+    def test_boss_tab_after_kibo_keeps_chest_page_id(self):
+        u = self.u
+        self.assertEqual([u.nav.layout().itemAt(i).widget().text() for i in range(3)],
+                         ["奇波扫荡", "BOSS扫荡", "宝箱扫荡"])
+        with patch("chest_page.ChestPage.refresh"):
+            u.pages.button(4).click()
+        self.assertTrue(u.chest_page.isVisible())
+        self.assertEqual(u.stack.currentIndex(), 4)
+        u.pages.button(0).click()
+        self.assertEqual(u.stack.currentIndex(), 0)
+
+    def test_navigation_icons_and_order_survive_reflow(self):
+        u = self.u
+        expected = [(0, "奇波扫荡"), (8, "BOSS扫荡"), (4, "宝箱扫荡"),
+                    (app.EGG_PAGE, "奇波蛋扫荡"), (app.HOME_PAGE, "家园中枢"),
+                    (3, "自动捕捉"), (1, "战斗方案"), (2, "定时任务"),
+                    (app.TRICK_PAGE, "奇波特技"), (app.LOG_PAGE, "运行日志")]
+        for width in (1600, 1430, 1030, 1230, 1600):
+            self.resize(width, 680)
+            grid = u.nav.layout()
+            self.assertEqual(grid.count(), len(expected))
+            self.assertTrue(u.wordmark.isVisible())
+            for i, (page, title) in enumerate(expected):
+                tab = grid.itemAt(i).widget()
+                self.assertIs(tab, u.pages.button(page))
+                self.assertEqual(tab.text(), title)
+                self.assertTrue(tab.isVisible() and not tab.icon().isNull())
+                self.assertTrue(u.nav.rect().contains(tab.geometry()))
+                self.assertGreaterEqual(tab.width(), tab.sizeHint().width())
+                self.assertEqual(grid.getItemPosition(i)[:2], divmod(i, 5 if width < 1430 else 10))
+
+    def test_egg_tab_selection_map_and_worker(self):
+        import eggs
+        u = self.u
+        self.resize(1600,780)
+        self.assertEqual(u.nav.layout().itemAt(3).widget().text(), "奇波蛋扫荡")
+        u.frame = replace(state(),world=100,top_page="pageMainCity")
+        boxes = {i: eggs.Egg(100,i,k,510+i*12,140,-380+i*10) for i,k in enumerate(eggs.TYPES,1)}
+        remote = {4:replace(boxes[4],world=101)}
+        with patch("eggs.EggFeed.__enter__") as read,patch("launch.start",return_value=object()) as start:
+            read.return_value.sample.return_value = eggs.Sample(1000,0,boxes,set(),remote)
+            read.return_value.file = Path("b"*32+".txt")
+            u.pages.button(app.EGG_PAGE).click()
+            p = u.egg_page
+            self.assertEqual(p.list.rowCount(),4)
+            with patch.object(u.route_publisher, "publish") as publish:
+                u.route_publisher.update(p.chart, False, chest=True)
+                data = publish.call_args.args[0]
+                self.assertEqual(sum(row.endswith(" 1.5 5") for row in data.splitlines()), 4)
+            colors = {"EggPlain":"#25405d","EggElement":"#8034bf","EggRare":"#145ec8","EggSpecial":"#cf2639"}
+            for i, spot in enumerate(p.rows):
+                item = p.list.item(i,1)
+                self.assertEqual(item.foreground().color().name(), colors[spot.kind])
+                self.assertTrue(item.textAlignment() & Qt.AlignLeft)
+            p.chart.picked.emit(2)
+            self.assertEqual(len(p.list.selectedIndexes()),4)
+            for k,btn in p.checks.items():
+                if k != "EggSpecial":
+                    btn.click()
+            self.assertEqual(p.list.rowCount(),1)
+            p.tabs.button(101).click()
+            self.assertEqual(p.rows[0].name,"特殊蛋")
+            self.assertEqual(len(p.overview_legs(101)),1)
+            with patch.object(u,"ready_reason",return_value=""):
+                p.go.click()
+            start.assert_called_once_with(None,egg_route=("b"*32,("EggSpecial",)),avoid_boss=True)
+            self.assertEqual(u.overview.owner,app.EGG_PAGE)
+            u.overview.toggle(True)
+            u.overview.refresh()
+            for world in (100, 101):
+                u.overview.choose(world)
+                self.assertEqual(len(u.overview.chart.spots), 1)
+                self.assertEqual(u.overview.chart.spots[0].kind, "EggSpecial")
+            u.worker = None
+            u.end_run()
+            p.tick()
+            p.disconnect_feed()
+
+    def test_boss_page_filters_live_quota_and_launch(self):
+        from PySide6.QtWidgets import QPushButton,QCheckBox
+        u = self.u
+        self.resize(1230, 680)
+        with patch.dict(model.DAILY_BOSSES, {}, clear=True):
+            u.frame = model.parse("1\nP\t100\t1\t2\t3\t1920\t1080\tplay\nBOSS_COUNTS\t1\t200585,4,1\nEND\t100")
+            u.pages.button(8).click()
+            p = u.boss_page
+            zones = app.route_preview.schedule_geometry(p.chart)[0].partition("\nG nearby\n")[2]
+            self.assertEqual(sum(row.endswith(" 6 10") for row in zones.splitlines()), len(p.rows))
+            i = next(i for i,b in enumerate(p.rows) if b.name == "角斗蜥")
+            self.assertEqual(p.places.item(i,2).text(), "4 / 5")
+            self.assertIs(type(p.places.itemDelegate()), type(u.places.itemDelegate()))
+            p.chart.picked.emit(i)
+            self.assertEqual(len(p.places.selectedIndexes()),p.places.columnCount())
+            self.assertEqual(p.places.currentRow(),i)
+            self.assertEqual(p.grid.currentRow(),i)
+            p.places.setCurrentCell(0,1)
+            self.assertEqual(p.chart.selected,p.chart.spots[0])
+            p.checks["normal"].click()
+            p.checks["daily"].click()
+            self.assertEqual(len(p.rows), 5)
+            import sweep_network, route_preview
+            self.assertEqual(len(p.chart.overview), 5)
+            self.assertEqual(len(list(sweep_network.anchors(p.chart))), 5)
+            self.assertEqual(len(route_preview.schedule_geometry(p.chart)[1]), 5)
+            self.assertTrue(all(link.node for link in p.chart.links))
+            p.tabs.button(101).click()
+            self.assertEqual(len(p.rows), 3)
+            self.assertEqual(len(p.chart.overview), 3)
+            self.assertEqual(p.places.item(0,2).text(), "待读取")
+            p.checks["elite"].click()
+            self.assertFalse(p.start_button.isEnabled())
+            p.checks["daily"].click()
+            with (patch.object(u, "ready_reason", return_value=""),
+                  patch("boss_page.launch.start") as launch,
+                  patch.object(u, "begin_run"), patch.object(u, "running")):
+                p.start_button.click()
+                launch.assert_called_once_with(None, boss_types=["daily"])
+                u.worker = None
+            u.pages.button(2).click()
+            self.assertFalse(any(b.text() in {"重新生成","自动避障"} for cls in (QPushButton,QCheckBox)
+                                 for b in u.findChildren(cls)))
+
+    def test_daily_boss_single_line_and_map_only(self):
+        from PySide6.QtWidgets import QLabel, QPushButton
+        u = self.u
+        self.resize(1230, 680)
+        with patch.dict(model.DAILY_BOSSES, {}, clear=True):
+            frame = "1\nP\t100\t1\t2\t3\t1920\t1080\tplay\nDAILY_HEADS\t{}\nGROUPS\t100\t0\nEND\t100"
+            u.frame = model.parse(frame.format("10001218,9107,500053,-366.6,131.24,-115.4"))
+            u.sync_daily_bosses()
+            u.kibo.observe(u.frame)
+            u.search.setText("日常BOSS")
+            self.resize(1230, 680)
+            self.assertEqual(u.ids,[500053])
+            self.assertFalse(u.include_boss.isChecked())
+            self.assertFalse(u.path)
+            u.include_boss.click()
+            self.assertEqual(u.places.item(0,0).text(), "日常BOSS1")
+            self.assertFalse(u.places.wordWrap())
+            self.assertGreater(u.places.columnWidth(0), u.places.fontMetrics().horizontalAdvance("日常BOSS888"))
+            self.assertEqual(u.places.horizontalScrollBar().maximum(), 0)
+            self.assertIsNone(u.chart.elevation)
+            self.assertIn("地图", [x.text() for x in u.findChildren(QLabel)])
+            self.assertFalse({"放大高度", "上下联动"} & {b.text() for b in u.findChildren(QPushButton)})
+            u.frame = model.parse(frame.format("-"))
+            u.sync_daily_bosses()
+            self.assertFalse(u.ids)
+
     def test_home_checks(self):
         u = self.u
         page = u.ensure_home()
@@ -44,6 +193,10 @@ class WindowTests(TestCase):
             u.begin_run(0, "测试路径")
             u.poll_home()
             self.assertEqual(refresh.call_count, 3)
+            u.end_run()
+            u.begin_run(app.EGG_PAGE, "奇波蛋扫荡 · 两张地图")
+            u.poll_home()
+            self.assertEqual(refresh.call_count, 4)
             u.end_run()
 
     def setUp(self):
@@ -193,13 +346,12 @@ class WindowTests(TestCase):
             self.assertGreaterEqual(action.width(), action.sizeHint().width())
             self.assertTrue(action.parentWidget().rect().contains(action.geometry()))
 
-    def test_resize_keeps_current_selection_and_system_editor(self):
+    def test_resize_keeps_current_selection_and_automatic_preview(self):
         u = self.u
         self.resize(1420, 840)
         self.assertEqual(u.pets.columnCount(), 5)
         u.pets.setCurrentCell(*divmod(len(u.ids) - 1, 5))
-        self.assertTrue(u.pen.isEnabled())
-        u.pen.click()
+        self.assertFalse(hasattr(u,"pen"))
         pet, shape = u.pet, u.chart.shape
         for width, cols in [(1030, 3), (1230, 4), (1420, 5)]:
             with self.subTest(width=width):
@@ -207,11 +359,10 @@ class WindowTests(TestCase):
                 self.assertEqual(u.pets.columnCount(), cols)
                 self.assertEqual(u.pet, pet)
                 self.assertIs(u.chart.shape, shape)
-                self.assertTrue(u.chart.editing)
+                self.assertFalse(u.chart.editing)
                 self.assertEqual(
                     u.pets.currentRow() * cols + u.pets.currentColumn(), u.ids.index(pet)
                 )
-        u.cancel_system()
 
     def test_schedule_preview_follows_game_map_even_between_rounds(self):
         u = self.u
@@ -231,32 +382,21 @@ class WindowTests(TestCase):
         view.preview_check.click()
         self.assertTrue(u.preview_check.isChecked())
         data = rp.GEOMETRY.read_text("utf8")
-        self.assertEqual(data.count("\nG "), len(view.chart.links))
+        routes, _, zones = data.partition("\nG nearby\n")
+        self.assertEqual(routes.count("\nG "), len(view.chart.links))
+        self.assertIn("Z C ", zones)
         chart = view.chart
         first = chart.links[0].stop.point
         self.assertIn(first.title + "1", data)
         self.assertNotIn(" 奇波1\n", data)
         self.assertIn(chart.links[-1].stop.point.name, data)
-        view.begin_edit()
-        view.command("mode")
-        shape = chart.shape
-        end = shape.edges[0].knots[-1]
-        original = rp.xyz(end)
-        shape.checkpoint()
-        end.x += 12
-        end.y += 3
-        shape.update({end})
-        chart.edit_changed()
+        self.assertFalse(hasattr(view, "begin_edit"))
+        self.assertFalse(chart.editing)
+        point = rp.xyz(chart.shape.edges[0].knots[-1])
+        self.assertIn(point + " " + first.title + "1", data)
+        view.refresh()
         u.sync_preview()
-        def marker():
-            return next(row for row in rp.GEOMETRY.read_text("utf8").splitlines()
-                        if row.startswith("M s0:end "))
-        self.assertIn(rp.xyz(end) + " " + first.title + "1", marker())
-        self.assertNotIn(original, marker())
-        view.command("undo")
-        u.sync_preview()
-        self.assertIn(original, marker())
-        view.command("cancel")
+        self.assertIn(point + " " + first.title + "1", rp.GEOMETRY.read_text("utf8"))
         t.active = True
         t.worker = None
         u.begin_run(2, "测试")
@@ -271,23 +411,55 @@ class WindowTests(TestCase):
         view.preview_check.click()
         self.assertFalse(rp.CONTROL.exists())
 
+    def test_mixed_worker_overview_only_uses_live_corners_during_handoff(self):
+        u = self.u
+        u.switch_page(2)
+        t, view = u.tasks, u.overview
+        t.mixed.setChecked(True)
+        t.active = True
+        u.begin_run(2, "定时任务")
+        u.preview_check.setChecked(True)
+        world = view.chart.world
+        u.frame = model.Frame(1, world, 0, 0, 0, 1920, 1080, "play", mixed_path="0 3 0 6 8 3 12 3 0")
+        draft = f"{world}\nG s0\nL 2\nP 0 0 0\nP 12 0 0\nM s0:end K 12 0 0 目标"
+        try:
+            t.worker = object()
+            with (patch.object(view, "game_preview", return_value=(draft, {})),
+                  patch.object(u.route_publisher,"publish_fixed", return_value=False),
+                  patch.object(u.route_publisher,"publish") as send):
+                u.sync_preview()
+                air = view.chart.native_paths["live_mixed"][0]
+                self.assertEqual([(p.x,p.y,p.z) for p in air],[(0,3,0),(6,8,3),(12,3,0)])
+                u.frame.mixed_path = "walk 0 0 0 8 1 0"
+                u.sync_preview()
+                self.assertFalse(view.chart.native_paths["live_walk"][0])
+                self.assertEqual(len(view.chart.native_paths["live_walk"][1]), 2)
+                u.frame.mixed_path = "air 0 3 0 8 5 0"
+                u.sync_preview()
+                self.assertEqual(len(view.chart.native_paths["live_air"][0]), 2)
+                self.assertFalse(view.chart.native_paths["live_air"][1])
+                u.frame.mixed_path = ""
+                u.sync_preview()
+                self.assertFalse(view.chart.native_paths)
+                self.assertNotIn("\nP ",send.call_args.args[0])
+        finally:
+            t.worker = None
+            t.active = False
+            u.end_run()
+
     def test_schedule_boss_zones_follow_global_setting(self):
         u = self.u
         u.switch_page(2)
         t, view = u.tasks, u.overview
         t.new_button.click()
         t.items = [[0, tasks.SCAN, 0, "follow"]]
-        for enabled in (True, False):
-            u.boss_settings.set_avoidance(enabled)
-            for mixed in (False, True):
-                t.mixed.setChecked(mixed)
-                view.refresh()
-                self.assertEqual(view.chart.avoid_boss, enabled)
-                self.assertFalse(view.chart.include_boss)
-                view.begin_edit()
-                self.assertTrue(view.chart.editing)
-                self.assertEqual(view.chart.avoid_boss, enabled)
-                view.command("cancel")
+        for mixed in (False, True):
+            t.mixed.setChecked(mixed)
+            view.refresh()
+            self.assertTrue(view.chart.avoid_boss)
+            self.assertFalse(view.chart.include_boss)
+            self.assertFalse(view.chart.editing)
+            self.assertTrue(view.can_leave())
 
     def test_task_controls_fit_after_switching_pages(self):
         u = self.u
@@ -307,7 +479,7 @@ class WindowTests(TestCase):
             for i in range(t.steps.count()):
                 row = t.steps.itemWidget(t.steps.item(i))
                 self.assertLessEqual(row.geometry().right(), t.steps.viewport().rect().right())
-                self.assertFalse(row.findChild(app.QCheckBox).visibleRegion().isEmpty())
+                self.assertIsNone(row.findChild(app.QCheckBox))
                 self.assertFalse(row.findChild(app.QPushButton, "taskDelete").visibleRegion().isEmpty())
 
     def test_permanent_task_overview_retains_world_and_zoom_in_log(self):
@@ -320,7 +492,7 @@ class WindowTests(TestCase):
         self.assertTrue(t.radius.isVisible())
         self.assertTrue(u.overview.preview_check.isVisible())
         self.assertFalse(any(b.text() == "显示连线" for b in u.overview.findChildren(app.QCheckBox)))
-        self.assertTrue(u.overview.pen.isVisible())
+        self.assertFalse(hasattr(u.overview, "pen"))
         self.assertFalse(t.mixed.isChecked())
         t.new_button.click()
         self.assertTrue(t.panel.isVisible())
@@ -352,64 +524,23 @@ class WindowTests(TestCase):
         self.assertTrue(view.isVisible())
         u.end_run()
 
-    def test_switch_tools_keeps_draft_vertex_and_pen_draggable(self):
-        from PySide6.QtCore import QPoint
-
+    def test_schedule_has_no_geometry_draft_in_either_mode(self):
         u = self.u
-        self.resize(1170, 790)
         u.switch_page(2)
         t, view = u.tasks, u.overview
         t.new_button.click()
         t.items = [[100, route_book.FAMILY, next(iter(u.book[100, route_book.FAMILY])), None]]
         t.render()
-        view.choose(100)
-        view.begin_edit()
-        self.qt.processEvents()
-        c = view.chart
-        self.assertTrue(view.commands["wire"].isChecked())
-        self.assertTrue(view.commands["mode"].isVisible())
-        shape = c.shape
-        knot = shape.place(shape.edges[0].knots[-1].x, shape.edges[0].knots[-1].z)
-        shape.cut(shape.edges[0], 0)
-        view.commands["mode"].click()
-        self.qt.processEvents()
-        self.assertIn(knot, shape.vertices)
-        self.assertFalse(c.wiring())
+        for enabled in (True, False):
+            t.mixed.setChecked(enabled)
+            view.refresh()
+            self.assertTrue(view.chart.links)
+            self.assertFalse(view.chart.editing)
+            self.assertFalse(hasattr(view,"command"))
+            self.assertNotIn("path_edits",t.draft())
+            self.assertNotIn("pins",t.draft())
 
-        def drag(role, delta):
-            pt = next(pt.toPoint() for pt, k, side in c.hit_items if k is knot and side == role)
-            QTest.mousePress(c, Qt.LeftButton, Qt.NoModifier, pt)
-            QTest.mouseMove(c, pt + delta, 20)
-            QTest.mouseRelease(c, Qt.LeftButton, Qt.NoModifier, pt + delta)
-            self.qt.processEvents()
-
-        station = shape.edges[0].knots[-1]
-        knot.x += 35
-        c.repaint()
-        x = knot.x
-        drag("vertex", QPoint(12, 10))
-        self.assertNotEqual(knot.x, x)
-        drag("right", QPoint(8, 8))
-        self.assertNotEqual(knot.right, (0, 0))
-        knot = station
-        x = knot.x
-        drag("vertex", QPoint(-15, 12))
-        self.assertNotEqual(knot.x, x)
-        view.commands["wire"].click()
-        self.assertTrue(c.wiring())
-        self.assertTrue(shape.cuts)
-        view.profile.click()
-        self.qt.processEvents()
-        self.assertTrue(c.profile)
-        self.assertTrue(shape.cuts)
-        self.assertIn(station, [k for _, k, role in c.hit_items if role == "height"])
-        view.profile.click()
-        self.assertFalse(c.profile)
-        self.assertTrue(c.wiring())
-        view.command("cancel")
-        t.load(-1)
-
-    def test_task_overlay_edit_roundtrip_and_remove(self):
+    def test_schedule_import_discards_old_geometry_without_changing_actions(self):
         u = self.u
         u.switch_page(2)
         t, view = u.tasks, u.overview
@@ -422,42 +553,23 @@ class WindowTests(TestCase):
         self.enterContext(patch.object(tasks.QMessageBox, "question", return_value=tasks.QMessageBox.Yes))
         for w in (100, 101):
             view.choose(w)
-            view.begin_edit()
-            shape = view.chart.shape
-            edge = shape.edges[0]
-            shape.checkpoint()
-            edge.insert(0, 0.5, edge.knots[-1].y + 3)
-            shape.update(set(edge.knots))
-            view.changed()
-            view.profile.click()
-            view.command("save")
+            view.refresh()
+            self.assertTrue(view.chart.links)
             self.assertFalse(view.chart.editing)
-        self.assertEqual(len(t.path_edits), 2)
         doc = json.loads(json.dumps(tasks.task_document(u, t.draft())))
-        imported, _ = tasks.unpack_task(u, doc, ["沿途"])
-        self.assertEqual(imported["path_edits"], t.path_edits)
+        self.assertEqual(doc["routes"],{})
+        doc["task"]["path_edits"]={"100:old":{"knots":[]}}
+        doc["task"]["pins"]={"101:old":3}
+        doc["routes"]={"100":{"old":"recording"}}
+        imported, attached = tasks.unpack_task(u, doc, ["沿途"])
+        self.assertFalse(attached)
+        self.assertNotIn("path_edits",imported)
+        self.assertNotIn("pins",imported)
+        self.assertEqual(imported["items"], t.items)
         self.assertNotIn("single", imported)
-        t.back_to_list()
-        self.assertTrue(t.left.isVisible())
-        t.mixed.click()
-        self.assertTrue(t.panel.isVisible())
-        self.assertFalse(t.mixed.isChecked())
-        view.refresh()
-        self.assertTrue(view.pen.isVisible())
-        view.pen.click()
-        self.assertFalse(t.mixed.isChecked())
-        self.assertTrue(view.original_edit)
-        self.assertTrue(view.chart.wiring())
-        view.command("cancel")
-        t.edit_task()
-        self.assertTrue(t.panel.isVisible())
-        self.assertTrue(view.isVisible())
-        with patch.object(tasks.QMessageBox, "question", return_value=tasks.QMessageBox.Cancel):
-            t.remove(0)
-        self.assertEqual(len(t.path_edits), 2)
         t.remove(0)
         self.assertEqual(len(t.items), 1)
-        self.assertEqual({key[:3] for key in t.path_edits}, {"101"})
+        self.assertEqual(t.items[0][0],101)
         t.save()
 
     def test_tricks_between_home_and_log(self):
@@ -478,6 +590,36 @@ class WindowTests(TestCase):
             self.assertTrue(self.u.pages.button(app.LOG_PAGE).isChecked())
             self.assertTrue(self.u.pages.button(owner).isEnabled())
             self.u.end_run()
+
+    def test_other_pages_are_browsable_and_locked_during_run(self):
+        u = self.u
+        self.resize(1280,780)
+        u.frame = None
+        u.begin_run(0, "只读检查")
+        with patch("eggs.EggFeed.__enter__") as feed:
+            for page in (8,4,app.EGG_PAGE,5,3,1,2,6,7,0):
+                self.assertTrue(u.pages.button(page).isEnabled())
+                QTest.mouseClick(u.pages.button(page), Qt.LeftButton)
+                self.qt.processEvents()
+                self.assertEqual(u.stack.currentIndex(),page)
+                self.assertEqual(u.run_owner,0)
+            feed.assert_not_called()
+        self.assertFalse(u.editor.save_button.isEnabled())
+        self.assertFalse(u.tasks.new_button.isEnabled())
+        self.assertFalse(u.home_page.refresh.isEnabled())
+        self.assertFalse(u.boss_page.start_button.isEnabled())
+        check=u.egg_page.checks["EggRare"]
+        self.assertFalse(check.isEnabled())
+        check.click()
+        self.assertTrue(check.isChecked())
+        u.switch_page(7)
+        self.assertEqual(u.overview.owner,0)
+        self.assertTrue(u.run_log.stop.isEnabled())
+        u.end_run()
+        self.assertTrue(check.isEnabled())
+        self.assertTrue(u.tasks.new_button.isEnabled())
+        self.assertTrue(u.home_page.refresh.isEnabled())
+        self.assertIsNone(u.run_owner)
 
     def test_station_header_sorts_without_changing_route(self):
         from PySide6.QtCore import QPoint

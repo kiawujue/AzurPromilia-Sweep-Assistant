@@ -302,6 +302,27 @@ class SweepExitTests(TestCase):
         self.assertAlmostEqual(self.d.mount_ready_at, 2 + tracker.TRANSFER_MOUNT_DELAY)
         self.d.key.assert_not_called()
 
+    def test_transfer_rechecks_overlap_the_guard_since_the_last_stable_landing(self):
+        self.d.guard = Mock()
+        node = model.waypoints()[100][1000012]
+        base = replace(self.f,world=100,x=node.x,y=node.y,z=node.z,mode="play",mount=0,
+                       current=101,top_page="pageMainCity",grounded=True,
+                       mount_controls=True,forward=(0,0,1))
+        frames = [replace(base,seq=i,motion_ms=i*100) for i in range(101,106)]
+        frames[1] = replace(frames[1],grounded=False)
+        now = 0.
+        times = []
+        def tick(_):
+            nonlocal now
+            now += .1
+            times.append(now)
+        with (patch.object(tracker.time,"sleep",side_effect=tick),
+              patch.object(tracker.time,"monotonic",side_effect=lambda:now),
+              patch.object(tracker,"read",side_effect=frames)):
+            result = self.d.wait_for_arrival(replace(SPOT,world=100),replace(base,x=node.x+50),node,99)
+        self.assertIs(result,frames[-1])
+        self.assertAlmostEqual(self.d.mount_ready_at, times[2]+tracker.TRANSFER_MOUNT_DELAY)
+
     def test_first_action_not_party_order_and_retry_after_rollback(self):
         switched = replace(self.f, current=102, seq=11)
         self.d.wait.side_effect = [
@@ -669,6 +690,17 @@ class SweepExitTests(TestCase):
         ):
             self.d.guard()
         self.d.key.assert_called_once_with(vk.VK_ESCAPE)
+
+    def test_second_stop_interrupts_confirmation_without_another_escape(self):
+        self.stalled_game()
+        self.d.pausing = True
+        tracker.CANCEL.exists = lambda: True
+        tracker.CANCEL.read_bytes = lambda: b"skip-pause" if self.now >= .15 else b""
+        self.d.current_page = Mock(return_value="")
+        with self.assertRaisesRegex(RuntimeError, "跳过暂停等待"):
+            self.d.confirm_pause()
+        self.assertLess(self.now,.25)
+        self.d.key.assert_not_called()
 
     def test_never_send_escape_to_another_window(self):
         self.d.h, self.d.pid = 77, 11

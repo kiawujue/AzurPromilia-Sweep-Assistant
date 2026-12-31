@@ -1,21 +1,20 @@
-"""Global boss avoidance and a separate boss inclusion choice per sweep target."""
+"""Always avoid bosses except explicitly included families."""
 
 import json
-from copy import copy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 import boss_avoid
 import region_bosses
-from model import WORLDS
+from model import DAILY_BOSSES, WORLDS
 
 
 def has_boss(world, pet):
     """Show the option for every form of a family with a boss on this map."""
     return any(
         boss.world == world and boss_avoid.same_family(boss, pet)
-        for boss in region_bosses.REGION_BOSSES.values()
+        for boss in (*region_bosses.REGION_BOSSES.values(), *DAILY_BOSSES.get(world, ()))
     )
 
 
@@ -66,15 +65,18 @@ class Settings:
         try:
             data = json.loads(self.path.read_text("utf-8-sig"), object_pairs_hook=_unique)
             if type(data) is bool:
-                # Retain the former global choice for every unmodified target.
-                return Policy(not data, data), {}
-            if (
-                not isinstance(data, dict)
-                or set(data) != {"schema", "default_include", "avoid", "items"}
-                or type(data["schema"]) is not int
-                or data["schema"] != 1
-                or not isinstance(data["items"], dict)
-            ):
+                # This legacy boolean had no per-family checkbox.
+                return Policy(False, True), {}
+            if not isinstance(data, dict) or type(data.get("schema")) is not int:
+                raise ValueError("不支持的 BOSS 设置格式")
+            keys = {"schema", "default_include", "items"}
+            if data["schema"] == 1:
+                keys.add("avoid")
+                if type(data.get("avoid")) is not bool:
+                    raise ValueError("无效的旧版 BOSS 设置")
+            elif data["schema"] != 2:
+                raise ValueError("不支持的 BOSS 设置格式")
+            if set(data) != keys or not isinstance(data["items"], dict):
                 raise ValueError("不支持的 BOSS 设置格式")
             items = {}
             for key, value in data["items"].items():
@@ -82,30 +84,19 @@ class Settings:
                 if _key(world, mode, pet) != key or type(value) is not bool:
                     raise ValueError("无效的 BOSS 设置目标")
                 items[key] = value
-            return Policy(data["default_include"], data["avoid"]), items
+            return Policy(data["default_include"], True), items
         except FileNotFoundError:
-            return Policy(), {}
+            return Policy(False, True), {}
         except (TypeError, ValueError) as exc:
             raise ValueError(f"BOSS 设置无效，请检查 {self.path.name}") from exc
 
     @property
     def avoid(self):
-        return self.default.avoid
-
-    def with_avoidance(self, enabled):
-        """Preview a global change without touching the active settings or disk."""
-        preview = copy(self)
-        preview.default = replace(self.default, avoid=enabled)
-        preview._items = self._items.copy()
-        return preview
+        return True
 
     def get(self, world, mode, pet):
         include = self._items.get(_key(world, mode, pet), self.default.include)
         return Policy(include, self.avoid)
-
-    def set_avoidance(self, enabled):
-        default, items = self._read()
-        self._save(replace(default, avoid=enabled), items)
 
     def set(self, world, mode, pet, policy):
         key = _key(world, mode, pet)
@@ -113,7 +104,6 @@ class Settings:
             raise ValueError("请检查 BOSS 选项")
         # Reload before changing one entry. Refuse to overwrite a damaged file.
         default, items = self._read()
-        default = replace(default, avoid=policy.avoid)
         if policy.include == default.include:
             items.pop(key, None)
         else:
@@ -122,9 +112,8 @@ class Settings:
 
     def _save(self, default, items):
         data = {
-            "schema": 1,
+            "schema": 2,
             "default_include": default.include,
-            "avoid": default.avoid,
             "items": items,
         }
         self.path.parent.mkdir(parents=True, exist_ok=True)

@@ -1,38 +1,38 @@
 import os
 import subprocess
 import sys
-from pathlib import Path
 from time import monotonic
+from weakref import WeakSet
 
 import pywintypes
-import win32api
-import win32con
-import win32gui
 import win32process
 from PySide6.QtCore import (
     QCoreApplication,
+    QObject,
     QEvent,
     QLockFile,
     QRectF,
-    QSignalBlocker,
     QSize,
     Qt,
     QTimer,
 )
 from PySide6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QAbstractItemView,
+    QAbstractSpinBox,
+    QComboBox,
+    QScrollBar,
+    QTabBar,
+    QTextEdit,
+    QPlainTextEdit,
     QApplication,
     QButtonGroup,
     QCheckBox,
-    QComboBox,
-    QDoubleSpinBox,
-    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
-    QInputDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -45,24 +45,20 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-import airpath
-import terrain_routes
-from terrain_editor import TerrainEditor, Regeneration
 import background
 import rotation
 import route_book as book
 import route_preview
-import safe_route
+import sweep_network
 import sharing
 import sweep
-import task_paths
 from boss_settings import Policy, Settings, has_boss
 from bridge import Session
 from catalogue_ui import (
     RARE_NAMES,
     PortraitTile,
     RareScrollHints,
-    StationDelegate,
+    style_station_table,
     StationHeader,
     set_rarity,
 )
@@ -70,13 +66,14 @@ from catch_page import CatchPage
 from chart import Chart
 from dialog_style import dialog_parent, install_dialog_style
 from editor import Editor
-from following import XYZ
 from icons import portrait
 from kibo_cache import KiboCache
 from launch import CANCEL, ensure_admin, finished, start
 from loading import Loading
 from model import (
     APP_NAME,
+    DAILY_BOSSES,
+    daily_spots,
     BASE,
     DATA,
     FORMS,
@@ -87,7 +84,6 @@ from model import (
     ReaderTimeout,
     alive,
     game_pid,
-    nearest,
     read,
     refresh_text,
     snapshot,
@@ -96,12 +92,10 @@ from model import (
     sync_positions,
 )
 from multi_check import CheckDrag
-from path_library import Capture, Library
 from records import History
 from region_bosses import boss_for
 from run_log import RunLog
 from scaled_window import ScaledWindow
-from system_path import Shape
 from tasks import Tasks, route_empty
 from theme import (
     ASSETS,
@@ -109,19 +103,11 @@ from theme import (
     LOG_PAGE,
     TRICK_PAGE,
     STYLE,
-    ComboBox,
     icon,
     nav_icon,
     paint_sky,
     sync_scroll_widgets,
 )
-from userdata import (
-    HEIGHT_RANGE,
-    STRICT_HEIGHT_FILE,
-    STRICT_NAVIGATION,
-    read_strict_height,
-)
-
 BOSS_SETTING = DATA / "routes" / "avoid-boss.json"
 
 
@@ -129,24 +115,6 @@ def label(text, style="hint"):
     a = QLabel(text)
     a.setObjectName(style)
     return a
-
-
-class HeightInput(QDoubleSpinBox):
-    def sizeHint(self):
-        size = super().sizeHint()
-        metrics = self.lineEdit().fontMetrics()
-        # Leave room for both arrow buttons and the widest accepted decimal.
-        digits = max(metrics.horizontalAdvance(str(i)) for i in range(10))
-        width = 3 * digits + metrics.horizontalAdvance(self.locale().decimalPoint())
-        size.setWidth(max(size.width(), width + 56, 94))
-        size.setHeight(max(size.height(), metrics.height() + 16))
-        return size
-
-    def minimumSizeHint(self):
-        return self.sizeHint()
-
-    def textFromValue(self, value):
-        return self.locale().toString(value, "f", 0 if float(value).is_integer() else 1)
 
 
 def line(parent):
@@ -219,15 +187,109 @@ def group_avatar(forms):
     return pix
 
 
+EGG_PAGE = 9
+
+
+class RunView(QObject):
+    """Lock configuration controls while keeping the page stack browsable."""
+
+    controls = (QAbstractButton, QComboBox, QAbstractSpinBox, QLineEdit, QTextEdit, QPlainTextEdit)
+    input_events = {QEvent.MouseButtonPress, QEvent.MouseButtonRelease, QEvent.MouseButtonDblClick,
+                    QEvent.KeyPress, QEvent.KeyRelease, QEvent.Shortcut, QEvent.ContextMenu,
+                    QEvent.DragEnter, QEvent.DragMove, QEvent.Drop, QEvent.InputMethod}
+
+    def __init__(self, host):
+        super().__init__(host)
+        self.host = host
+        self.locked = WeakSet()
+
+    def start(self):
+        QApplication.instance().installEventFilter(self)
+        for widget in self.host.stack.findChildren(QWidget):
+            if isinstance(widget, self.controls):
+                self.lock(widget)
+
+    def finish(self):
+        QApplication.instance().removeEventFilter(self)
+        for widget in list(self.locked):
+            try:
+                widget.setEnabled(True)
+            except RuntimeError:
+                pass  # A refreshed table can already have deleted its old cells.
+        self.locked.clear()
+
+    def allowed(self, obj):
+        host = self.host
+        if isinstance(obj, (QScrollBar, QTabBar)):
+            return True
+        if not isinstance(obj, QAbstractButton):
+            return False
+        if obj is host.overview.preview_check:
+            return True  # Shared with the live log. Only controls visibility.
+        if obj.objectName() in ("stop", "region", "group"):
+            return True
+        if host.run_owner == 2 and host.tasks and obj is host.tasks.run_button:
+            return True
+        if host.run_owner == 1 and host.editor and obj in (host.editor.test_button, host.editor.defense_button):
+            return True
+        return False
+
+    def protected(self, widget):
+        stack = self.host.stack
+        return stack.isAncestorOf(widget) and not stack.widget(LOG_PAGE).isAncestorOf(widget)
+
+    def lock(self, widget):
+        if widget.isEnabled() and self.protected(widget) and not self.allowed(widget):
+            self.locked.add(widget)
+            widget.setEnabled(False)
+
+    def eventFilter(self, obj, event):
+        kind = event.type()
+        if kind in (QEvent.Show, QEvent.EnabledChange):
+            # Tabs, table controls and inventory rows are created lazily.
+            if isinstance(obj, self.controls):
+                self.lock(obj)
+            return False
+        if kind not in self.input_events:
+            return False
+        widget = obj.parent() if isinstance(obj, QShortcut) else obj
+        if not isinstance(widget, QWidget) or not self.protected(widget):
+            return False
+        if self.allowed(widget):
+            return False
+        # The map and station list are navigation-only. Editing tables,
+        # clickable cards and shortcuts are covered even without a button.
+        parent = widget.parentWidget()
+        if isinstance(widget, Chart) or isinstance(parent, Chart):
+            return False
+        if (widget.objectName() == "places" or parent and parent.objectName() == "places"):
+            return kind in (QEvent.ContextMenu, QEvent.Drop, QEvent.Shortcut)
+        return True
+
+
 class App(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        compact = event.size().width() < 1200
-        if hasattr(self, "pages") and getattr(self, "_compact_nav", None) != compact:
-            self._compact_nav = compact
-            for tab in self.pages.buttons():
-                tab.setIconSize(QSize(0, 0) if compact else QSize(20, 20))
-                tab.setStyleSheet("QPushButton#navTab {font-size:13px;padding:8px 3px;}" if compact else "")
+        width = event.size().width()
+        mode = "two_rows" if width < 1430 else "compact" if width < 1590 else "full"
+        if not hasattr(self, "pages") or getattr(self, "_nav_mode", None) == mode:
+            return
+        self._nav_mode = mode
+        grid = self.nav.layout()
+        tabs = self.pages.buttons()
+        columns = 5 if mode == "two_rows" else len(tabs)
+        style = {"full": "", "compact": "font-size:13px;padding:8px 3px;",
+                 "two_rows": "font-size:13px;padding:5px 3px;"}[mode]
+        size = 20 if mode == "full" else 18
+        for tab in tabs:
+            grid.removeWidget(tab)
+        for index, tab in enumerate(tabs):
+            tab.setIconSize(QSize(size, size))
+            tab.setStyleSheet("QPushButton#navTab {" + style + "}" if style else "")
+            tab.ensurePolished()
+            grid.addWidget(tab, *divmod(index, columns))
+        grid.invalidate()
+        self.nav.updateGeometry()
 
     def paintEvent(self, event):
         paint_sky(self)
@@ -239,28 +301,26 @@ class App(QWidget):
         self.setWindowTitle(APP_NAME)
         self.setMinimumSize(1030, 600)
         geometry = QApplication.primaryScreen().availableGeometry()
-        self.resize(min(1420, geometry.width() - 20), min(850, geometry.height() - 50))
+        self.resize(min(1600, geometry.width() - 20), min(850, geometry.height() - 50))
         self.setWindowIcon(QIcon(str(ASSETS / "brand.svg")))
         self.setStyleSheet(STYLE)
         self.history = History(history_path)
         self.slot_versions = {}
         self.catalog = spawn_groups()
+        self.daily_index = DAILY_BOSSES.copy()
         self.kibo = KiboCache(self.catalog, self.history)
         self.recovery_baseline = None
         self.pet = None
         self.session = Session()
         self.isolation = background.RunIsolation()
         self.route_publisher = route_preview.Publisher()
-        self.terrain = TerrainEditor()
-        self.survey = Regeneration()
+        self.route_survey = sweep_network.Survey()
         self.connect_started = None
         self.frame = None
         self.live = {}
         self.worker = None
         self.spot = None
 
-        self.capture = None
-        self.saved_path = []
         self.path = []
         outer = QVBoxLayout(self)
         outer.setContentsMargins(16, 11, 16, 12)
@@ -280,18 +340,22 @@ class App(QWidget):
         wordmark.setSpacing(0)
         wordmark.addWidget(label(APP_NAME, "brandTitle"))
         wordmark.addWidget(label("AZUR PROMILIA", "brandNote"))
-        identity.addLayout(wordmark)
+        self.wordmark = QWidget()
+        self.wordmark.setLayout(wordmark)
+        identity.addWidget(self.wordmark)
         self.nav = QFrame()
         self.nav.setObjectName("nav")
-        buttons = QHBoxLayout(self.nav)
+        buttons = QGridLayout(self.nav)
         buttons.setContentsMargins(5, 5, 5, 5)
-        buttons.setSpacing(3)
+        buttons.setHorizontalSpacing(3)
+        buttons.setVerticalSpacing(1)
         self.pages = QButtonGroup(self)
-        for index, (title, glyph) in enumerate(
-            zip(
-                ("奇波扫荡", "战斗方案", "定时任务", "自动捕捉", "野生宝箱", "家园中枢", "奇波特技", "运行日志"),
-                ("compass", "swords", "clock", "target", "chest", "home", "star", "list"),
-            )
+        # Page IDs also identify the running task. Keep them independent of tab order.
+        for index, title, glyph in (
+            (0, "奇波扫荡", "compass"), (8, "BOSS扫荡", "monster"), (4, "宝箱扫荡", "chest"),
+            (EGG_PAGE, "奇波蛋扫荡", "egg"), (HOME_PAGE, "家园中枢", "home"), (3, "自动捕捉", "target"),
+            (1, "战斗方案", "swords"), (2, "定时任务", "clock"), (TRICK_PAGE, "奇波特技", "star"),
+            (LOG_PAGE, "运行日志", "list"),
         ):
             tab = QPushButton(nav_icon(glyph), title)
             tab.setIconSize(QSize(20, 20))
@@ -299,14 +363,16 @@ class App(QWidget):
             tab.setCheckable(True)
             tab.setCursor(Qt.PointingHandCursor)
             self.pages.addButton(tab, index)
-            buttons.addWidget(tab)
+            buttons.addWidget(tab, 0, buttons.count())
         self.pages.button(0).setChecked(True)
         self.pages.idClicked.connect(self.switch_page)
         top.addWidget(self.nav, 0, 1)
         self.editor = None
         self.tasks = None
         self.catch_page = None
+        self.boss_page = None
         self.chest_page = None
+        self.egg_page = None
         self.home_page = None
         self.trick_page = None
         self.refresh_deadline = None
@@ -318,6 +384,8 @@ class App(QWidget):
             layout = QVBoxLayout(page)
             layout.setContentsMargins(0, 0, 0, 0)
             layout.setSpacing(10)
+        self.run_owner = None
+        self.run_view = RunView(self)
         self.run_log = RunLog(self.stack.widget(LOG_PAGE))
         self.home_active = False
         self.home_pending = []
@@ -367,18 +435,11 @@ class App(QWidget):
             self.tabs.addButton(tab, w)
         self.tabs.idClicked.connect(self.choose_world)
         self.boss_settings = Settings(BOSS_SETTING)
-        self.avoid_check = QCheckBox("绕开其他 BOSS")
-        self.avoid_check.setCursor(Qt.PointingHandCursor)
-        self.avoid_check.setToolTip(
-            "对两张地图生效。勾选「扫荡 BOSS」时只绕开其他种族，否则连本族 BOSS 一起绕开。"
-        )
-        self.avoid_check.clicked.connect(self.set_avoidance)
         self.worldbar.addSpacing(10)
-        self.worldbar.addWidget(self.avoid_check)
         self.preview_check = QCheckBox("游戏内显示路径")
         self.preview_check.setChecked(route_preview.SETTING.is_file())
         self.preview_check.setCursor(Qt.PointingHandCursor)
-        self.preview_check.setToolTip("显示当前路线。定时任务显示游戏所在地图的全部任务路线，粉色为混合路段。")
+        self.preview_check.setToolTip("显示当前路线。定时任务显示游戏所在地图的全部任务路线，紫色虚线为混合路段。")
         self.preview_check.clicked.connect(self.toggle_preview)
         box = self.overview.preview_check
         box.setToolTip(self.preview_check.toolTip())
@@ -387,15 +448,6 @@ class App(QWidget):
         box.toggled.connect(self.preview_check.setChecked)
         box.clicked.connect(self.toggle_preview)
         self.worldbar.addWidget(self.preview_check)
-        self.strict_check = QCheckBox("精密导航")
-        self.strict_check.setChecked(STRICT_NAVIGATION.is_file())
-        self.strict_check.setCursor(Qt.PointingHandCursor)
-        self.strict_check.setToolTip("沿路线升降，右侧可调整允许的高度误差。下次任务生效。")
-        self.strict_check.clicked.connect(self.toggle_strict)
-        self.worldbar.addWidget(self.strict_check)
-        self.height_inputs = []
-        self.strict_height = read_strict_height()
-        self.add_height_input(self.worldbar, self.strict_check)
         self.preview_timer = QTimer(self)
         self.preview_timer.setSingleShot(True)
         self.preview_timer.timeout.connect(self.sync_preview)
@@ -495,7 +547,7 @@ class App(QWidget):
         self.include_boss.clicked.connect(self.change_boss_policy)
         modes.addWidget(self.include_boss)
         self.include_boss.setToolTip(
-            "仅对当前图鉴项生效。勾选后扫荡匹配的 BOSS 站点，并允许经过本族 BOSS 范围。"
+            "仅对当前图鉴项生效。勾选后允许经过并扫荡本族 BOSS，其他 BOSS 始终绕开。"
         )
         self.sweep_hint = label("")
         self.sweep_hint.setStyleSheet("color:#99531e;font-size:12px;")
@@ -503,15 +555,13 @@ class App(QWidget):
         mid.addWidget(self.sweep_hint)
 
         self.places = table(["类型", "数量", "刷新状态", "稀有度", "路径类型", "忽略"], StationHeader)
-        self.places.setObjectName("places")
-        self.places.setItemDelegate(StationDelegate(self.places))
-        self.places.setCursor(Qt.PointingHandCursor)
-        self.places.setMouseTracking(True)
+        style_station_table(self.places)
         self.places.setAccessibleName("扫荡点位")
         self.places.setToolTip("点击行定位到地图 · 点击任意表头排序，再次点击反向排序")
-        self.places.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.ignore_drag = CheckDrag(self.places, self.apply_ignores)
-        fixed_widths = {0: 61, 1: 44, 2: 63, 4: 62, 5: 39}
+        self.places.setWordWrap(False)
+        type_width = max(96, self.places.fontMetrics().horizontalAdvance("日常BOSS888") + 14)
+        fixed_widths = {0: type_width, 1: 44, 2: 63, 4: 62, 5: 39}
         for col, width in fixed_widths.items():
             self.places.horizontalHeader().setSectionResizeMode(col, QHeaderView.Fixed)
             self.places.setColumnWidth(col, width)
@@ -535,30 +585,10 @@ class App(QWidget):
         mid.addWidget(self.composition)
 
         right = card(body, 37)
-        exchange = line(right)
-        self.import_route_button = QPushButton("导入路径")
-        self.export_route_button = QPushButton("导出路径")
-        self.import_route_button.setToolTip("自动识别地图、奇波及名称或种族类别，新增为用户路径")
-        self.export_route_button.setToolTip("仅导出图鉴当前选中奇波的当前路径")
-        self.import_route_button.clicked.connect(self.import_route)
-        self.export_route_button.clicked.connect(self.export_route)
-        for control in (self.import_route_button, self.export_route_button):
-            control.setStyleSheet("padding:6px 10px;")
-            exchange.addWidget(control)
-        exchange.addStretch()
         tools = line(right)
         tools.setSpacing(5)
-        self.map_views = QButtonGroup(self)
-        for i, title in enumerate(("上下联动", "放大高度")):
-            view = QPushButton(nav_icon("mountain" if i else "map"), title)
-            view.setStyleSheet("padding:6px 8px;")
-            view.setCheckable(True)
-            tools.addWidget(view)
-            self.map_views.addButton(view, i)
-        self.map_views.button(0).setChecked(True)
-        self.map_views.idClicked.connect(self.change_map)
+        tools.addWidget(label("地图", "sub"))
         tools.addStretch()
-        self.shapes = {}
         self.chart = Chart()
         self.chart.picked.connect(self.pick)
 
@@ -568,108 +598,15 @@ class App(QWidget):
             b.clicked.connect(slot)
             return b
 
-        self.pen = button(tools, "编辑路径", self.begin_system_edit)
-        self.pen.setToolTip("编辑默认路径或已录制的用户路径")
-        self.pen.setStyleSheet("padding:6px 8px;")
-        self.pen.setIcon(icon("edit"))
         expand = button(tools, "", self.chart.enlarge)
         expand.setIcon(icon("expand"))
         expand.setAccessibleName("放大地图")
         expand.setToolTip("放大地图")
         expand.setStyleSheet("padding:7px;")
-        self.chart.edited.connect(self.update_system_edit)
-        right.addWidget(self.chart.combined(), 1)
-        self.pen_bar = QWidget()
-        self.pen_bar.setStyleSheet("QPushButton {padding:7px 6px;}")
-        pen_tools = QHBoxLayout(self.pen_bar)
-        pen_tools.setSpacing(4)
-        pen_tools.setContentsMargins(0, 0, 0, 0)
-        self.wire_mode = button(pen_tools, "顶点编辑", lambda: self.toggle_wiring(False))
-        self.line_mode = button(pen_tools, "线编辑", lambda: self.toggle_wiring(True))
-        for mode_button in (self.wire_mode, self.line_mode):
-            mode_button.setCheckable(True)
-            mode_button.setStyleSheet("QPushButton:checked {background:#1666c5;color:white}")
-        self.undo_curve = button(pen_tools, "撤销", self.undo_system)
-        self.remove_curve = button(pen_tools, "删点", self.delete_vertex)
-        button(pen_tools, "重置", self.reset_system).setToolTip(
-            "恢复默认路线或录制原轨迹，保存后生效"
-        )
-        pen_tools.addStretch()
-        button(pen_tools, "取消", self.cancel_system)
-        self.save_system_button = button(pen_tools, "保存", self.save_system)
-        self.save_system_button.setObjectName("sweep")
-        self.save_system_button.setShortcut(QKeySequence.Save)
-        self.save_system_button.setEnabled(False)
-        right.addWidget(self.pen_bar)
-        self.pen_bar.hide()
+        right.addWidget(self.chart, 1)
         options = line(right)
-        self.system = QRadioButton("默认路径")
-        self.use = QRadioButton("用户路径")
-        options.addWidget(self.system)
-        options.addWidget(self.use)
-        self.system.setChecked(True)
-        self.system.toggled.connect(self.preview)
+        options.addWidget(label("系统固定路线 · 近处步行，远处飞行"))
         options.addStretch()
-        self.terrain_check = QCheckBox("自动避障")
-        self.terrain_check.setChecked(not airpath.DISABLED.is_file())
-        self.terrain_check.setCursor(Qt.PointingHandCursor)
-        self.terrain_check.setToolTip(
-            "在生成或编辑路径时检查地形，自动添加绕行顶点、抬高或降低。"
-            "任务执行时仅跟随已生成的路线，不再检查净空。"
-            "Ctrl+Z 可同时撤销编辑和自动修正。已生成的路线保持不变，需要更新时点击重新生成。"
-        )
-        self.terrain_check.clicked.connect(self.toggle_terrain)
-        toggle = self.overview.terrain_check
-        toggle.setChecked(self.terrain_check.isChecked())
-        toggle.setToolTip(self.terrain_check.toolTip())
-        self.terrain_check.toggled.connect(toggle.setChecked)
-        toggle.toggled.connect(self.terrain_check.setChecked)
-        toggle.clicked.connect(self.toggle_terrain)
-        options.addWidget(self.terrain_check)
-        self.regenerate_button = button(options, "重新生成", self.regenerate_path)
-        self.regenerate_button.setToolTip("使用当前地图已加载的地形重新生成附近的系统路径。覆盖前会提示。")
-        self.generate_button = button(options, "生成绕行", self.generate_detour)
-        hint = "选择终点，或默认从离角色最近的起点计算。预览后可应用到草稿，支持撤销。"
-        self.generate_button.setToolTip(hint)
-        self.generate_button.hide()
-        self.overview.generate_button.setToolTip(hint)
-        self.record_button = button(options, "录制路径", self.start_capture)
-        self.record_button.setIcon(icon("record", "#275db7"))
-        self.record_button.setToolTip("沿实地轨迹录制新路径，按 F7 标记到站")
-        self.hotkey = QTimer(self)
-        self.hotkey.timeout.connect(self.check_mark)
-        self.saved_panel = QWidget()
-        saved = QHBoxLayout(self.saved_panel)
-        saved.setContentsMargins(0, 0, 0, 0)
-        saved.addWidget(label("已存路径"))
-        self.picker = ComboBox()
-        self.picker.setMinimumContentsLength(3)
-        self.picker.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.picker.activated.connect(self.switch_record)
-        saved.addWidget(self.picker, 1)
-        button(saved, "重命名", self.rename_path)
-        button(saved, "删除", self.delete_path).setStyleSheet("color:#a34132;padding:8px 10px;")
-        right.addWidget(self.saved_panel)
-        self.actions = QWidget()
-        self.actions.setStyleSheet("QPushButton {padding:6px 6px;} QLineEdit {padding:6px 5px;}")
-        actions = QHBoxLayout(self.actions)
-        actions.setContentsMargins(0, 0, 0, 0)
-        self.route_name = QLineEdit()
-        self.route_name.setMinimumWidth(56)
-        self.route_name.setPlaceholderText("路径名，如世界等级 5")
-        self.route_name.setMaxLength(40)
-        actions.addWidget(self.route_name, 1)
-        self.mark_button = button(actions, "标记到站 F7", self.mark_station)
-        button(actions, "撤销", self.undo)
-        button(actions, "取消", self.cancel)
-        self.save_record = button(actions, "保存路径", self.save_path)
-        self.save_record.setShortcut(QKeySequence.Save)
-        self.save_record.setObjectName("primary")
-        self.save_record.setEnabled(False)
-        self.route_name.textChanged.connect(self.update_record_button)
-        self.route_name.returnPressed.connect(self.save_record.click)
-        right.addWidget(self.actions)
-        self.actions.hide()
         self.route_note = label("")
         self.route_note.setWordWrap(True)
         self.route_note.setStyleSheet("font-size:12px")
@@ -711,41 +648,11 @@ class App(QWidget):
         return self.entries[self.pet].policy if self.pet else Policy(avoid=self.boss_settings.avoid)
 
     def sync_boss_controls(self):
-        enabled = not self.worker and self.draft is None and not self.chart.editing
+        enabled = not self.worker
         visible = self.pet is not None and has_boss(self.world, self.pet)
         self.include_boss.setVisible(visible)
         self.include_boss.setEnabled(enabled and visible)
         self.include_boss.setChecked(visible and self.boss_policy.include)
-        self.avoid_check.setEnabled(enabled)
-        self.avoid_check.setChecked(self.boss_settings.avoid)
-
-    def set_avoidance(self, enabled):
-        if self.worker or self.draft is not None or self.chart.editing:
-            self.sync_boss_controls()
-            return
-        if enabled == self.boss_settings.avoid:
-            return
-        # The global switch changes both maps. Revert the whole plan set on
-        # solver or disk errors so queued tasks use the same policy as the UI.
-        old = self.book.copy(), self.pools.copy(), self.computed_conditions.copy()
-        try:
-            self.precompute(settings=self.boss_settings.with_avoidance(enabled))
-            self.boss_settings.set_avoidance(enabled)
-        except (RuntimeError, OSError, ValueError) as exc:
-            self.book, self.pools, self.computed_conditions = old
-            self.sync_boss_controls()
-            self.message.setText(f"未更改全局绕行设置 · {exc}")
-            return
-        self.entries = self.book[self.world, self.mode]
-        self.groups = {p: entry.spots for p, entry in self.entries.items()}
-        self.ignored = self.entries[self.pet].ignored if self.pet else set()
-        self.sync_boss_controls()
-        self.preview()
-        self.message.setText(
-            "两张地图均已开启「绕开其他 BOSS」。只有勾选「扫荡 BOSS」的图鉴项可经过本族 BOSS。"
-            if enabled
-            else "已为两张地图关闭「绕开其他 BOSS」。"
-        )
 
     def recompute_item(self, ignored, policy, *, scope=None):
         # The task map may show another world or family than the catalogue.
@@ -768,8 +675,6 @@ class App(QWidget):
             self.include_boss.isHidden()
             or not self.pet
             or self.worker
-            or self.draft is not None
-            or self.chart.editing
         ):
             self.sync_boss_controls()
             return
@@ -786,13 +691,7 @@ class App(QWidget):
         self.entries[self.pet] = entry
         self.sync_boss_controls()
         self.preview()
-        target = (
-            "扫荡本族 BOSS"
-            if policy.include
-            else "绕开全部 BOSS"
-            if policy.avoid
-            else "跳过本族 BOSS 站点"
-        )
+        target = "扫荡本族 BOSS，绕开其他 BOSS" if policy.include else "绕开全部 BOSS"
         self.message.setText(f"{book.title(self.pet, self.mode)} · {target}")
 
     def precompute(self, worlds=WORLDS, *, settings=None):
@@ -838,6 +737,27 @@ class App(QWidget):
         self.search.blockSignals(False)
         self.filter()
 
+    def sync_daily_bosses(self):
+        if self.daily_index == DAILY_BOSSES or self.worker or (self.tasks and self.tasks.active):
+            return
+        changed = [w for w in WORLDS if self.daily_index.get(w, ()) != DAILY_BOSSES.get(w, ())]
+        self.daily_index = DAILY_BOSSES.copy()
+        if not changed:
+            return
+        for line, spot in list(self.catalog.items()):
+            if spot.kind == "日常BOSS":
+                self.kibo.sizes.pop((spot.world, spot.object_id, spot.group_id), None)
+                del self.catalog[line]
+        daily = daily_spots()
+        self.catalog.update(daily)
+        for s in daily.values():
+            self.kibo.sizes[s.world, s.object_id, s.group_id] = 1
+        self.precompute(changed)
+        if self.world in changed:
+            self.world_areas = [s for s in self.catalog.values() if s.world == self.world]
+            self.filter()
+        self.overview.queue()
+
     def active_conditions(self, areas=None):
         return {
             (s.object_id, st[0], frame.born.get(s.object_id))
@@ -865,6 +785,8 @@ class App(QWidget):
         self.groups = {pet: entry.spots for pet, entry in self.entries.items()}
 
         def matches(pet):
+            if word and word.lower() in "日常boss" and any(s.kind == "日常BOSS" for s in self.groups[pet]):
+                return True
             forms = FORMS[pet]["chain"] if self.mode == book.FAMILY else [pet]
             return word in book.title(pet, self.mode) or any(
                 word in str(k) or word in FORMS[k]["name"] or word in (FORMS[k]["bwiki"] or "")
@@ -893,8 +815,7 @@ class App(QWidget):
             self.update_status()
 
     def populate_tiles(self, cols):
-        # Resize only the portrait grid. Never reload the sweep, deselect a
-        # recorded route or drop an in-progress system edit during a resize.
+        # Resize just the portrait grid without reloading the sweep.
         self.pets.blockSignals(True)
         self.pets.clearContents()
         self.pets.setColumnCount(cols)
@@ -939,12 +860,9 @@ class App(QWidget):
         pet = self.ids[i] if 0 <= i < len(self.ids) else None
         self.pet = self.chart.pet = pet
         self.sync_boss_controls()
-        self.saved_path = []
-        self.path_file = sweep.drawing(self.world, pet, self.views.checkedId())
         self.chart.family = self.mode == book.FAMILY
         self.ignore_file = book.ignore_file(self.world, self.mode, pet)
         self.ignored = self.entries[pet].ignored if pet else set()
-        self.load_user_path(select=True)
         self.avatar.setVisible(bool(pet))
         if pet:
             self.avatar.setPixmap(
@@ -970,56 +888,6 @@ class App(QWidget):
     def excluded(self):
         return sweep.excluded_lines(self.groups.get(self.pet, []), self.target_pet, self.ignored)
 
-    def load_user_path(self, select=False):
-        self.path_error = ""
-        self.saved_path = []
-        self.tracks = {}
-        self.recorded_transfers = []
-        legacy = (
-            self.path_file.with_name(f"sweep-{self.world}-{self.pet}-0.json")
-            if self.mode == book.NAME
-            else None
-        )
-        self.library = None
-        self.picker.clear()
-        try:
-            self.library = Library(self.path_file, legacy)
-            for key, r in self.library.records.items():
-                self.picker.addItem(r["name"], key)
-            if key := self.library.selected:
-                self.picker.setCurrentIndex(self.picker.findData(key))
-                self.saved_path, self.tracks, self.recorded_transfers = sweep.decode_user(
-                    self.library.records[key]["data"],
-                    self.groups.get(self.pet, []),
-                    self.excluded(),
-                    raw=True,
-                )
-                if any(n and n not in self.pools[self.world] for n in self.recorded_transfers):
-                    raise ValueError("传送点已失效")
-        except (
-            OSError,
-            ValueError,
-            TypeError,
-            KeyError,
-            IndexError,
-            OverflowError,
-            AttributeError,
-        ):
-            self.saved_path = []
-            self.path_error = (
-                "当前路径与点位不匹配，已停用。请切换记录或重新录制。"
-                if self.library
-                else "无法读取路径文件，请检查文件后重试。"
-            )
-        self.saved_panel.setVisible(bool(self.picker.count()) and self.draft is None)
-        self.picker.setToolTip(self.picker.currentText())
-        self.use.setToolTip(self.path_error)
-        self.use.setEnabled(bool(self.saved_path))
-        if not self.saved_path:
-            self.system.setChecked(True)
-        elif select:
-            self.use.setChecked(True)
-
     def on_ignore_click(self, checked):
         self.toggle_ignore(self.chart.spots[self.sender().property("index")], checked)
 
@@ -1027,8 +895,8 @@ class App(QWidget):
         self.apply_ignores([spot], checked)
 
     def update_ignored(self, scope, changed, checked):
-        if self.worker or self.draft is not None or self.chart.editing:
-            raise RuntimeError("请先停止运行或结束路径编辑")
+        if self.worker:
+            raise RuntimeError("请先停止运行")
         world, mode, pet = scope
         entries = self.book[world, mode]
         current = entries[pet]
@@ -1045,13 +913,12 @@ class App(QWidget):
         entries[pet] = entry
         if scope == (self.world, self.mode, self.pet):
             self.ignored = updated
-            self.load_user_path()
             self.preview()
         if self.overview:
             self.overview.queue()
 
     def apply_ignores(self, changed, checked):
-        if self.worker or self.draft is not None or self.chart.editing:
+        if self.worker:
             return
         try:
             self.update_ignored((self.world, self.mode, self.pet), changed, checked)
@@ -1079,33 +946,17 @@ class App(QWidget):
         self.chart.avoid_boss = policy.avoid
         self.chart.include_boss = policy.include
         self.chart.ignored = ignored | blocked
-        editing = self.draft is not None
-        user = editing or self.use.isChecked()
         nodes = self.chart.nodes = self.pools[self.world]
-        if user:
-            self.path = self.draft if editing else self.saved_path
-            self.transfers = self.recorded_transfers if self.tracks and not editing else None
-        else:
-            legs = self.entries[self.pet].legs if self.pet else []
-            self.path = [leg.spot.line for leg in legs]
-            self.transfers = [leg.node for leg in legs]
-        self.chart.trace = self.capture.points if self.capture else []
-        self.chart.tracks = self.tracks if user and not editing else {}
-        key = (
-            self.world,
-            self.mode,
-            self.pet,
-            user,
-            editing,
-            self.picker.currentData() if user else None,
-        )
+        legs = self.entries[self.pet].legs if self.pet else []
+        self.path = [leg.spot.line for leg in legs]
+        self.transfers = [leg.node for leg in legs]
+        self.chart.tracks = {}
+        key = self.world, self.mode, self.pet
         if getattr(self, "displayed_path", None) != key:
             self.displayed_path = key
             self.chart.reset()
-            self.chart.fit_pending = not editing
-        lookup = {s.line: s for s in spots}
-        self.chart.route = [lookup[v] if type(v) == int else XYZ(v[0], 0, v[1]) for v in self.path]
-        ordered = [s for s in self.chart.route if hasattr(s, "line")]
+            self.chart.fit_pending = True
+        ordered = self.chart.route = [leg.spot for leg in legs]
         included = {s.line for s in ordered}
         numbers = {s.line: i for i, s in enumerate(ordered, 1)}
         counts = {
@@ -1120,7 +971,7 @@ class App(QWidget):
             if s.line in ignored:
                 return "系统忽略" if s.line in self.system_ignored else "用户忽略"
             if s.line in included:
-                return "用户路径" if user else "默认路径"
+                return "自动规划"
             return "—"
 
         def ignore_level(s):
@@ -1131,91 +982,30 @@ class App(QWidget):
         def row_key(s):
             col = self.sort_column
             if col == 0:
-                return (not s.members, bool(boss_for(s)))
+                return (not s.members, bool(boss_for(s)), s.kind == "日常BOSS")
             if col == 1:
                 return counts[s.line]
             if col in (2, 3):
                 return self.status_rank(s)
             if col == 4:
-                return ("默认路径", "用户路径", "系统忽略", "用户忽略", "已绕开", "不扫荡", "—").index(route_type(s))
+                return ("自动规划", "系统忽略", "用户忽略", "已绕开", "不扫荡", "—").index(route_type(s))
             return ignore_level(s)
 
         # Stable ties retain route order. Sorting must never change self.path.
         rows = sorted(spots, key=lambda s: numbers.get(s.line, len(ordered) + 1),
                       reverse=self.sort_column == 0 and self.descending)
         self.chart.spots = sorted(rows, key=row_key, reverse=self.descending)
-        if self.chart.tracks:
-            self.chart.transfers = {s.line: nodes[n] for s, n in zip(ordered, self.transfers) if n}
-        elif user:
-            first = (
-                (self.capture.node if self.capture else nearest(ordered[0], nodes))
-                if ordered
-                else None
-            )
-            self.chart.transfers = {ordered[0].line: first} if first else {}
-        else:
-            self.chart.transfers = {
-                leg.spot.line: nodes[leg.node] for leg in legs if leg.node is not None
-            }
+        self.chart.transfers = {leg.spot.line: nodes[leg.node] for leg in legs if leg.node is not None}
         self.chart.node = self.chart.transfers.get(ordered[0].line) if ordered else None
-        self.export_route_button.setEnabled(
-            bool(self.path) and not self.worker and not editing and not self.chart.editing
-        )
-        if not self.chart.editing:
-            self.chart.shape = None
-            if ordered and not user:
-                group = (self.world, self.pet, self.mode)
-                entry = self.entries[self.pet]
-                cached = self.shapes.get(group)
-                if not cached or cached[0] is not entry:
-                    self.shapes[group] = (entry, Shape(*group, ordered, self.chart.transfers))
-                self.chart.shape = self.shapes[group][1]
-            elif ordered and self.chart.tracks:
-                self.chart.shape = sweep.recording_shape(
-                    ordered, self.tracks, self.transfers,
-                    self.library.records[self.library.selected]["data"],
-                )
-            elif ordered and user and not editing and self.chart.node:
-                from types import SimpleNamespace
-                from mixed_sweep import sections
-
-                paths = sections(sweep.resolve(self.path, spots), self.chart.transfers, {})
-                tracks = {line: SimpleNamespace(points=points) for line, points in paths.items()}
-                self.chart.shape = sweep.recording_shape(ordered, tracks, [self.chart.node.id], {"schema": 3})
-            self.chart.hit_items = []
-            self.pen.setEnabled(
-                bool(self.chart.shape) and not self.worker and not self.chart.shape.error
-            )
+        self.chart.shape = None
+        self.chart.native_paths = {}
+        self.chart.hit_items = []
         self.chart.detours = {}
         self.avoid_error = ""
-        if user and not editing and included & skipped:
-            self.avoid_error = "用户路径包含已关闭的 BOSS 站点，请勾选「扫荡 BOSS」或切换路径"
-        elif policy.avoid and self.path and not editing and not self.chart.editing:
-            try:
-                route = sweep.resolve(self.path, spots)
-                self.chart.detours = safe_route.preview(
-                    route,
-                    self.chart.transfers,
-                    self.chart.tracks,
-                    self.chart.shape,
-                    include_boss=policy.include,
-                )
-            except ValueError as exc:
-                self.avoid_error = str(exc)
         self.route_note.setText(
-            f"录制中 · {self.capture.node.name} 出发 · 已标记 {len(ordered)} 站 · 仅保存到最后一站"
-            if self.capture
-            else f"{'用户' if user else '默认'}路径  ·  {len(ordered)} 处  ·  传送 {len(self.chart.transfers)} 次  ·  蓝色编号先传送"
+            f"{len(ordered)} 处  ·  传送 {len(self.chart.transfers)} 次  ·  蓝虚线飞行  ·  绿虚线步行（35 米内）"
         )
-        error = self.avoid_error or self.path_error or (self.chart.shape and self.chart.shape.error)
-        self.update_record_button()
-        if self.chart.editing:
-            self.update_system_edit()
-        elif error and not editing:
-            self.route_note.setText(error)
-            self.route_note.setStyleSheet("color:#a04926;font-size:13px")
-        else:
-            self.route_note.setStyleSheet("font-size:12px")
+        self.route_note.setStyleSheet("font-size:12px")
         self.ignore_drag.clear()
         for row in range(self.places.rowCount()):
             if widget := self.places.cellWidget(row, 5):
@@ -1225,7 +1015,7 @@ class App(QWidget):
             self.places,
             [
                 (
-                    ("BOSS" if boss_for(s) else "群居" if s.members else "单点")
+                    ("日常BOSS" if s.kind == "日常BOSS" else "BOSS" if boss_for(s) else "群居" if s.members else "单点")
                     + str(numbers.get(s.line, "—")),
                     counts[s.line],
                     "未知",
@@ -1252,7 +1042,7 @@ class App(QWidget):
                 box.setChecked(True)
             elif self.ignored & sweep.member_ids(spot, self.target_pet):
                 box.setCheckState(Qt.PartiallyChecked)
-            box.setEnabled(not editing and not self.worker and not self.chart.editing)
+            box.setEnabled(not self.worker)
             box.setProperty("index", row)
             box.clicked.connect(self.on_ignore_click)
             layout.addWidget(box, 0, Qt.AlignCenter)
@@ -1302,10 +1092,6 @@ class App(QWidget):
     def locate_spot(self, row, column):
         if column != 5 and 0 <= row < len(self.chart.spots):
             spot = self.chart.spots[row]
-            if self.chart.editing:
-                shape = self.chart.shape
-                shape.select([edge.knots[-1] for edge in shape.edges if edge.knots[-1].line == spot.line])
-                self.update_system_edit()
             self.chart.center_on(spot)
 
     def choose_spot(self):
@@ -1315,302 +1101,10 @@ class App(QWidget):
         )
         self.update_status()
 
-    def change_map(self, index):
-        self.map_views.button(index).setChecked(True)
-        self.chart.set_profile(bool(index))
-        if self.chart.editing:
-            self.chart.setFocus()
-            self.update_system_edit()
-
-    def finish_wiring(self):
-        try:
-            self.chart.shape.apply_lines()
-        except ValueError as exc:
-            self.chart.shape.notice = str(exc)
-            self.update_system_edit()
-            return False
-        return True
-
-    def toggle_wiring(self, drawing):
-        shape = self.chart.shape
-        shape.drawing = drawing
-        shape.clear_pick()
-        self.chart.set_profile(False)
-        self.update_system_edit()
-
-    def begin_system_edit(self):
-        if (
-            self.worker
-            or self.draft is not None
-            or not self.chart.shape
-            or self.chart.shape.error
-        ):
-            return
-        self.chart.shape = task_paths.catalogue_draft(self.chart.shape, self.chart.nodes, self.chart.transfers)
-        self.chart.editing = True
-        self.chart.set_profile(self.chart.profile)
-        self.chart.setFocus()
-        self.message.setText("点位和顶点可接多条支线，沿原路返回分叉处继续扫荡。改接站点或传送点后保存为用户路径。")
-        self.pen_bar.show()
-        self.running(False)
-        self.update_system_edit()
-
-    def update_system_edit(self):
-        shape = self.chart.shape
-        if not self.chart.editing or not shape:
-            return
-        numbers = self.chart.sync_visit_order()
-        for row, spot in enumerate(self.chart.spots):
-            if spot.line in numbers:
-                kind = "BOSS" if boss_for(spot) else "群居" if spot.members else "单点"
-                self.places.item(row, 0).setText(f"{kind}{numbers[spot.line]}")
-                self.places.item(row, 4).setToolTip(f"第 {numbers[spot.line]} 站")
-        self.wire_mode.setVisible(not self.chart.profile)
-        self.line_mode.setVisible(not self.chart.profile)
-        self.wire_mode.setChecked(not shape.drawing)
-        self.line_mode.setChecked(shape.drawing)
-        self.undo_curve.setEnabled(bool(shape.history))
-        self.save_system_button.setEnabled(shape.modified() or bool(shape.vertices))
-        self.save_system_button.setToolTip(
-            "保存路径  ·  Ctrl+S" if self.save_system_button.isEnabled()
-            else "请检查曲线范围和高度" if shape.modified() else "尚未修改路径"
-        )
-        self.remove_curve.setEnabled(any(k.vertex for k in shape.selection))
-        self.route_note.setStyleSheet("color:#205fc2;font-size:13px")
-        self.route_note.setText(
-            "上下拖动站点或顶点，双击输入高度。蓝点为传送起点。"
-            if self.chart.profile
-            else (shape.notice or "点线删除 · 依次点击两个端点连线 · 点空白取消")
-            if shape.drawing
-            else "单击加点 · 拖空白框选 · 退格键删点 · Ctrl 单侧手柄 · Shift 对称手柄"
-        )
-        note, checking = self.terrain.observe(self.chart, self.frame, self.terrain_check.isChecked())
-        if note:
-            self.route_note.setText(note)
-        if checking:
-            self.save_system_button.setEnabled(False)
-            self.save_system_button.setToolTip(note)
-        self.generate_button.setEnabled(not checking)
-        self.chart.redraw()
-        self.queue_preview()
-
-    def undo_system(self):
-        self.chart.shape.undo()
-        self.update_system_edit()
-
-    def delete_vertex(self):
-        self.chart.shape.delete()
-        self.update_system_edit()
-
-    def reset_system(self):
-        self.chart.shape.reset()
-        self.update_system_edit()
-        self.message.setText(
-            "已在草稿中恢复默认曲线和高度。点击保存生效，取消可放弃。"
-            if self.chart.shape.modified() else "当前路径已是默认曲线和高度。"
-        )
-
-    def cancel_system(self):
-        self.terrain.close()
-        self.chart.editing = False
-        self.save_system_button.setEnabled(False)
-        self.chart.set_profile(self.chart.profile)
-        self.pen_bar.hide()
-        self.running(False)
-        self.preview()
-        self.message.setText("已取消路径编辑。")
-
-    def save_system(self):
-        if not self.chart.editing:
-            return
-        if self.terrain.busy(self.chart, self.frame):
-            self.message.setText("正在检查地形，请在自动修正完成后保存。")
-            return
-        shape = self.chart.shape
-        if not self.finish_wiring():
-            return
-        if not shape.modified():
-            self.cancel_system()
-            self.message.setText("已排除未连接任何点位的顶点和线段，原路径未改变。")
-            return
-        rewired = any(shape.source_id(e) != shape.sources[e.key] for e in shape.edges)
-        custom = rewired or (self.use.isChecked() and not self.tracks)
-        try:
-            if custom:
-                if not self.library:
-                    raise ValueError("路径库暂时不可用，请检查路径文件")
-                document = task_paths.catalogue_document(shape)
-                key = self.library.selected if self.use.isChecked() else None
-                data = self.library.records[key]["data"] if key else None
-                if not isinstance(data, dict) or data.get("schema") != 3:
-                    key = None
-                name = self.library.records[key]["name"] if key else self.library.default_name()
-                self.library.save(name, document, key)
-            else:
-                shape.save(self.library)
-        except (ValueError, OSError) as exc:
-            self.message.setText(str(exc))
-            return
-        if not custom and not shape.originals:
-            self.shapes.pop((self.world, self.pet, self.mode), None)
-        warning = self.terrain.saved(self.chart)
-        if custom:
-            self.load_user_path(select=True)
-        self.cancel_system()
-        self.message.setText(f"已保存并选中用户路径「{name}」，定时任务可选择此路径。" if custom
-                             else "路径已保存，一键扫荡和定时任务均会使用。")
-        if warning:
-            self.message.setText(warning)
-
     def pick(self, i):
         if 0 <= i < len(self.chart.spots):
             self.places.selectRow(i)
             self.places.scrollToItem(self.places.item(i, 0), QAbstractItemView.PositionAtCenter)
-
-    def export_route(self):
-        try:
-            doc = sharing.route_document(self)
-            title = f"{WORLDS[self.world]}-{doc['category']}-{doc['title']}-{doc['name']}"
-            path, _ = QFileDialog.getSaveFileName(
-                dialog_parent(self), "导出当前扫荡路径", sharing.filename(title), "扫荡路径 (*.json)"
-            )
-            if not path:
-                return
-            local = [self.path_file, rotation.FILE, self.ignore_file]
-            if self.chart.shape and self.chart.shape.file:
-                local.append(self.chart.shape.file)
-            if Path(path).resolve() in {p.resolve() for p in local}:
-                raise ValueError("请选择其他文件，避免覆盖本地设置")
-            sharing.write_json(path, doc)
-            self.message.setText(f"已导出{doc['category']}路径 · {doc['title']} · {doc['name']}")
-        except (OSError, ValueError) as exc:
-            QMessageBox.warning(dialog_parent(self), "无法导出路径", str(exc))
-
-    def import_route(self):
-        path, _ = QFileDialog.getOpenFileName(dialog_parent(self), "导入扫荡路径", "", "扫荡路径 (*.json)")
-        if not path:
-            return
-        try:
-            world, mode, pet, name = sharing.import_route(path, self.book, self.pools)
-        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
-            QMessageBox.warning(dialog_parent(self), "未导入路径", str(exc))
-            return
-        self.views.button(mode).setChecked(True)
-        self.pet = pet
-        self.choose_world(world)
-        category = "种族" if mode == book.FAMILY else "名称"
-        self.message.setText(f"已导入 · {WORLDS[world]} · {category} · {book.title(pet, mode)} · {name}")
-
-    def switch_record(self, index):
-        try:
-            self.library.commit(self.library.records, self.picker.itemData(index))
-        except OSError as e:
-            self.message.setText(str(e))
-            self.picker.setCurrentIndex(self.picker.findData(self.library.selected))
-            return
-        self.load_user_path(select=True)
-        self.preview()
-
-    def rename_path(self):
-        key = self.library.selected
-        record = self.library.records[key]
-        name, ok = QInputDialog.getText(dialog_parent(self), "重命名", "路径名", text=record["name"])
-        if ok:
-            try:
-                self.library.save(name, record["data"], key)
-                self.picker.setItemText(self.picker.currentIndex(), name.strip())
-                self.picker.setToolTip(name.strip())
-            except (OSError, ValueError) as e:
-                self.message.setText(str(e))
-
-    @property
-    def draft(self):
-        return self.capture.lines if self.capture else None
-
-    def undo(self):
-        if self.draft:
-            self.draft.pop()
-            self.capture.cuts.pop()
-            self.preview()
-
-    def start_capture(self):
-        if not self.library or not self.pet:
-            return
-        try:
-            self.capture = Capture(self.frame, self.world, self.pools[self.world])
-        except ValueError as e:
-            self.message.setText(str(e))
-            return
-        self.f7_down = False
-        self.timer.setInterval(90)
-        self.hotkey.start(25)
-        self.change_map(0)
-        self.route_name.setText(self.library.default_name())
-        self.running(False)
-        self.preview()
-        self.route_name.setFocus()
-        self.route_name.selectAll()
-        self.message.setText("沿路线移动，在每个目标附近按 F7 标记到站。")
-
-    def check_mark(self):
-        down = bool(win32api.GetAsyncKeyState(win32con.VK_F7) & 0x8000)
-        if down and not self.f7_down and self.capture:
-            try:
-                if (
-                    win32process.GetWindowThreadProcessId(win32gui.GetForegroundWindow())[1]
-                    == self.game_pid
-                ):
-                    self.mark_station()
-            except pywintypes.error:
-                pass
-        self.f7_down = down
-
-    def mark_station(self):
-        try:
-            self.capture.observe(self.frame)
-            self.capture.mark([s for s in self.chart.spots if s.line not in self.chart.ignored])
-        except ValueError as e:
-            self.message.setText(str(e))
-            return
-        self.message.setText(f"已标记第 {len(self.draft)} 站。继续移动或保存路径。")
-        self.preview()
-
-    def cancel(self):
-        self.hotkey.stop()
-        self.timer.setInterval(225)
-        self.capture = None
-        self.running(False)
-        self.preview()
-        self.message.setText("按地图编号依次扫荡，未刷新时保持骑乘经过。")
-
-    def update_record_button(self):
-        reason = "请先标记到站"
-        if self.draft:
-            try:
-                self.library.check_name(self.route_name.text())
-                sweep.validate_drawing(self.draft, self.groups[self.pet], self.excluded())
-                reason = ""
-            except ValueError as exc:
-                reason = str(exc)
-        self.save_record.setEnabled(not reason)
-        self.save_record.setToolTip(reason or "保存路径  ·  Ctrl+S")
-
-    def save_path(self):
-        if not self.capture:
-            return
-        try:
-            spots = self.groups[self.pet]
-            sweep.validate_drawing(self.draft, spots, self.excluded())
-            data = self.capture.document()
-            data["stations"] = sweep.coordinates(self.draft, spots)
-            sweep.decode_user(data, spots, self.excluded())
-            self.library.save(self.route_name.text(), data)
-        except (OSError, ValueError) as e:
-            self.message.setText(str(e))
-            return
-        self.load_user_path(select=True)
-        self.cancel()
-        self.message.setText(f"已保存用户路径「{self.picker.currentText()}」。")
 
     def update_status(self):
         f = self.kibo.display.get(self.world)
@@ -1717,7 +1211,7 @@ class App(QWidget):
         self.chart.hero = self.frame if self.frame and self.frame.world == self.world else None
         self.chart.redraw()
         self.sweep_hint.setText(
-            self.sweep_blocker(self.path) if not self.worker and self.draft is None else ""
+            self.sweep_blocker(self.path) if not self.worker else ""
         )
         self.sweep_hint.setVisible(bool(self.sweep_hint.text()))
         s = self.spot
@@ -1829,7 +1323,7 @@ class App(QWidget):
                 self.run_log.add("任务", f"家园检测 · {reason}" if page.reader else page.feedback.text())
 
     def begin_run(self, owner, title):
-        self.overview.owner = owner
+        self.run_owner = self.overview.owner = owner
         self.overview.close_feed()
         self.run_log.begin(title, worker=owner != 2)
         if background.enabled:
@@ -1837,12 +1331,11 @@ class App(QWidget):
                 self.isolation.start(self.game_pid)
             except (OSError, ValueError, pywintypes.error) as exc:
                 self.run_log.add("提醒", f"后台输入隔离未完全启用 · {exc}")
-        for tab in self.pages.buttons():
-            tab.setEnabled(self.pages.id(tab) in (owner, LOG_PAGE))
         self.switch_page(LOG_PAGE)
+        self.run_view.start()
         self.home_pending.clear()
         self.home_active = False
-        eligible = owner == 2 or (owner == 0 and not title.startswith("测试路径"))
+        eligible = owner in (2, 8, EGG_PAGE) or (owner == 0 and not title.startswith("测试路径"))
         if eligible and (self.home_page is not None or (DATA / "home_preview.json").exists()):
             self.home_active = self.ensure_home().cfg["master"]
             self.queue_home("启动")
@@ -1855,7 +1348,7 @@ class App(QWidget):
         if not self.recovery_baseline or self.recovery_baseline[0] != f.world:
             self.recovery_baseline = f.world, f.seq
             return
-        if self.draft is not None or self.chart.editing or not f.refreshed_after(self.recovery_baseline[1]):
+        if not f.refreshed_after(self.recovery_baseline[1]):
             return
         self.recovery_baseline = f.world, f.seq
         try:
@@ -1889,31 +1382,34 @@ class App(QWidget):
         self.home_active = False
         self.home_pending.clear()
         self.run_log.finish(message, failed)
-        for tab in self.pages.buttons():
-            tab.setEnabled(True)
+        self.run_owner = None
+        self.run_view.finish()
+        self.setWindowTitle(APP_NAME)
 
     def stop_from_log(self):
+        if self.run_log.stopping:
+            self.stop()
+            return
         if self.tasks and self.tasks.active:
             self.tasks.stop()
         elif self.editor and self.editor.test_handle is not None:
             self.editor.stop_test()
         elif self.worker:
             self.stop()
-        self.run_log.stop.setEnabled(False)
+            return
+        self.run_log.stopping_notice()
 
     def switch_page(self, index):
         if index != 2 and not self.overview.can_leave():
             self.pages.button(2).setChecked(True)
             return
-        if index != 4 and self.chest_page and self.chest_page.busy():
-            self.pages.button(4).setChecked(True)
-            self.chest_page.status.setText("请先保存或取消宝箱路径")
-            return
-        if self.editor and self.editor.test_handle is not None and index not in (1, LOG_PAGE):
-            self.pages.button(1).setChecked(True)
-            self.editor.info.setText("请先停止测试")
-            return
         page = self.stack.widget(index)
+        if index == 8:
+            if not self.boss_page:
+                from boss_page import BossPage
+                self.boss_page = BossPage(self, card, line, label, table)
+                page.layout().addWidget(self.boss_page)
+            self.boss_page.refresh()
         if index == 1:
             if not self.editor:
                 self.editor = Editor(page, self.frame)
@@ -1951,6 +1447,14 @@ class App(QWidget):
             self.chest_page.refresh()
         elif self.chest_page and not self.chest_page.running:
             self.chest_page.disconnect_feed()
+        if index == EGG_PAGE:
+            if self.egg_page is None:
+                from egg_page import EggPage
+                self.egg_page = EggPage(self)
+                page.layout().addWidget(self.egg_page)
+            self.egg_page.refresh()
+        elif self.egg_page and not self.egg_page.running:
+            self.egg_page.disconnect_feed()
         if index == HOME_PAGE:
             self.ensure_home()
         if index == TRICK_PAGE:
@@ -1962,6 +1466,7 @@ class App(QWidget):
             self.trick_page.tick()
         elif self.trick_page and not self.trick_page.running:
             self.trick_page.disconnect_feed()
+        self.setWindowTitle(f"{APP_NAME}  ·  运行中，只读" if self.run_owner is not None and index != LOG_PAGE else APP_NAME)
         self.stack.setCurrentIndex(index)
         self.overview.attach(index)
         self.pages.button(index).setChecked(True)
@@ -1998,39 +1503,11 @@ class App(QWidget):
         else:
             return
         self.refresh_deadline = None
-        self.refresh_button.setEnabled(not self.worker and self.draft is None)
+        self.refresh_button.setEnabled(not self.worker)
         self.refresh_button.setText("刷新")
-
-    def delete_path(self):
-        key = self.library.selected
-        if not key:
-            return
-        if (
-            QMessageBox.question(
-                dialog_parent(self),
-                "删除用户路径",
-                f"删除「{self.picker.currentText()}」？引用此路径的定时任务需要重新选择路径。",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
-            )
-            != QMessageBox.Yes
-        ):
-            return
-        try:
-            self.library.delete(key)
-        except OSError as exc:
-            self.message.setText(str(exc))
-            return
-        self.system.setChecked(True)
-        self.load_user_path()
-        self.preview()
-        self.message.setText("用户路径已删除，当前使用默认路径。")
 
     def toggle_connection(self):
         if self.session.owned or self.frame is not None:
-            if self.capture or (self.chest_page and self.chest_page.busy()):
-                self.message.setText("请先结束路径录制或编辑。")
-                return
             self.disconnect_pending = True
             if self.tasks and self.tasks.active:
                 self.tasks.stop()
@@ -2082,9 +1559,13 @@ class App(QWidget):
         self.disconnect_pending = False
         self.isolation.close()
         try:
+            self.route_survey.cancel()
             self.route_publisher.close()
+            DAILY_BOSSES.clear()
             if self.chest_page:
                 self.chest_page.disconnect_feed()
+            if self.egg_page:
+                self.egg_page.disconnect_feed()
             if self.trick_page:
                 self.trick_page.disconnect_feed(reset=True)
             self.session.close()
@@ -2108,16 +1589,16 @@ class App(QWidget):
         background.enabled = enabled
         self.stop_hint.setText(f"{background.shortcut()}  停止扫荡")
         self.test_path_button.setToolTip(f"沿路径经过所有站点，不战斗、不捕捉，{background.shortcut()} 停止。")
-        if self.chest_page:
-            self.chest_page.stop.setText(f"停止  {background.shortcut()}")
+        for page in (self.chest_page, self.egg_page):
+            if page:
+                page.stop.setText(f"停止  {background.shortcut()}")
 
     def attach(self, _checked=False, *, resume_pid=None, use_background=False):
         from game_connection import game_window, resolve, session_root
 
-        if (self.worker or self.capture or (self.tasks and self.tasks.active)
-                or (self.editor and self.editor.test_handle is not None)
-                or (self.chest_page and self.chest_page.busy())):
-            self.message.setText("请先停止运行中的任务或录制。")
+        if (self.worker or (self.tasks and self.tasks.active)
+                or (self.editor and self.editor.test_handle is not None)):
+            self.message.setText("请先停止运行中的任务。")
             return
         try:
             if resume_pid is None:
@@ -2162,26 +1643,22 @@ class App(QWidget):
     def sweep_blocker(self, targets, *, test_path=False):
         if reason := self.ready_reason(self.world, test_path=test_path):
             return reason
-        if self.avoid_error:
-            return self.avoid_error
         if not targets:
             ignored = self.excluded()
             available = [s for s in self.chart.spots if s.line not in ignored and s.y is not None]
             if available and all(self.boss_policy.blocked(s) for s in available):
                 if not self.boss_policy.include and any(boss_for(s) for s in available):
                     return "本项无可用站点，可勾选「扫荡 BOSS」后重新规划"
-                return "可用站点均在 BOSS 绕行范围内，可关闭「绕开其他 BOSS」后重新规划"
+                return "可用站点均在 BOSS 绕行范围内，已跳过"
             return (
                 "已忽略全部可用位置，请取消部分勾选" if self.chart.ignored else "没有确认可走的路径"
             )
-        if self.chart.shape and self.chart.shape.error:
-            return self.chart.shape.error
         if not self.chart.node:
             return "没有可用的传送起点"
         return ""
 
     def start_sweep(self, *, test_path=False):
-        if self.worker or self.draft is not None or self.chart.editing:
+        if self.worker:
             return
         try:
             lines = [line for line in self.path if type(line) is int]
@@ -2202,8 +1679,7 @@ class App(QWidget):
                 origin=self.chart.node.id,
                 transfers=self.transfers,
                 family=self.mode == book.FAMILY,
-                recorded=self.library.selected if self.chart.tracks else None,
-                system=self.system.isChecked(),
+                system=True,
                 avoid_boss=self.boss_policy.avoid,
                 include_boss=self.boss_policy.include,
             )
@@ -2220,184 +1696,44 @@ class App(QWidget):
         self.message.setText(f"{action} · {background.shortcut()} 停止")
 
     def stop(self):
-        CANCEL.touch()
-        self.message.setText(f"正在{self.go.text()}…")
+        skip = self.run_log.active and self.run_log.stopping
+        try:
+            if skip:
+                CANCEL.write_bytes(b"skip-pause")
+            else:
+                CANCEL.touch()
+        except OSError as exc:
+            self.run_log.add("错误", f"写入停止指令失败 · {exc}")
+            return
+        self.run_log.stopping_notice(skip=skip)
+        self.message.setText("正在结束…" if skip else "正在停止并暂停游戏…")
+        for page in (self.chest_page, self.egg_page):
+            if page and page.running:
+                page.stop.setText("正在结束…" if skip else "跳过暂停等待")
 
     def running(self, on):
         if on:
-            self.survey.cancel()
-            self.terrain.cancel_request()
+            self.route_survey.cancel()
+        if on and self.egg_page and self.egg_page.running:
+            self.begin_run(EGG_PAGE, "奇波蛋扫荡 · 两张地图")
         if on and self.chest_page and self.chest_page.running:
-            self.begin_run(4, "野生宝箱 · 两图扫荡")
-        self.strict_check.setEnabled(not on)
-        for field in self.height_inputs:
-            field.setEnabled(not on)
-        if self.chest_page:
-            self.chest_page.strict_check.setEnabled(not on)
-        editing = self.draft is not None or self.chart.editing
-        self.nav.setEnabled(not editing)
-        self.import_route_button.setEnabled(not on and not editing)
-        self.export_route_button.setEnabled(not on and not editing and bool(self.path))
-        self.pen.setEnabled(
-            not on and not editing and bool(self.chart.shape) and not self.chart.shape.error
-        )
-        self.pen.setVisible(not self.chart.editing)
+            self.begin_run(4, "测试路径 · 宝箱扫荡" if self.chest_page.testing else "宝箱扫荡 · 两张地图")
+        if self.boss_page:
+            self.boss_page.running(on)
         for widget in [
             self.pets,
             self.search,
             self.sweep_button,
             self.test_path_button,
-            self.system,
-            self.record_button,
-            self.saved_panel,
             *self.views.buttons(),
             *self.tabs.buttons(),
         ]:
-            widget.setEnabled(not on and not editing)
+            widget.setEnabled(not on)
         self.sync_boss_controls()
         for box in self.ignore_boxes:
-            box.setEnabled(not on and not editing)
-        self.use.setEnabled(not on and not editing and bool(self.saved_path))
-        self.refresh_button.setEnabled(not on and not editing and self.refresh_deadline is None)
+            box.setEnabled(not on)
+        self.refresh_button.setEnabled(not on and self.refresh_deadline is None)
         self.go.setVisible(on)
-        self.actions.setVisible(self.draft is not None)
-        self.record_button.setVisible(not editing)
-        self.generate_button.setVisible(self.chart.editing and self.system.isChecked())
-        self.terrain_check.setVisible(self.draft is None)
-        self.saved_panel.setVisible(not editing and bool(self.picker.count()))
-        self.mark_button.setVisible(bool(self.capture))
-
-    def add_height_input(self, bar, check):
-        field = HeightInput()
-        field.setDecimals(1)
-        field.setRange(*HEIGHT_RANGE)
-        field.setSingleStep(0.1)
-        field.setKeyboardTracking(False)
-        field.setStyleSheet(
-            "QDoubleSpinBox {padding: 3px 22px 3px 5px;}"
-            "QDoubleSpinBox QLineEdit {border: none; border-radius: 0; padding: 0; margin: 0;}"
-        )
-        field.lineEdit().setTextMargins(0, 0, 0, 0)
-        field.setAlignment(Qt.AlignCenter)
-        field.setAccessibleName("精密导航高度误差（米）")
-        field.setToolTip("允许上下偏离路线的高度，支持一位小数")
-        field.setValue(self.strict_height)
-        field.setEnabled(self.strict_check.isEnabled())
-        field.valueChanged.connect(self.save_strict_height)
-        self.height_inputs.append(field)
-        group = QHBoxLayout()
-        group.setSpacing(4)
-        bar.addLayout(group)
-        for widget in (field, QLabel("米")):
-            group.addWidget(widget)
-            if not check.isChecked():
-                widget.hide()
-            check.toggled.connect(widget.setVisible)
-
-    def save_strict_height(self, value):
-        try:
-            STRICT_HEIGHT_FILE.parent.mkdir(parents=True, exist_ok=True)
-            sharing.write_json(STRICT_HEIGHT_FILE, value)
-            self.strict_height = value
-        except OSError as exc:
-            status = self.chest_page.status if self.chest_page and self.stack.currentIndex() == 4 else self.message
-            status.setText(f"无法保存精密导航误差 · {exc}")
-        for field in self.height_inputs:
-            with QSignalBlocker(field):
-                field.setValue(self.strict_height)
-
-    def toggle_strict(self, enabled):
-        try:
-            if enabled:
-                STRICT_NAVIGATION.parent.mkdir(parents=True, exist_ok=True)
-                STRICT_NAVIGATION.touch()
-            else:
-                STRICT_NAVIGATION.unlink(missing_ok=True)
-        except OSError as exc:
-            self.strict_check.setChecked(not enabled)
-            self.message.setText(f"无法保存精密导航设置 · {exc}")
-
-    def toggle_terrain(self, enabled):
-        try:
-            if enabled:
-                airpath.DISABLED.unlink(missing_ok=True)
-            else:
-                route_preview.write(airpath.DISABLED, "1")
-        except OSError as exc:
-            self.terrain_check.setChecked(not enabled)
-            self.message.setText(f"无法保存自动避障设置 · {exc}")
-            return
-        for world in WORLDS:
-            if any(terrain_routes.passages(world).values()):
-                self.precompute([world])
-        self.shapes.clear()
-        self.overview.game_cache.clear()
-        if self.chest_page:
-            self.chest_page.signature = None
-            if self.chest_page.chart.editing:
-                self.chest_page.changed()
-            elif self.stack.currentIndex() == 4:
-                self.chest_page.render()
-        if self.chart.editing:
-            self.update_system_edit()
-        elif self.overview.chart.editing:
-            self.overview.changed()
-        else:
-            self.preview()
-            self.overview.queue()
-        self.queue_preview()
-
-    def generation_page(self):
-        page = self.stack.currentIndex()
-        if page == 4 and self.chest_page:
-            return self.chest_page.chart, self.chest_page.status
-        if page == 2:
-            return self.overview.chart, self.overview.status
-        return self.chart, self.route_note
-
-    def regenerate_path(self):
-        chart, status = self.generation_page()
-        if self.survey.owner is not None:
-            status.setText("正在重新生成，请等待本次完成")
-            return
-        if (self.worker or (self.tasks and self.tasks.active) or self.draft is not None
-                or chart.editing or (self.chest_page and (self.chest_page.running or self.chest_page.busy()))):
-            status.setText("请先结束任务、录制或路径编辑")
-            return
-        if not self.terrain_check.isChecked():
-            status.setText("请先开启自动避障")
-            return
-        try:
-            jobs = self.survey.prepare(chart, self.frame)
-        except (ValueError, OSError) as exc:
-            status.setText(str(exc))
-            return
-        existing = sum(terrain_routes.known(chart.world, a, b) for _, _, a, b, _ in jobs)
-        if existing and QMessageBox.question(
-            dialog_parent(self), "确认覆盖系统路径",
-            f"将重新生成附近 {len(jobs)} 段系统路径，其中 {existing} 段已有路径可能被覆盖。"
-            "只保存通过检测的结果。确认碰撞且无法绕行的系统路段将停用。保留手动编辑和录制路径。是否继续？",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
-        ) != QMessageBox.Yes:
-            status.setText("已取消，原路径未修改")
-            return
-        self.survey.begin(chart, jobs)
-        status.setText(f"正在重新生成附近 {len(jobs)} 段路径")
-
-    def generate_detour(self, *, schedule=False):
-        from flight_preview import generate
-
-        chart = self.overview.chart if schedule else self.chart
-        status = self.overview.status if schedule else self.route_note
-        if not chart.editing or self.worker or (self.tasks and self.tasks.active):
-            return
-        try:
-            message = generate(self, chart, schedule=schedule)
-            if message:
-                chart.edited.emit()
-                status.setText(message)
-        except (OSError, ValueError) as exc:
-            status.setText(f"无法生成绕行 · {exc}")
 
     def queue_preview(self):
         # Throttle without postponing updates until a drag ends.
@@ -2418,21 +1754,70 @@ class App(QWidget):
     def sync_preview(self):
         scheduled = self.tasks and self.tasks.active
         worker = self.tasks.worker if scheduled else self.worker
-        if not self.preview_check.isChecked():
-            if self.route_publisher.header:
-                self.route_publisher.close()
-            return
+        visible = self.preview_check.isChecked()
+        if not visible and self.route_publisher.header:
+            self.route_publisher.close()
         try:
-            chest = self.chest_page if self.chest_page and not scheduled and (
-                self.stack.currentIndex() == 4 or self.chest_page.running
-            ) else None
-            page = self.stack.currentIndex()
-            if scheduled or (self.tasks and worker is None and (
+            page = self.run_owner if self.run_owner is not None else self.stack.currentIndex()
+            chest = None
+            if not scheduled:
+                if self.egg_page and (page == EGG_PAGE or self.egg_page.running):
+                    chest = self.egg_page
+                elif self.chest_page and (page == 4 or self.chest_page.running):
+                    chest = self.chest_page
+            if not scheduled and (page == 8 or (page == LOG_PAGE and self.overview.owner == 8)):
+                if worker is not None:
+                    self.route_survey.cancel()
+                    if visible:
+                        self.route_publisher.update(self.chart, True)
+                    return
+                source = self.boss_page.chart if page == 8 else self.overview.chart
+                if self.session.owned:
+                    results = self.route_survey.step(source, self.frame)
+                    if source.native_paths != results:
+                        source.native_paths = results
+                        source.redraw()
+                else:
+                    self.route_survey.cancel()
+                if visible:
+                    data, targets = route_preview.schedule_geometry(source)
+                    self.route_publisher.update_schedule((sweep_network.decorate(data, source.native_paths), targets), False)
+                return
+            schedule = scheduled or (self.tasks and worker is None and (
                 page == 2 or (page == LOG_PAGE and self.overview.owner == 2)
-            )):
+            ))
+            mixed_schedule = bool(schedule and self.tasks.mixed.isChecked())
+            results = {}
+            if schedule:
                 world = self.frame.world if self.frame else self.overview.chart.world
                 data = self.overview.game_preview(world) if world in self.pools else ("", {})
-                self.route_publisher.update_schedule(data, worker is not None)
+            if (not self.session.owned or worker is not None
+                    or (not visible and page not in (0, 2, 4, EGG_PAGE))):
+                self.route_survey.cancel()
+            else:
+                source = self.overview.game_charts.get(world) if schedule else (chest.chart if chest else self.chart)
+                if source is not None and not getattr(source, "editing", False):
+                    results = self.route_survey.step(source, self.frame)
+                    chart = self.overview.chart if schedule else source
+                    if chart.world == source.world and chart.native_paths != results:
+                        chart.native_paths = results
+                        chart.redraw()
+                else:
+                    self.route_survey.cancel()
+            if mixed_schedule and worker is not None:
+                chart = self.overview.chart
+                live = sweep_network.live_paths(self.frame.mixed_path) if self.frame and chart.world == world else {}
+                if chart.native_paths != live:
+                    chart.native_paths = live
+                    chart.redraw()
+            if not visible:
+                return
+            if schedule:
+                if scheduled and not worker and data[0]:
+                    data = data[0].partition("\nG nearby\n")[0], data[1]
+                if worker is None:
+                    data = sweep_network.decorate(data[0], results, native_only=mixed_schedule), data[1]
+                self.route_publisher.update_schedule(data, worker is not None, mixed=mixed_schedule)
             elif chest and (worker is None or chest.running):
                 self.route_publisher.update(chest.chart, chest.running, chest=True)
             else:
@@ -2496,52 +1881,16 @@ class App(QWidget):
                 self.connect.setText("重载中…")
                 self.state.setText("●  Lua 超时，正在恢复读取")
         self.poll_home()
-        if self.capture:
-            try:
-                self.capture.observe(self.frame)
-            except ValueError as e:
-                self.message.setText(str(e))
+        self.sync_daily_bosses()
         self.kibo.observe(self.frame)
+        if self.boss_page and self.stack.currentIndex() == 8:
+            self.boss_page.refresh()
         self.overview.observe(self.frame)
-        executing = (self.worker or (self.tasks and self.tasks.active)
-                     or (self.chest_page and self.chest_page.running))
-        # Navigation and idle previews only read saved geometry.
-        if self.survey.owner is not None:
-            chart, status = self.generation_page()
-            if (executing or not self.terrain_check.isChecked() or self.draft is not None
-                    or self.chart.editing or self.overview.chart.editing
-                    or (self.chest_page and self.chest_page.busy())):
-                self.survey.cancel()
-            elif self.survey.tick(chart, self.frame):
-                if self.survey.changed or self.survey.collisions:
-                    self.precompute([chart.world])
-                    self.shapes.clear()
-                    self.overview.game_cache.clear()
-                    if self.chest_page:
-                        self.chest_page.signature = None
-                        if self.stack.currentIndex() == 4:
-                            self.chest_page.render()
-                    if self.stack.currentIndex() == 0:
-                        self.preview()
-                    self.overview.queue()
-                    self.queue_preview()
-                status.setText(f"重新生成完成，更新 {self.survey.changed}/{self.survey.total} 段。"
-                               f"因碰撞停用 {len(self.survey.collisions)} 条系统路径。")
-            elif self.survey.owner is not None:
-                status.setText(f"正在重新生成路径 {self.survey.total - len(self.survey.queue)}/{self.survey.total}")
-            else:
-                status.setText("重新生成已停止，请在同一地图保持连接并脱战")
-        if executing:
-            self.terrain.cancel_request()
-        else:
-            self.terrain.tick(self.frame)
         cached = self.kibo.by_world.get(self.frame.world) if self.frame else None
         self.live = cached.nodes if cached else {}
         self.history.observe(self.kibo.current)
         if (
             self.kibo.current
-            and self.draft is None
-            and not self.chart.editing
             and not self.worker
             and not (self.tasks and self.tasks.worker)
         ):
@@ -2580,18 +1929,17 @@ class App(QWidget):
             self.editor.set_frame(self.frame)
         if self.catch_page and self.stack.currentIndex() == 3:
             self.catch_page.set_frame(self.frame)
-        if self.chest_page and (self.stack.currentIndex() == 4 or self.chest_page.running):
-            self.chest_page.tick()
-            if self.stack.currentIndex() != 4 and not self.chest_page.running:
-                self.chest_page.disconnect_feed()
+        for index, pickup in ((4, self.chest_page), (EGG_PAGE, self.egg_page)):
+            if pickup and (self.stack.currentIndex() == index or pickup.running):
+                pickup.tick()
+                if self.stack.currentIndex() != index and not pickup.running:
+                    pickup.disconnect_feed()
         if hasattr(self, "world_areas"):
             self.recover_sites()
             self.check_refresh()
             conditions = self.active_conditions()
             if (
                 not self.worker
-                and self.draft is None
-                and not self.chart.editing
                 and self.kibo.is_current(self.world)
                 and not (self.tasks and self.tasks.worker)
                 and conditions != self.conditions
@@ -2631,42 +1979,21 @@ class App(QWidget):
         if self.isVisible() and self.editor and not self.editor.confirm_leave():
             event.ignore()
             return
-        if (
-            self.chart.editing
-            and self.chart.shape.modified()
-            and QMessageBox.question(
-                dialog_parent(self),
-                "未保存的路径修改",
-                "放弃本次修改并退出？",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
-            )
-            != QMessageBox.Yes
-        ):
-            event.ignore()
-            return
-        if self.chest_page and self.chest_page.busy():
-            if self.chest_page.modified() and QMessageBox.question(
-                dialog_parent(self), "未保存的宝箱路径", "放弃本次修改并退出？"
-            ) != QMessageBox.Yes:
-                event.ignore()
-                return
-            self.chest_page.poll.stop()
         self.isolation.close()
         if self.home_page:
             self.home_page.stop_reader()
         if self.trick_page:
             self.trick_page.disconnect_feed()
-        self.hotkey.stop()
         self.timer.stop()
         self.preview_timer.stop()
-        self.survey.close()
-        self.terrain.close()
+        self.route_survey.cancel()
         self.route_publisher.close()
         QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
         self.history.flush()
         if self.chest_page:
             self.chest_page.disconnect_feed()
+        if self.egg_page:
+            self.egg_page.disconnect_feed()
         try:
             self.session.close()
         except OSError as exc:

@@ -8,7 +8,6 @@ from math import isfinite
 
 import boss_avoid
 import sweep
-import terrain_routes
 from boss_settings import Policy
 from model import BASE, DATA, FORMS, WORLDS, alive, located, snapshot, transfer_nodes
 
@@ -151,7 +150,7 @@ class Entry:
 
 
 CACHE = DATA / "routes" / "plans"
-PLAN_VERSION = 1
+PLAN_VERSION = 3
 
 
 def pin_key(nodes):
@@ -177,15 +176,6 @@ def cached_entry(spots, pet, ignored, nodes, pins, previous=None, avoid_boss=Fal
         pins,
         [(s.world, s.line, s.x, s.y, s.z) for s in active],
     ]
-    if active and (passages := terrain_routes.passages(active[0].world)) and not terrain_routes.DISABLED.is_file():
-        world = active[0].world
-        positions = {terrain_routes.position(s) for s in active}
-        for name, pads in passages.items():
-            a, b = terrain_routes.endpoints(name)
-            if pads and all(terrain_routes.position(p) in positions for p in (a, b)):
-                approaches = [(n, getattr(nodes[n], "unlocked", None), sweep.passage_cost(world, nodes[n], b, ()))
-                              for n in pads if n in nodes]
-                signature.append(["passage-v1", name, sweep.passage_cost(world, a, b, ()), approaches])
     if policy.avoid and active:
         # Match sweep.plan's family exemption. The active list above already
         # accounts for excluded bosses and manual ignores without conflating them.

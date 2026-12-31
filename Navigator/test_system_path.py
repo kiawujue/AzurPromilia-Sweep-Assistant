@@ -1,4 +1,3 @@
-import json
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,9 +11,7 @@ from PySide6.QtWidgets import QApplication
 import app
 import model
 import route_book as book
-import sharing
 import sweep
-import tasks
 import tracker
 from chart import Chart
 from following import mix
@@ -250,7 +247,7 @@ class SystemPathTests(TestCase):
         self.assertNotIn(vertex, edge.knots)
         edited.assert_called_once()
 
-    def test_box_move_handle_modifiers_and_station_persistence(self):
+    def test_legacy_box_move_cannot_change_generated_station(self):
         q = QApplication.instance() or QApplication([])
         c = Chart()
         c.resize(700, 700)
@@ -311,16 +308,16 @@ class SystemPathTests(TestCase):
             self.assertEqual((v.left, v.right), handles)
             c.shape.save()
             saved = self.shape()
-            original = saved.original_position(saved.edges[0].knots[-1])
-            self.assertEqual((original.x, original.y, original.z), (self.a.x, self.a.y, self.a.z))
-            self.assertEqual(saved.geometry(), c.shape.geometry())
-            self.assertTrue(all(saved.changed(e) for e in saved.edges))
+            station = saved.edges[0].knots[-1]
+            self.assertEqual((station.x, station.y, station.z), (self.a.x, self.a.y, self.a.z))
+            self.assertNotEqual(saved.geometry(), c.shape.geometry())
+            self.assertFalse(any(saved.changed(e) for e in saved.edges))
             self.assertEqual(saved.edges[0].points[-1], saved.edges[1].points[0])
         finally:
             c.close()
             q.processEvents()
 
-    def test_global_route_exchange_switches_map_category_and_target(self):
+    def test_automatic_geometry_follows_current_map_and_category(self):
         q = QApplication.instance() or QApplication([])
         with (
             patch.object(app, "read", return_value=self.f),
@@ -336,55 +333,25 @@ class SystemPathTests(TestCase):
                     u.views.button(mode).setChecked(True)
                     u.choose_world(100)
                     u.search.setText("雾球蛙")
-                    u.system.click()
-                    u.pen.click()
-                    anchor = u.chart.shape.edges[0].knots[-1]
-                    u.chart.shape.select([anchor])
-                    anchor.x += 4
-                    anchor.move_handle("left", 3, -5, single=True)
-                    u.chart.shape.update()
-                    u.save_system()
-                    expected = u.chart.shape.geometry()
-                    ident = u.pet
-                    target = str(Path(self.tmp) / f"export-{mode}.json")
-                    with patch.object(app.QFileDialog, "getSaveFileName", return_value=(target, "")):
-                        u.export_route_button.click()
-                    doc = json.loads(Path(target).read_text("utf8"))
-                    self.assertEqual(doc["pet"], ident)
-                    self.assertEqual(doc["category"], "种族" if mode == book.FAMILY else "名称")
-                    u.views.button(3 - mode).setChecked(True)
+                    q.processEvents()
+                    self.assertEqual(u.world,100)
+                    self.assertEqual(u.mode,mode)
+                    self.assertTrue(u.path)
+                    self.assertFalse(u.chart.editing)
+                    self.assertFalse(any(hasattr(u,name) for name in
+                                         ("pen","export_route_button","import_route_button","save_system")))
+                    self.assertEqual({s.line for s in u.chart.route},set(u.path))
+                    self.assertIsNone(u.chart.shape)
+                    self.assertIn(u.path[0], u.chart.transfers)
                     u.choose_world(101)
-                    u.search.setText("不存在的奇波")
-                    self.assertFalse(u.export_route_button.isEnabled())
-                    self.assertTrue(u.import_route_button.isEnabled())
-                    with patch.object(app.QFileDialog, "getOpenFileName", return_value=(target, "")):
-                        u.import_route_button.click()
-                        self.assertEqual((u.world, u.mode, u.pet), (100, mode, ident))
-                        self.assertTrue(u.use.isChecked())
-                        self.assertEqual(u.chart.shape.geometry(), expected)
-                        self.assertEqual(sharing.route_document(u)["data"], doc["data"])
-                        self.assertTrue(u.pen.isEnabled())
-                        first_key = u.library.selected
-                        u.import_route_button.click()
-                        self.assertNotEqual(first_key, u.library.selected)
-                        self.assertIn(first_key, u.library.records)
-                    warning.assert_not_called()
-                    _, tracks, nodes = sweep.load_user(u.path_file, u.chart.spots, set())
-                    self.assertEqual(nodes, doc["data"]["transfers"])
-                    self.assertEqual(tracks[anchor.line].points[-1], anchor.point())
-                    previous = u.path_file.read_bytes()
-                    doc["data"]["transfers"][0] = -10
-                    sharing.write_json(target, doc)
-                    with self.assertRaises(ValueError):
-                        sharing.import_route(target, u.book, u.pools)
-                    self.assertEqual(u.path_file.read_bytes(), previous)
+                    self.assertEqual(u.chart.world,101)
+                    self.assertTrue(all(s.world==101 for s in u.chart.spots))
+                warning.assert_not_called()
             finally:
-                if u.chart.editing:
-                    u.cancel_system()
                 u.close()
                 q.processEvents()
 
-    def test_curve_execution_and_reset(self):
+    def test_worker_ignores_obsolete_curve_and_uses_the_generated_stations(self):
         shape = self.shape().draft()
         first, second = shape.edges
         k = first.insert(0, 0.45, self.a.y + 8)
@@ -397,7 +364,8 @@ class SystemPathTests(TestCase):
         self.assertFalse(shape.file.exists())
         shape.save()
         saved = self.shape()
-        self.assertEqual(saved.edges[0].points, first.points)
+        self.assertNotEqual(saved.edges[0].points, first.points)
+        self.assertFalse(saved.changed(saved.edges[0]))
         other = Shape(100, 500001, 3, [self.a, self.b], {self.a.line: self.node})
         self.assertFalse(other.changed(other.edges[0]))
         self.f.groups.clear()
@@ -409,18 +377,17 @@ class SystemPathTests(TestCase):
                 d, lines, 500001, lines, self.node.id, [self.node.id, None], system=True
             )
             runs = travel.return_value.run.call_args_list
-            self.assertEqual(runs[0].args[0].points, first.points)
-            self.assertEqual(runs[1].args[0].points, second.points)
-        new = self.shape()
-        new.reset()
-        self.assertFalse(new.changed(new.edges[0]))
-        self.assertEqual(self.shape().edges[0].points, first.points)
-        new.undo()
-        self.assertEqual(new.edges[0].points, first.points)
-        new.reset()
-        new.save()
-        original = self.shape()
-        self.assertFalse(any(original.changed(e) for e in original.edges))
+            self.assertEqual(len(runs),2)
+            for i, (call, spot, stale) in enumerate(zip(runs,(self.a,self.b),(first,second))):
+                if not call.args:
+                    self.assertLessEqual(len(saved.edges[i].knots), 2)
+                    continue
+                route = call.args[0]
+                self.assertNotEqual(route.points,stale.points)
+                self.assertAlmostEqual(route.points[-1].x,spot.x,places=2)
+                self.assertAlmostEqual(route.points[-1].z,spot.z,places=2)
+            self.assertEqual(d.spot.line, self.b.line)
+        self.assertEqual(saved.geometry(),self.shape().geometry())
 
     def test_cut_preserves_curve_and_changed_origin_is_independent(self):
         shape = self.shape()
@@ -531,7 +498,7 @@ class SystemPathTests(TestCase):
         self.assertEqual(sweep.decode_user(data, stops, {a,b})[2], [self.node.id])
         self.assertEqual(sweep.decode_user(data, stops, {a,b,c}), ([], {}, []))
 
-    def test_pen_and_height_gestures(self):
+    def test_default_map_never_enters_edit_mode(self):
         q = QApplication.instance() or QApplication([])
         with (
             patch.object(app, "read", return_value=self.f),
@@ -547,139 +514,18 @@ class SystemPathTests(TestCase):
                 q.processEvents()
                 c = u.chart
 
-                def drag(pos, delta):
-                    QTest.mousePress(c, Qt.LeftButton, Qt.NoModifier, pos)
-                    QTest.mouseMove(c, pos + delta, 20)
-                    QTest.mouseRelease(c, Qt.LeftButton, Qt.NoModifier, pos + delta)
-                    q.processEvents()
-
-                base = c.shape
-                u.pen.click()
-                q.processEvents()
-                self.assertFalse(u.save_system_button.isEnabled())
-                u.reset_system()
-                q.processEvents()
-                self.assertFalse(u.save_system_button.isEnabled())
-                self.assertFalse(u.sweep_button.isEnabled())
-                self.assertTrue(c.wiring())
-                u.wire_mode.click()
-                q.processEvents()
-                a, b, *_ = max(
-                    c.segments,
-                    key=lambda v: (
-                        (v[0] - v[1]).manhattanLength() if not v[2].transfer else 0
-                    ),
-                )
-                drag(((a + b) * 0.5).toPoint(), QPoint(5, 18))
-                v = c.shape.active
-                self.assertTrue(v.vertex)
-                right = next(p for p, k, s in c.hit_items if s == "right")
-                drag(right.toPoint(), QPoint(4, 8))
-                self.assertEqual(v.left, tuple(-x for x in v.right))
-                # Both panes operate on the same draft without a view switch.
-                lower = c.elevation
-                self.assertTrue(lower.isVisible())
-                self.assertTrue(lower.profile)
-                self.assertIs(lower.shape, c.shape)
-                self.assertFalse(c.profile)
-                pos = next(pt for pt, k, _ in lower.hit_items if k is v)
-                self.assertTrue(lower.plot.contains(pos))
-                with patch("route_view.QInputDialog.getDouble", return_value=(140.25, True)):
-                    QTest.mouseDClick(lower, Qt.LeftButton, pos=pos.toPoint())
-                q.processEvents()
-                self.assertEqual(v.y, 140.25)
-                self.assertIs(c.shape.active, v)
-                self.assertFalse(c.profile)
-                u.map_views.button(1).click()
-                q.processEvents()
-                self.assertFalse(lower.isVisible())
-                focused = next(pt for pt, k, _ in c.hit_items if k is v)
-                self.assertAlmostEqual(focused.x(), c.plot.center().x())
-                # Restore the full route before checking every marker.
-                QTest.mouseDClick(c, Qt.LeftButton, pos=QPoint(10, 10))
-                q.processEvents()
-                generated = sum(len(e.knots) - 2 for e in base.edges)
-                self.assertEqual(len(c.hit_items), len(u.path) + generated + 1)
-                for target in (v, c.shape.edges[0].knots[-1]):
-                    y = target.y
-                    pt = next(pt for pt, k, _ in c.hit_items if k is target)
-                    drag(pt.toPoint(), QPoint(0, -14))
-                    self.assertGreater(target.y, y)
-                position = next(pos for pos, k, _ in c.hit_items if k is v)
-                with patch(
-                    "route_view.QInputDialog.getDouble", return_value=(167.25, True)
-                ):
-                    QTest.mouseDClick(
-                        c, Qt.LeftButton, Qt.NoModifier, position.toPoint()
-                    )
-                self.assertEqual(v.y, 167.25)
-                self.assertTrue(u.save_system_button.isEnabled())
-                self.assertFalse(any(base.changed(e) for e in base.edges))
-                u.save_system()
-                self.assertFalse(u.save_system_button.isEnabled())
-                self.assertTrue(c.shape.file.exists())
-                data = c.shape.file.read_bytes()
-                u.pen.click()
-                self.assertFalse(u.save_system_button.isEnabled())
-                u.reset_system()
-                self.assertTrue(u.save_system_button.isEnabled())
-                u.undo_system()
-                self.assertFalse(u.save_system_button.isEnabled())
-                u.reset_system()
-                u.cancel_system()
-                self.assertEqual(data, c.shape.file.read_bytes())
-                self.assertTrue(any(c.shape.changed(e) for e in c.shape.edges))
-                task = tasks.resolve_task(u, [u.world, u.mode, u.pet, None])
-                self.assertTrue(task["system"])
-                u.library.save("已有记录", [u.chart.spots[0].line])
-                u.load_user_path(select=True)
-                u.map_views.button(1).click()
-                q.processEvents()
-                self.assertTrue(u.use.isChecked())
-                self.assertTrue(u.pen.isEnabled())
-                self.assertIsNotNone(c.shape)
-                u.pen.click()
-                self.assertTrue(c.editing)
-                u.cancel_system()
+                self.assertTrue(c.route)
                 self.assertFalse(c.editing)
-                self.assertEqual(data, base.file.read_bytes())
-                stop = u.chart.spots[0]
-                points = [
-                    {"x": stop.x + 4 + i, "y": stop.y + 3, "z": stop.z, "riding": False}
-                    for i in range(10, -1, -1)
-                ]
-                section = {
-                    "node": c.node.id,
-                    "lines": [stop.line],
-                    "cuts": [0, 10],
-                    "points": points,
-                }
-                u.library.save("实地录制", {"schema": 2, "sections": [section]})
-                u.load_user_path(select=True)
-                u.preview()
-                self.assertTrue(u.pen.isEnabled())
-                marker = c.shape.edges[0].knots[-1]
-                self.assertAlmostEqual(c.shape.original_position(marker).distance(marker), 5)
-                u.pen.click()
-                self.assertTrue(c.editing)
-                end = c.shape.edges[0].knots[-1]
-                end.x += 3
-                c.shape.select([end])
-                c.shape.update()
-                u.save_system()
+                self.assertIsNone(c.shape)
+                before = list(c.route), dict(c.transfers)
+                c.center_on(c.route[0])
+                c.grab()
+                for key in (Qt.Key_Backspace,Qt.Key_Delete,Qt.Key_Shift):
+                    QTest.keyClick(c,key)
+                q.processEvents()
+                self.assertEqual((c.route, c.transfers), before)
                 self.assertFalse(c.editing)
-                marker = c.shape.edges[0].knots[-1]
-                self.assertEqual(marker.x, stop.x + 7)
-                self.assertEqual(c.shape.original_position(marker).x, stop.x)
-                self.assertEqual(data, base.file.read_bytes())
-                u.pen.click()
-                u.reset_system()
-                u.save_system()
-                marker = c.shape.edges[0].knots[-1]
-                self.assertEqual(marker.x, stop.x + 4)
-                self.assertAlmostEqual(c.shape.original_position(marker).distance(marker), 5)
+                self.assertFalse(hasattr(u,"pen"))
             finally:
-                if u.chart.editing:
-                    u.cancel_system()
                 u.close()
                 q.processEvents()

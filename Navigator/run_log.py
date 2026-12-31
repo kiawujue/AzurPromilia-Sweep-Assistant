@@ -29,6 +29,16 @@ COLORS = {
 
 def important(text):
     """Whitelist high-level events. Keep the original diagnostics on disk."""
+    if text.startswith("BOSS 扫荡 · "):
+        return ("提醒" if "未确认" in text else "成功"), text
+    if text.startswith(("BOSS 第", "精英BOSS · ", "普通BOSS · ", "日常BOSS · ")) or "已确认消耗次数" in text:
+        return "进度", text
+    if text.startswith(("家园 · BOSS 扫荡", "家园 · 奇波蛋扫荡")) or " · 复核上轮剩余次数" in text:
+        return "任务", text
+    if text.startswith("等待 ") and " 刷新 · " in text:
+        return "进度", text
+    if text.endswith(("本次不再尝试", "下一轮确认次数")):
+        return "提醒", text
     if text.startswith("特技结束"):
         return "成功", text
     if text.startswith("特技施放"):
@@ -41,7 +51,9 @@ def important(text):
         return "进度", text
     if text.startswith(("停止 · ", "停止  ·  ")):
         return ("任务" if "用户已停止" in text else "错误", text)
-    if text.startswith(("扫荡结束", "路径测试完成", "扫荡测试结束", "两图宝箱扫荡结束", "防御测试结束")):
+    if text.startswith(("两图宝箱扫荡结束", "两图奇波蛋扫荡结束")):
+        return ("提醒" if re.search(r"未确认或跳过 [1-9]\d* 个", text) else "成功", text)
+    if text.startswith(("扫荡结束", "路径测试完成", "扫荡测试结束", "防御测试结束")):
         return ("提醒" if "受阻跳过" in text else "成功", text)
     if text.startswith(("开始扫荡", "开始测试路径", "防御测试 60 秒", "本轮结束", "游戏已恢复",
                         "已停止任务", "已恢复游戏")):
@@ -50,10 +62,16 @@ def important(text):
         return "传送", "前往 " + text.split("  ", 1)[-1].split("#", 1)[0].strip()
     if text.startswith(("跨图前往", "已跨图到达", "从地图 ")):
         return "传送", text.split("，")[0]
-    if re.match(r"^(扫荡|测试路径|宝箱) \d+/\d+", text):
+    if re.match(r"^(扫荡|测试路径|宝箱|奇波蛋) \d+/\d+", text):
         return "进度", text.split(" · 距离")[0]
-    if " · 野生宝箱 " in text:
+    if text.startswith("已确认奇波蛋 #"):
+        return "成功", text
+    if text.startswith(("奇波蛋 #", "奇波蛋 · ")):
+        return ("提醒" if "跳过" in text or "未确认" in text else "进度", text)
+    if " · 奇波蛋扫荡 " in text or " · 宝箱扫荡 " in text or " · 野生宝箱 " in text:
         return "进度", text
+    if " · 待复查宝箱 " in text:
+        return "提醒", text
     if " · 已确认领取 " in text:
         return ("提醒" if not text.endswith("未确认或跳过 0 个") else "成功", text)
     if text.startswith("未确认宝箱 #"):
@@ -118,7 +136,7 @@ class RunLog(QFrame):
     def __init__(self, parent):
         super().__init__(parent)
         self.setObjectName("card")
-        self.active = self.following = False
+        self.active = self.following = self.stopping = False
         self.count = self.offset = 0
         self.last = None
         self.recent = deque(maxlen=30)
@@ -170,12 +188,24 @@ class RunLog(QFrame):
         self.last = None
         self.active = True
         self.following = False
+        self.stopping = False
+        self.stop.setText("停止运行")
         self.stop.setEnabled(True)
         self.stop.show()
         self.state.setText("运行中")
         self.add("任务", title)
         if worker:
             self.attach()
+
+    def stopping_notice(self, *, skip=False):
+        if not self.active:
+            return
+        self.stopping = True
+        self.state.setText("正在结束" if skip else "正在停止")
+        self.stop.setText("正在结束…" if skip else "跳过暂停等待")
+        self.stop.setEnabled(not skip)
+        self.add("任务", "已请求跳过暂停等待，游戏可能仍在运行" if skip else
+                 "已发出停止指令，正在释放按键并尝试暂停游戏")
 
     def attach(self):
         self.following = True
@@ -230,7 +260,7 @@ class RunLog(QFrame):
         if message and not (self.last and self.last[1] in message):
             self.add("错误" if failed else "任务", message)
         elif not message and self.last and self.last[0] != "错误" and "停止" not in self.last[1] and (
-            failed or not self.last[1].startswith(("扫荡结束", "路径测试完成", "扫荡测试结束", "两图宝箱扫荡结束", "防御测试结束", "特技结束"))
+            failed or not self.last[1].startswith(("BOSS 扫荡 · ", "扫荡结束", "路径测试完成", "扫荡测试结束", "两图宝箱扫荡结束", "两图奇波蛋扫荡结束", "防御测试结束", "特技结束"))
         ):
             self.add("错误" if failed else "任务", "运行异常结束" if failed else "运行结束")
         self.active = False

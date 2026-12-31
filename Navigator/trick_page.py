@@ -211,6 +211,8 @@ class TrickPage(QWidget):
             self.render()
 
     def tick(self):
+        if not self.running and getattr(self.host, "run_owner", None) is not None:
+            return
         if self.running and not self.host.worker:
             self.running = False
             self.render()
@@ -421,10 +423,9 @@ class TrickPage(QWidget):
             return self.fill_error
         if (
             self.host.worker
-            or self.host.capture
             or (self.host.tasks and self.host.tasks.active)
         ):
-            return "请先结束其他任务或录制。"
+            return "请先结束其他任务。"
         return ""
 
     def controls(self):

@@ -660,7 +660,12 @@ class InterfaceTests(TestCase):
             self.assertEqual(host.stack.currentIndex(), app.LOG_PAGE)
             self.assertIs(host.worker, start.return_value)
             self.assertTrue(host.pages.button(app.TRICK_PAGE).isEnabled())
-            self.assertFalse(host.pages.button(0).isEnabled())
+            self.assertTrue(host.pages.button(0).isEnabled())
+            host.pages.button(0).click()
+            self.assertEqual(host.stack.currentIndex(), 0)
+            self.assertEqual(host.run_owner, app.TRICK_PAGE)
+            self.assertIs(host.worker, start.return_value)
+            host.switch_page(app.LOG_PAGE)
             feed.return_value.close.assert_not_called()
             host.poll()
             self.assertIsNone(host.worker)
@@ -670,7 +675,7 @@ class InterfaceTests(TestCase):
 
     def test_preview_filter_controls_and_worker(self):
         app = QApplication.instance() or QApplication([])
-        host = Mock(worker=None, capture=None, tasks=None)
+        host = Mock(worker=None, capture=None, tasks=None, run_owner=None)
         host.message.text.return_value = "正在执行"
         with patch("trick_page.Feed") as feed, patch.object(launch, "start") as start:
             feed.return_value.read.return_value = scene()
@@ -710,7 +715,7 @@ class InterfaceTests(TestCase):
 
     def test_no_automatic_targets_when_unavailable_or_done(self):
         app = QApplication.instance() or QApplication([])
-        page = TrickPage(Mock(worker=None, capture=None, tasks=None))
+        page = TrickPage(Mock(worker=None, capture=None, tasks=None, run_owner=None))
         s = scene()
         s.tasks = {i: s.tasks[i] for i in (5, 6)}
         with patch("trick_page.Feed") as feed, patch.object(launch, "start") as start:
@@ -726,7 +731,7 @@ class InterfaceTests(TestCase):
 
     def test_preview_keeps_the_last_unboxed_task_during_pause(self):
         app = QApplication.instance() or QApplication([])
-        host = Mock(worker=None, capture=None, tasks=None)
+        host = Mock(worker=None, capture=None, tasks=None, run_owner=None)
         host.message.text.return_value = "核对图鉴"
         page = TrickPage(host)
         first = last_party()

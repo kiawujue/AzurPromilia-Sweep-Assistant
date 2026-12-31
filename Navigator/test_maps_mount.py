@@ -13,10 +13,13 @@ from icons import PORTRAITS, portrait, transfer_icon
 from model import (
     BASE,
     BOSSES,
+    BOSS_MAP_PINS,
+    DAILY_BOSSES,
     MAPS,
     Frame,
     Node,
     Spot,
+    daily_heads,
     nearest,
     spawn_groups,
     waypoints,
@@ -28,6 +31,40 @@ from travel import MotionWatch, MountUnavailable, Travel
 
 
 class MapTests(unittest.TestCase):
+    def test_boss_route_uses_one_full_portrait_and_clickable_number(self):
+        app = QApplication.instance() or QApplication([])
+        chart = Chart()
+        self.addCleanup(chart.close)
+        chart.setAttribute(Qt.WA_DontShowOnScreen)
+        chart.resize(640, 640)
+        chart.show()
+        picked = []
+        chart.picked.connect(picked.append)
+        daily = daily_heads(100, "10001219,9105,500820,-81.53,227.38,297.73")
+        with patch.dict(DAILY_BOSSES, {100: daily}):
+            for boss, color in ((REGION_BOSSES[1001003], "#ff7560"),
+                                (REGION_BOSSES[-201079], "#ffb627"), (daily[0], "#ffffff")):
+                spot = Spot(100, boss.pet, boss.name, "日常BOSS" if boss in daily else "固定", 1,
+                            boss.x, boss.y, boss.z, object_id=boss.object_id, group_id=boss.group_id)
+                chart.pet = boss.pet
+                chart.spots = chart.route = [spot]
+                chart.selected = spot
+                chart.center_on(spot)
+                app.processEvents()
+                with patch("chart.portrait") as small:
+                    image = chart.grab().toImage()
+                    small.assert_not_called()
+                (center, radius), = [(p, r) for p, r, b in chart.boss_hits if b == boss]
+                pin = center + QPointF(0, radius - 2)
+                self.assertEqual(image.pixelColor((pin * image.devicePixelRatio()).toPoint()).name(), color)
+                self.assertEqual(chart.hover, [(center, 0)])
+                (number, index), = chart.numbers
+                self.assertEqual(index, 0)
+                picked.clear()
+                for point in (center, number):
+                    QTest.mouseClick(chart, Qt.LeftButton, pos=point.toPoint())
+                self.assertEqual(picked, [0, 0])
+
     def test_boss_preview_and_selection(self):
         q = QApplication.instance() or QApplication([])
         chart = Chart()
@@ -46,7 +83,7 @@ class MapTests(unittest.TestCase):
             for center, _, boss in chart.boss_hits:
                 hint = chart.boss_hint(center)
                 self.assertIn(boss.name, hint)
-                self.assertEqual("可传送" in hint, boss.id in BOSSES)
+                self.assertEqual("可传送" in hint, boss.id in BOSS_MAP_PINS)
                 QTest.mouseClick(chart, Qt.RightButton, pos=center.toPoint())
                 self.assertIsNone(chart.press)
         chart.close()
@@ -162,10 +199,58 @@ class MapTests(unittest.TestCase):
 class RemountTests(unittest.TestCase):
     def setUp(self):
         self.ride = Frame(10, 100, 1, 3, 10, 1920, 1080, "play", mount=1, forward=(0, 0, 1))
-        self.foot = replace(self.ride, mount=0, grounded=True, mount_controls=True, in_battle=False)
+        self.foot = replace(self.ride, mount=0, grounded=True, mount_controls=True, mount_permission="ready", in_battle=False)
         self.air = replace(self.ride, mount=6)
         self.end = Point(1, 3, 120, False)
         self.t = Travel(Mock(), Mock())
+
+    def test_permission_requested_only_after_controls_ready_and_removed_on_success(self):
+        import route_preview
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from model import parse
+
+        idle = replace(self.foot, motion_ms=1234, current=23, mount_permission="idle")
+        self.assertFalse(self.t.ready_to_mount(idle))
+        self.t.d.mount_mode = "repeat"
+        with TemporaryDirectory() as folder, patch.object(route_preview, "FOLDER", Path(folder)):
+            file = Path(folder) / "mount.request"
+            tokens = []
+            def stream():
+                for state in (replace(idle, mount_controls=False), idle):
+                    self.assertFalse(file.exists())
+                    yield state
+                for i in range(3):
+                    token, *meta = file.read_text().split()
+                    self.assertEqual(meta, ["100", "23", "1234"])
+                    tokens.append(token)
+                    parsed = parse("1\nP\t100\t0\t0\t0\t1920\t1080\tplay\n"
+                                   f"MOUNT_PERMISSION\tready\t{token}\nEND\t100")
+                    yield replace(idle, grounded=i == 0, mount_permission=parsed.mount_permission,
+                                  mount_request=parsed.mount_request)
+                yield self.air
+            with patch.object(self.t, "next", side_effect=stream()), patch.object(self.t, "keys") as keys:
+                self.assertIs(self.t.mount(idle), self.air)
+                self.assertEqual(keys.call_args_list.count(call({vk.VK_SPACE})), 3)
+            self.assertEqual(len(set(tokens)), 1)
+            self.assertFalse(file.exists())
+
+    def test_rejected_mount_request_cannot_trigger_space_or_repeat(self):
+        import route_preview
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        idle = replace(self.foot, motion_ms=1234, current=23, mount_permission="idle")
+        with TemporaryDirectory() as folder, patch.object(route_preview, "FOLDER", Path(folder)):
+            file = Path(folder) / "mount.request"
+            def stream():
+                yield idle
+                yield replace(idle, mount_permission="ready", mount_request="b"*32)
+                yield replace(idle, mount_permission="denied", mount_request=file.read_text().split()[0])
+            with (patch.object(self.t, "next", side_effect=stream()), patch.object(self.t, "keys") as keys,
+                  self.assertRaises(MountUnavailable)):
+                self.t.mount(idle)
+            self.assertNotIn(call({vk.VK_SPACE}), keys.call_args_list)
+            self.assertFalse(file.exists())
 
     def test_remount_only_after_confirmed_loss(self):
         with (
@@ -317,6 +402,85 @@ class RemountTests(unittest.TestCase):
         ):
             self.t.mount(self.foot)
         self.assertNotIn(call({vk.VK_SPACE}), keys.call_args_list)
+
+    def test_waits_for_game_permission_even_when_grounded_after_t(self):
+        for mode in ("hold", "repeat"):
+            self.t.d.mount_mode = mode
+            denied = [replace(self.foot, mount_permission=k)
+                      for k in ("transition", "cooldown", "", "denied", "scene", "unavailable")]
+            with (patch.object(self.t, "next", side_effect=[*denied, self.foot, self.air]) as read,
+                  patch.object(self.t, "keys") as keys):
+                presses = []
+                keys.side_effect = lambda values=(): presses.append(read.call_count) if values else None
+                self.assertEqual(self.t.mount(self.foot), self.air)
+                self.assertEqual(presses, [len(denied)+1])
+
+    def test_missing_lua_permission_times_out_without_inputs(self):
+        with (patch.object(self.t, "next", return_value=replace(self.foot, mount_permission="")),
+              patch.object(self.t, "keys") as keys,
+              patch("travel.time.monotonic", side_effect=[0, 11]),
+              self.assertRaises(MountUnavailable)):
+            self.t.mount(self.foot)
+        self.assertFalse(any(c.args for c in keys.call_args_list))
+
+    def test_repeat_stops_before_second_tap_if_permission_was_lost(self):
+        self.t.d.mount_mode = "repeat"
+        gap = replace(self.foot, grounded=False, mount_permission="cooldown")
+        with (patch.object(self.t, "next", side_effect=[self.foot, gap, self.air]),
+              patch.object(self.t, "keys") as keys):
+            self.assertIs(self.t.mount(self.foot), self.air)
+            self.assertEqual(keys.call_args_list.count(call({vk.VK_SPACE})), 1)
+
+    def test_mount_permission_does_not_leak_across_frames(self):
+        from model import parse
+        for status in ("ready", "cooldown", "", "1", "transition", "ready\tbad"):
+            f = parse("1\nP\t100\t0\t0\t0\t1920\t1080\tplay\nGROUND\t1\nCONTROL\t1\n"
+                      "V\t0\t0\t1\t0\t1\nMOUNT_PERMISSION\t" + status + "\nEND\t100")
+            self.assertEqual(self.t.ready_to_mount(f), status == "ready")
+
+    def test_ground_ready_after_blocked_jump_still_walks_before_retry(self):
+        self.t.d.mount_mode = "repeat"
+        start = replace(self.foot, surface_nav=True, foot_sweep=True, walk_enabled=True)
+        blocked = replace(start, grounded=False, mount_permission="space")
+        moved = replace(start, z=start.z+3.1)
+        log = []
+        def walk(f, failed):
+            self.assertEqual(f, start)
+            self.assertEqual(len(failed), 1)
+            log.append("walk")
+            return moved, True
+        with (patch.object(self.t, "next", side_effect=[
+                start, blocked, blocked, blocked, start, start, start, moved, self.air]),
+              patch.object(self.t, "walk_clear_of_mount_obstacle", side_effect=walk),
+              patch.object(self.t, "keys", side_effect=lambda k=(): log.extend(k))):
+            self.assertIs(self.t.mount(start), self.air)
+        self.assertEqual(log, [vk.VK_SPACE, "walk", vk.VK_SPACE])
+        self.t.d.key.assert_not_called()
+
+    def test_failed_hold_requires_new_position_even_with_ready_flag(self):
+        start = replace(self.foot, surface_nav=True, foot_sweep=True, walk_enabled=True)
+        self.t.d.mount_mode = "hold"
+        with (patch.object(self.t, "next", return_value=start),
+              patch.object(self.t, "walk_clear_of_mount_obstacle", return_value=(start, False)) as walk,
+              patch.object(self.t, "keys") as keys, patch("travel.MOUNT_GROUND_CHECK", 0),
+              patch.object(self.t, "summon", wraps=self.t.summon) as summon,
+              self.assertRaises(MountUnavailable)):
+            self.t.mount(start)
+        self.assertEqual(walk.call_count, 2)
+        summon.assert_called_once()
+        self.assertEqual(keys.call_args_list.count(call({vk.VK_SPACE})), 1)
+        self.t.d.key.assert_not_called()
+
+    def test_mount_after_release_cancels_walk_and_second_press(self):
+        start = replace(self.foot, surface_nav=True, foot_sweep=True, walk_enabled=True)
+        self.t.d.mount_mode = "hold"
+        with (patch.object(self.t, "next", side_effect=[start, start, self.air]),
+              patch.object(self.t, "walk_clear_of_mount_obstacle") as walk,
+              patch.object(self.t, "keys") as keys, patch("travel.MOUNT_GROUND_CHECK", 0)):
+            self.assertIs(self.t.mount(start), self.air)
+        walk.assert_not_called()
+        self.assertEqual(keys.call_args_list.count(call({vk.VK_SPACE})), 1)
+        self.t.d.key.assert_not_called()
 
     def test_transfer_waits_then_holds_without_tapping_again(self):
         self.t.d.mount_ready_at = 0.85

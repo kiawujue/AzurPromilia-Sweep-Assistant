@@ -155,7 +155,8 @@ class MotionTests(TestCase):
             t.d.turn.assert_not_called()
             t.follow_view(f, path[2], math.radians(30))
             t.follow_view(f, path[2], math.radians(30))
-            t.d.turn.assert_called_once_with(60)
+            t.d.turn.assert_called_once()
+            self.assertAlmostEqual(t.d.turn.call_args.args[0] * .1, 30, delta=2)
             keys.assert_not_called()
 
     @patch.object(travel.background, "enabled", True)
@@ -483,28 +484,31 @@ class MotionTests(TestCase):
         self.assertIn(ord("W"), steer.call_args.args[1])
         self.assertNotIn(vk.VK_CONTROL, steer.call_args.args[1])
 
-    def test_mounted_rejoin_can_boost_a_shorter_straight_but_not_at_the_line(self):
+    def test_short_or_rejoining_flight_never_boosts(self):
         t = travel.Travel(Mock(), Mock(), transit=True)
-        f = replace(state(), mount=6, forward=(0, 0, 1), boost_ready=True, sprint_duration=2.0)
-        with patch.object(t, "keys"):
-            t.replay_speed(f, {ord("W")}, 6, 0, rejoining=True)
-            t.replay_speed(f, {ord("W")}, 14, 1)
-            t.d.key.assert_not_called()
-            t.replay_speed(f, {ord("W")}, 14, 2, rejoining=True)
-        t.d.key.assert_called_once_with(vk.VK_SHIFT)
+        t.held = {87}
+        f = replace(state(), mount=6, forward=(0,0,1), boost_ready=True,
+                    mount_speed=9., sprint_duration=2., in_battle=False, locked=0)
+        with patch.object(t, "keys") as apply:
+            for distance, joining in [(6,True),(14,False),(55,True),(44,False)]:
+                t.replay_speed(f,{87},distance,0,rejoining=joining)
+                apply.assert_called_with({87})
+            t.replay_speed(f,{87},55,0)
+            apply.assert_called_with({87,vk.VK_SHIFT})
+        t.d.key.assert_not_called()
 
-    def test_mounted_boost_uses_all_directions_and_keeps_pitch(self):
-        f = replace(state(), mount=6, forward=(0, -0.5, 0.866), boost_ready=True)
+    def test_steep_and_sideways_flight_keeps_direction_and_skips_boost(self):
+        f = replace(state(), mount=6, forward=(0,-.5,.866), boost_ready=True,
+                    mount_speed=8.,in_battle=False,locked=0)
         for direction in travel.DIRECTIONS:
             with self.subTest(direction=direction):
                 t = travel.Travel(Mock(), Mock(), transit=True)
                 chord = set(map(ord, direction)) | {vk.VK_SPACE}
-                with patch.object(t, "keys") as keys:
-                    t.replay_speed(f, {vk.VK_SPACE}, 60, 0)
+                t.held = set(chord)
+                with patch.object(t, "keys") as apply:
+                    t.replay_speed(f, chord, 80, 1)
+                    apply.assert_called_with(chord)
                     t.d.key.assert_not_called()
-                    t.replay_speed(f, chord, 23, 1)
-                    keys.assert_called_with(chord)
-                    t.d.key.assert_called_once_with(vk.VK_SHIFT)
 
     def test_air_runway_ends_before_steep_dive_or_sharp_turn(self):
         points = [XYZ(0, 30, 0), XYZ(0, 27, 10), XYZ(0, 20, 32)]
@@ -515,21 +519,22 @@ class MotionTests(TestCase):
 
     def test_boost_and_corner_braking(self):
         t = travel.Travel(Mock(), Mock())
-        f = replace(state(), mount=2, forward=(0, 0, 1), boost_ready=True)
-        path = Path([XYZ(0, 0, 0), XYZ(0, 0, 45), XYZ(70, 0, 45)])
-        with patch.object(t, "keys"):
-            for now, ready, s in [
-                (0, True, 0),
-                (3, True, 1),
-                (4, False, 2),
-                (5, True, 3),
-                (7, False, 4),
-                (9, True, 40),
-            ]:
-                t.replay_speed(replace(f, boost_ready=ready), {ord("W")}, path.straight(s), now)
-        self.assertEqual(path.straight(40), 5)
-        self.assertEqual(t.d.key.call_count, 2)
-        t.d.key.assert_called_with(vk.VK_SHIFT)
+        f = replace(state(), mount=6, forward=(0,0,1),boost_ready=True,
+                    mount_speed=9.,in_battle=False,sprint_duration=2.,locked=0)
+        path = Path([XYZ(0,0,0),XYZ(0,0,105),XYZ(70,0,105)])
+        t.held = {87}
+        applied = []
+        def drive(keys):
+            t.held = set(keys)
+            applied.append(set(keys))
+        with patch.object(t, "keys", side_effect=drive):
+            for now,ready,s in [(0,True,0),(.11,True,1),(1,False,10),
+                                (3,True,35),(4,False,45),(8,True,100)]:
+                t.replay_speed(replace(f,boost_ready=ready),{87},path.straight(s),now)
+        self.assertEqual(path.straight(100),5)
+        self.assertEqual([i for i,c in enumerate(applied) if vk.VK_SHIFT in c],[0,3])
+        self.assertTrue(all(87 in chord for chord in applied))
+        t.d.key.assert_not_called()
 
     def test_shape_and_markers_survive_simplification(self):
         a = XYZ(0, 0, 0)

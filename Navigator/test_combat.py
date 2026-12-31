@@ -680,8 +680,9 @@ class CombatTests(TestCase):
         self.b.acquire()
         self.sim.f.locked = 0
         self.b.action(rot.Step(rot.XIAOYU, "heavy", hold=1.25, delay=0))
-        self.assertGreater(events[0], 0)
-        self.assertEqual(events[1:], [ord("W"), "left", "middle"])
+        self.assertEqual(events[0], "left")
+        self.assertGreater(events[1], 0)
+        self.assertEqual(events[2:], ["middle"])
         self.assertGreaterEqual(self.sim.t, 1.25)
         self.assertLess(self.sim.t, 1.45)
         self.assertFalse(self.sim.held)
@@ -1675,9 +1676,9 @@ class CombatTests(TestCase):
         self.assertEqual(self.sim.down, [49])
 
     def test_switch_locks_neighbor(self):
-        with self.assertRaises(combat.WrongLock):
-            self.switch_scenario(wrong=True)
-        self.assertEqual(self.sim.down, [49])
+        self.switch_scenario(wrong=True)
+        self.assertEqual(self.sim.down, [49, 81])
+        self.assertEqual(self.b.enemy, 94401)
         self.assertFalse(self.sim.held)
 
     def test_lost_lock_continue_until_lua_exit(self):

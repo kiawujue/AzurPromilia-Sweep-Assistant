@@ -44,7 +44,7 @@ class TaskCards(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
-        scope = QLabel("<b>全图捕捉</b> · 从当前地图开始，依次捕捉两张地图中已发现的特殊奇波。同族共用选卡设置。「自动捕捉」仅在奇波扫荡中生效。")
+        scope = QLabel("<b>全图捕捉</b> · 从当前地图开始，依次捕捉两张地图中已发现的特殊奇波。同族共用选卡设置。捕捉 BOSS 需开启「自动捕捉」中的全局开关。")
         scope.setObjectName("taskMeta")
         scope.setWordWrap(True)
         layout.addWidget(scope)

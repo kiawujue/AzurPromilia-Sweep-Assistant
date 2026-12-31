@@ -127,7 +127,7 @@ class TaskCombatTests(TestCase):
             replace(f, monsters={94715: replace(f.monsters[94715], pet=500001)}),
         ):
             self.assertFalse(self.departure().needs_check(frame))
-        self.assertEqual(self.departure().choose(replace(f, attackers=set()))[0], 94715)
+        self.assertIsNone(self.departure().choose(replace(f, attackers=set())))
 
     def test_scan_gap_and_lost_aggro_cannot_complete_the_fight(self):
         check = self.departure()
@@ -166,9 +166,33 @@ class TaskCombatTests(TestCase):
         gap = replace(self.frame, attackers=set(), locked=0, monsters={}, foes={})
         self.driver.wait.return_value = gap
         with patch.object(tracker.time, "monotonic", side_effect=[0, 1, 5, 6]):
-            with self.assertRaisesRegex(tracker.CombatStalled, "未完成"):
-                tracker.leave_cleared_station(self.driver, gap, check)
-        self.assertFalse(self.driver.departing)
+            self.assertIs(tracker.leave_cleared_station(self.driver, gap, check), gap)
+        self.assertTrue(self.driver.departing)
+        self.assertFalse(check.needs_check(self.frame))
+        self.assertEqual(check.deferred,{94715,94722})
+        self.assertFalse(self.driver.sweep_progress.done)
+        self.assertTrue(self.departure().needs_check(self.frame))
+
+    def test_unconfirmed_departure_after_disengage_continues_without_transfer(self):
+        check = self.departure()
+        check.observe(self.frame)
+        gap = replace(self.frame, attackers=set(), locked=0, in_battle=False, monsters={}, foes={})
+        after = replace(gap,seq=gap.seq+1)
+        self.driver.wait.return_value = after
+        self.assertIs(tracker.leave_cleared_station(self.driver,gap,check),after)
+        self.assertEqual(self.driver.wait.call_count,1)
+        self.driver.transfer.assert_not_called()
+        self.assertFalse(self.driver.sweep_progress.done)
+
+    def test_repeated_failed_attackers_do_not_abort_other_stations(self):
+        check = self.departure()
+        self.driver.wait.return_value = self.frame
+        with patch.object(tracker.Battle, "run") as run:
+            tracker.leave_cleared_station(self.driver,self.frame,check)
+        self.assertEqual(run.call_count,6)
+        self.assertEqual(check.deferred,{94715,94722})
+        self.assertTrue(self.driver.departing)
+        self.assertFalse(self.driver.sweep_progress.done)
 
     def test_ignored_station_and_unselected_sibling_are_not_tasks(self):
         area, form, groups = self.regular[0]
@@ -280,7 +304,7 @@ class MixedChainArrivalTests(TestCase):
         mover.sweep_leg = True
         events = []
 
-        def arrive(approach, flight):
+        def arrive(approach):
             nonlocal current
             point = approach.spot
             active = self.other if point.object_id == self.other.object_id else point
@@ -290,7 +314,7 @@ class MixedChainArrivalTests(TestCase):
                 mount=6, groups={active.object_id: (active.group_id, "1" * active.capacity, "L")},
                 monsters={88: actor}, foes={88: slot_of(active)},
             )
-            self.assertFalse(approach.scan_station(current))
+            self.assertIs(approach.station_state(current), True)
 
         def land(*args, **kwargs):
             nonlocal current
@@ -311,7 +335,7 @@ class MixedChainArrivalTests(TestCase):
             default_plan_book(),
             patch("home_idle.checkpoint", return_value=None),
             patch.object(tracker.catch_rules, "load", return_value=[]),
-            patch.object(travel.Travel, "run", arrive),
+            patch.object(tracker.Travel, "run", arrive),
             patch.object(travel.Travel, "keys"),
             patch.object(travel.Travel, "dismount", land),
             patch.object(tracker.Battle, "run", fight),
@@ -319,6 +343,7 @@ class MixedChainArrivalTests(TestCase):
             links = self.mix.chain_links(self.steps, current)
             self.mix.fly_links(mover, current, links, None, False)
         self.assertEqual(events, [6101586, 6101597, 6101263, 6101679])
+        self.assertEqual(driver.cleared_launch.object_id, events[-1])
 
     def test_number_nine_keeps_route_id_and_rebinds_live_variant(self):
         planned = self.points[3]
@@ -343,3 +368,36 @@ class MixedChainArrivalTests(TestCase):
         self.assertIs(latest, current)
         self.assertEqual(slot_of(station), slot_of(planned))
         self.assertEqual(station.pet, planned.pet)
+
+    def test_next_insert_cleared_in_previous_fight_is_not_visited(self):
+        point = self.points[1]
+        live = replace(self.frame, groups={point.object_id:(point.group_id, "1"*point.capacity, "L")})
+        links = list(self.mix.chain_links(self.steps[:1], live))
+        self.assertEqual(len(links),1)
+        now = replace(live, x=point.x+6.3, y=point.y, z=point.z, seq=live.seq+10,
+                      groups={point.object_id:(point.group_id, "0"*point.capacity, "C")})
+        stop = links[0].stop
+        for uncertain in (replace(now,scanned=False), replace(now,x=point.x+100),
+                          replace(now,y=point.y+12), replace(now,foes={88:slot_of(point)})):
+            self.assertFalse(self.mix.empty_before_departure(stop,uncertain))
+        mover = travel.Travel(Mock(spot=point),Mock())
+        with patch.object(travel.Travel,"run") as fly, patch.object(self.mix,"insert") as insert:
+            self.mix.fly_links(mover,now,links,None,False)
+        fly.assert_not_called()
+        insert.assert_not_called()
+        self.assertIn(stop.key,self.mix.attempted)
+        self.assertFalse(self.mix.completed)
+
+    def test_three_absent_scans_after_refresh_short_circuit_only_stale_cache(self):
+        p = self.points[1]
+        f = replace(self.frame, x=p.x, y=p.y, z=p.z,
+                    groups={p.object_id:(p.group_id,"1"*p.capacity,"C")})
+        stop = next(self.mix.chain_links(self.steps,f)).stop
+        def wait(ready, **kw):
+            self.assertFalse(ready(replace(f,seq=21,group_start=19)))
+            self.assertFalse(ready(replace(f,seq=22,group_start=19)))
+            refreshed = replace(f,seq=25,group_start=21)
+            self.assertFalse(ready(replace(refreshed,groups={p.object_id:(p.group_id,"1"*p.capacity,"L")})))
+            self.assertTrue(ready(refreshed))
+            return refreshed
+        self.assertIsNone(self.mix.verify_stop(Mock(wait=wait),stop,f))

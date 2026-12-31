@@ -9,12 +9,12 @@ from itertools import pairwise
 from types import SimpleNamespace
 
 from following import XYZ
-from mixed_sweep import connections, distance_to_leg, seconds, timed_legs
+from mixed_sweep import connections, mixed_leg, timed_legs
 from model import MAPS, NODE_LANDINGS, waypoints
 from system_path import Edge, Knot, Shape
 import terrain_routes
 
-TAGS = {"奇波扫荡": "k", "特殊奇波捕捉": "r", "野生宝箱": "c", "一键扫图": "m"}
+TAGS = {"BOSS 扫荡": "b", "奇波扫荡": "k", "特殊奇波捕捉": "r", "野生宝箱": "c", "奇波蛋扫荡": "e", "一键扫图": "m"}
 
 
 def tag(stop):
@@ -88,14 +88,14 @@ def validate_pins(pins):
     if not isinstance(pins, dict):
         raise TypeError("保留路径格式错误")
     for key, batches in pins.items():
-        if not re.fullmatch(r"(100|101):[krcm]-?\d+", key) or not isinstance(batches, list):
+        if not re.fullmatch(r"(100|101):[krcmeb]-?\d+", key) or not isinstance(batches, list):
             raise ValueError("保留路径编号无效")
         for i, tags in batches:
             if (
                 type(i) is not int
                 or i < 0
                 or not isinstance(tags, list)
-                or any(not re.fullmatch(r"[krcm]-?\d+", v) for v in tags)
+                or any(not re.fullmatch(r"[krcmeb]-?\d+", v) for v in tags)
             ):
                 raise ValueError("保留路径连接无效")
 
@@ -213,10 +213,21 @@ def optimized_routes(links, origins, owners, fixed, radius, nodes, originals, le
             continue
         if any(l.stop.key in fixed or l.stop.key not in origins for l in members):
             continue
+        # Different spawner tables can use the same numeric line. Retain
+        # the tagged insertion order when the route optimizer cannot tell them apart.
+        if len({l.stop.point.line for l in members}) != len(members):
+            continue
         pool = nodes or {origins[l.stop.key].id: origins[l.stop.key] for l in members}
         spots = tuple(sorted((l.stop.point for l in members), key=lambda p: p.line))
         avoid = any(l.stop.avoid for l in members)
-        legs = timed_legs(spots, tuple(pool.values()), avoid, False)
+        if avoid and any(l.stop.include_boss for l in members):
+            import boss_avoid
+            # A multi-family plan has no global arena exemption. Keep the
+            # per-leg approaches for explicitly permitted destinations.
+            if any(l.stop.include_boss and boss_avoid.unsafe(l.stop.point) for l in members):
+                continue
+        has_pickup = any(l.stop.kind in ("野生宝箱", "奇波蛋扫荡") for l in members)
+        legs = timed_legs(spots, tuple(pool.values()), avoid, False, distance_only=has_pickup)
         lookup = {l.stop.point.line: l for l in members}
         plan = []
         previous = None
@@ -297,22 +308,29 @@ def layout(groups, radius, pins=None, snapshot=None, *, single=False, nodes=None
     enabled = not terrain_routes.DISABLED.is_file()
     eligible = {id(leg.stop) for group in groups for leg in group if getattr(leg, "automatic", False)}
     for link in _layout(groups, radius, pins, snapshot, single=single, nodes=nodes, edits=edits):
+        if link.stop.kind == "奇波扫荡" or (single and link.stop.kind == "特殊奇波捕捉"):
+            # Keep the supplied overview geometry for the editor. Workers
+            # receive station identities only, never generated terrain bends.
+            yield link
+            continue
         if enabled and id(link.stop) in eligible and link.key not in (edits or {}) and len(link.points) >= 2:
             path = link.points
             a, b = path[0], path[-1]
             if len(path) == 2 or (link.mixed and link.planned):
                 world = link.stop.point.world
-                bends = terrain_routes.points(world, a, b)
+                bends = terrain_routes.automatic_points(world, a, b)
                 if bends:
                     path = [a, *bends, b]
                     if link.stop.avoid:
                         import safe_route
 
                         zones = None
-                        if link.stop.kind == "野生宝箱":
+                        if link.stop.kind in ("野生宝箱", "奇波蛋扫荡"):
                             import chests
                             zones = chests.approach_zones(link.stop.point)
                         path = safe_route.guide([_point(p) for p in path], world, zones=zones)
+            if len(path) > 2 and terrain_routes.level_link(path):
+                path = [a, b]
             link = replace(link, points=path, generated=True)
         yield link
 
@@ -396,7 +414,7 @@ def worker_chains(links, current, edits, shape=None):
         # Explicit predecessor changes have their own approach and transfer handling.
         if not shape and any(link.key in edits and source_of(edits[link.key]) is not None for link in run):
             continue
-        if not any(link.stop.ident in current for link in run):
+        if not any(link.stop.kind == "奇波扫荡" and link.stop.ident in current for link in run):
             if node in last_by_node:
                 result[last_by_node[node]]["departures"].append(
                     [node, [[link.stop.ident, link.key] for link in run]]
@@ -407,7 +425,7 @@ def worker_chains(links, current, edits, shape=None):
         for link in run:
             ident = link.stop.ident
             pending.append([ident, link.key])
-            if ident in current:
+            if link.stop.kind == "奇波扫荡" and ident in current:
                 result[str(ident)] = {
                     "node": run[0].node.id if previous is None else None,
                     "previous": previous,
@@ -434,7 +452,7 @@ def source_of(data):
 
 
 def read_edge(key, data, transfer=False):
-    if not re.fullmatch(r"(100|101):[krcm]-?\d+:(?:p[-.\d,]+|[krcm]-?\d+)>[krcm]-?\d+", key):
+    if not re.fullmatch(r"(100|101):[krcmeb]-?\d+:(?:p[-.\d,]+|[krcmeb]-?\d+)>[krcmeb]-?\d+", key):
         raise ValueError("混合路段编号无效")
     _, cx, cz, size = MAPS[int(key[:3])]
     if not isinstance(data, list) or not 2 <= len(data) <= 1500:
@@ -480,8 +498,7 @@ class TaskShape(Shape):
             self.__dict__.update(template.draft().__dict__)
         self.single = single
         self.route_owners = {}
-        self.mixed_stations = set()
-        self.mix_owners = {}
+        self.mix_points = {}
         self.drawing = True
         self.cuts = set()
         self.vertices = []
@@ -545,33 +562,37 @@ class TaskShape(Shape):
         for i, (a, b) in enumerate(self.wires):
             yield a, b, None, i
 
-    def mixed_knots(self):
-        """Mark connected runs, stopping at pads shared by independent departures."""
-        if not self.mix_owners and not self.mixed_stations:
-            return set()
+    def mixed_segments(self):
+        """Trace from each pad, ending a colour decision at every actual stop."""
+        segments, ends = set(), set()
+        if not self.mix_points:
+            return segments, ends
         adjacent = defaultdict(list)
         for a, b, _, _ in self.lines():
-            if not a.warp:
-                adjacent[a].append(b)
-            if not b.warp:
-                adjacent[b].append(a)
-        mixed, seen = set(), set()
-        for start in adjacent:
-            if start in seen:
+            adjacent[a].append(b)
+            adjacent[b].append(a)
+        stack = [(pad, None, None) for pad in adjacent if pad.warp]
+        parents = {}
+        while stack:
+            knot, parent, origin = stack.pop()
+            if knot in parents:
                 continue
-            pending, component, owners = [start], set(), set()
-            while pending:
-                k = pending.pop()
-                if k.warp or k in seen:
-                    continue
-                seen.add(k)
-                component.add(k)
-                if k.line in self.mix_owners:
-                    owners.add(self.mix_owners[k.line])
-                pending.extend(adjacent[k])
-            if len(owners) > 1 or any(k.line in self.mixed_stations for k in component):
-                mixed.update(component)
-        return mixed
+            parents[knot] = parent
+            if not knot.warp and knot.line in self.mix_points:
+                if origin and mixed_leg(self.mix_points[origin.line], self.mix_points[knot.line]):
+                    ends.add(knot)
+                    tip = knot
+                    while tip is not origin:
+                        prev = parents[tip]
+                        segments.add(frozenset((prev, tip)))
+                        tip = prev
+                origin = knot
+            stack.extend((other, knot, origin) for other in adjacent[knot]
+                         if not other.warp and other not in parents)
+        return segments, ends
+
+    def mixed_knots(self):
+        return self.mixed_segments()[1]
 
     def is_pad(self, knot):
         return knot.warp and knot.geometry()[:3] in self.pads

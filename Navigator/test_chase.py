@@ -40,6 +40,54 @@ class ChaseTests(TestCase):
         )
         self.b.observe = lambda: self.f
 
+    def test_same_nearby_attack_first_then_optional_lock_for_all_plans(self):
+        for boss, mimic in [(False,False),(True,False),(False,True)]:
+            f = replace(self.f, locked=0, z=self.mob.z-3, attackers={94401}, grounded=True)
+            sim = Sim(f)
+            with patch.object(combat, "time", sim):
+                b = combat.Battle(Mock(spot=self.spot),Mock(),rot.DEFAULT,inputs=sim)
+                b.observe = lambda: f
+                b.boss_station = boss
+                if mimic:
+                    b.attacker, b.spot = tracker.active_attacker(f,chest=True)
+                    b.sweep_station = None
+                b.engage()
+                b.confirm_opening()
+                b.wait(.3)
+                self.assertEqual(sim.down,[])
+                b.tap("left")
+                b.wait(.4)
+                self.assertEqual(sim.down,["left","middle"])
+                self.assertEqual(b.enemy,94401)
+                self.assertFalse(sim.held)
+
+    def test_sticky_wrong_lock_does_not_interrupt_rotation(self):
+        self.f.z = self.mob.z-3
+        self.f.locked = 99
+        self.f.foes[99] = (12345,12345,1)
+        self.f.grounded = True
+        self.sim.on_press = lambda k: setattr(self.f, "locked", 99)
+        self.b.engage()
+        self.b.confirm_opening()
+        for _ in range(6):
+            self.b.tap("left")
+            self.b.wait(.6)
+        self.assertEqual(self.sim.down[0],"left")
+        self.assertEqual(self.sim.down.count("left"),6)
+        self.assertEqual(self.sim.down.count("middle"),1)
+        self.assertEqual(self.b.enemy,94401)
+        self.assertFalse(self.sim.held)
+
+    def test_mislock_never_raises_route_retry(self):
+        driver = Mock(spot=self.spot)
+        self.f.attackers = {94401}
+        with patch("tracker.Battle") as battle,patch("tracker.log"):
+            battle.return_value.mislocked = True
+            battle.return_value.run.side_effect = combat.OpeningFailed("无掉血")
+            with self.assertRaises(tracker.CombatStalled):
+                tracker.finish_combat(driver, rot.DEFAULT, [], set(), self.f, chest=True)
+        driver.transfer.assert_not_called()
+
     def advance(self):
         sleep = self.sim.sleep
 
@@ -219,7 +267,7 @@ class ChaseTests(TestCase):
         self.sim.on_press = change
         self.b.cast("e")
         self.assertEqual(self.b.enemy, 94402)
-        self.assertEqual(self.sim.down, ["middle", "middle", ord("E")])
+        self.assertEqual(self.sim.down, [ord("E")])
 
     def add_attacker(self, entity, distance):
         self.f.monsters[entity] = replace(self.mob, entity=entity, z=self.f.z + distance)
@@ -719,7 +767,7 @@ class ChaseTests(TestCase):
             loop=(rot.Step(rot.XIAOYU, "attack", count=2),),
         ))
 
-    def test_wrong_lock_before_battle_waits_for_scan_then_walks_and_opens(self):
+    def test_optional_wrong_lock_after_opening_does_not_restart_battle(self):
         self.failed_locks()
         self.b.plan = replace(self.b.plan, end=rot.End("timer", 10))
         self.f.foes[99] = (4500999, 5260, 0)
@@ -744,7 +792,7 @@ class ChaseTests(TestCase):
         self.sim.sleep = refresh
         self.sim.on_press = wrong_lock
         self.b.run()
-        self.assertEqual(self.sim.down.count("middle"), 2)
+        self.assertEqual(self.sim.down.count("middle"), 1)
         self.assertTrue(self.b.entered)
         self.assertTrue(self.b.cleared)
         self.assertFalse(self.sim.held)
@@ -844,7 +892,7 @@ class ChaseTests(TestCase):
         self.assertEqual(self.b.enemy, 94401)
         self.assertFalse(self.sim.held)
 
-    def test_wrong_lock_in_battle_interrupts_attack_then_walks(self):
+    def test_wrong_lock_in_battle_preserves_held_attack_and_rotation(self):
         self.advance()
         self.f.z = self.mob.z - 3.4
         self.f.foes[99] = (4500999, 5260, 0)
@@ -863,7 +911,8 @@ class ChaseTests(TestCase):
 
         self.sim.on_press = change
         self.b.run()
-        self.assertEqual(self.sim.down, [W, "left", "middle", W, "middle", "left"])
+        self.assertEqual(self.sim.down, [W, "left", "left"])
+        self.assertGreaterEqual(self.sim.released[1][1], combat.FACE_TAP+.6)
         self.assertFalse(self.sim.held)
 
     def test_blocked_after_unlock_never_clicks_from_same_place(self):
@@ -1160,7 +1209,7 @@ class ChaseTests(TestCase):
         self.assertEqual(self.sim.down, [W, "middle"])
         self.assertEqual(self.b.enemy, self.mob.entity)
 
-    def test_near_ledge_finishes_landing_before_attack_and_optional_lock(self):
+    def test_near_ledge_attacks_in_range_without_stepping_off(self):
         self.advance()
         self.f.locked = 0
         self.f.grounded = True
@@ -1191,7 +1240,8 @@ class ChaseTests(TestCase):
         self.b.confirm_opening()
         self.b.action(rot.Step(rot.XIAOYU, "heavy", hold=0.5, delay=0))
         self.assertEqual(clicks, ["left", "middle"])
-        self.assertGreaterEqual(self.sim.t, 1)
+        self.assertFalse(landing)
+        self.assertGreaterEqual(self.sim.t, .5)
         self.assertFalse(self.sim.held)
 
     def test_automatic_lock_facing_away_attacks_without_camera_input(self):

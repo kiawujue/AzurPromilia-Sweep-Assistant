@@ -350,8 +350,10 @@ def generated_legs(chart):
         pins = getattr(shape, "chest_pins", ())
         if pins:
             starts = set(pins).union(getattr(shape, "chest_pads", ()))
-            for name in sorted(terrain_routes.atlas(chart.world).keys() |
-                               terrain_routes.additions(chart.world).keys()):
+            saved = terrain_routes.additions(chart.world).keys()
+            if not terrain_routes.catalog(chart.world).get("direct_baselines"):
+                saved = saved | terrain_routes.atlas(chart.world).keys()
+            for name in sorted(saved):
                 a, b = terrain_routes.endpoints(name)
                 if a != b and terrain_routes.position(b) in pins and terrain_routes.position(a) in starts:
                     yield a, b
@@ -389,7 +391,11 @@ class TerrainSurvey:
         if self.index_world != world:
             self.index_world = world
             self.cells.clear()
-            for name in terrain_routes.atlas(world):
+            # A baseline lists possible endpoint pairs, not requested surveys.
+            # Active paths still enter candidates() independently of this index.
+            data = terrain_routes.catalog(world)
+            for name in (data.get("local", ()) if data.get("direct_baselines")
+                         else terrain_routes.atlas(world)):
                 if not terrain_routes.generation_pending(world, name):
                     continue
                 a, b = terrain_routes.endpoints(name)
@@ -419,6 +425,29 @@ class TerrainSurvey:
         if self.query:
             self.query.close()
             self.query = None
+
+    def air_section(self, world):
+        """Keep the measured floor at either end out of the riding sweep."""
+        start, end = self.key[3:]
+        launch = terrain_routes.walk_out(world, self.path)
+        arrival = terrain_routes.walk_in(world, self.path)
+        if launch is not None:
+            start = max(start, launch + 1)
+        if arrival is not None:
+            end = min(end, arrival + 1)
+        self.key = (*self.key[:3], start, end)
+        if end - start < 2:
+            return False
+        if launch is not None and start == launch + 1:
+            self.floor_before = tuple(self.path[:start])
+        if arrival is not None and end == arrival + 1:
+            self.floor_after = tuple(self.path[end:])
+        return True
+
+    def finish_section(self, world, points):
+        # Unchanged, surveyed floor edges remain part of this same passage.
+        # A cut through the middle must not validate other airborne edges.
+        terrain_routes.finish_passage(world, self.key[1], (*self.floor_before, *points, *self.floor_after))
 
     def candidates(self, chart, frame, now):
         world = frame.world
@@ -460,7 +489,7 @@ class TerrainSurvey:
                         part = world, name, True, start, i
                         if (self.retry.get(part, 0) <= now and not
                                 terrain_routes.passage_done(world, name, path[start:i])):
-                            yield min(p.flat(frame) for p in path[start:i]), part, a, b, path
+                            yield priority + min(p.flat(frame) for p in path[start:i]), part, a, b, path
                     start = i + 1
             elif (self.retry.get(key, 0) <= now and pending
                   and (local or terrain_routes.wants_graph(world, name)
@@ -491,6 +520,9 @@ class TerrainSurvey:
                 self.pair = a, b
                 self.retry[self.key] = now + (180 if self.background else 12)
                 options = {"segment": (a, b)} if self.key[2] else {"graph": True}
+                self.floor_before = self.floor_after = ()
+                if self.path and mounted_route(chart) and not self.air_section(world):
+                    return
                 if self.path:
                     i, j = self.key[3:]
                     part = self.path[i:j]
@@ -536,7 +568,7 @@ class TerrainSurvey:
                         return terrain_routes.remember(world, a, b, ())
                     i, j = self.key[3:]
                     was_done = terrain_routes.passage_done(world, self.key[1], self.path[i:j])
-                    terrain_routes.finish_passage(world, self.key[1], self.path[i:j])
+                    self.finish_section(world, self.path[i:j])
                     return not was_done
                 return
             points = plan.points
@@ -548,6 +580,11 @@ class TerrainSurvey:
                     i, j = self.key[3:]
                     if ((i and points[0].distance(self.path[i]) > 0.01)
                             or (j < len(self.path) and points[-1].distance(self.path[j-1]) > 0.01)):
+                        return
+                    # A floor marker is keyed by the exact vertical pair.
+                    # Even a small lateral adjustment can break that link.
+                    if ((self.floor_before and terrain_routes.position(points[0]) != terrain_routes.position(self.path[i]))
+                            or (self.floor_after and terrain_routes.position(points[-1]) != terrain_routes.position(self.path[j-1]))):
                         return
                     checked = points
                     # Preserve the junctions of the checked span, but never
@@ -573,7 +610,7 @@ class TerrainSurvey:
                                                   verified=self.key[2], partial=bool(self.path),
                                                   chest_ends=getattr(self, "chest_ends", ()))
                 if self.path:
-                    terrain_routes.finish_passage(world, self.key[1], checked)
+                    self.finish_section(world, checked)
                 elif changed and not self.key[2] and (a.x-b.x)**2 + (a.z-b.z)**2 > 105**2:
                     self.index_path(world, *terrain_routes.endpoints(self.key[1]))
                 return changed

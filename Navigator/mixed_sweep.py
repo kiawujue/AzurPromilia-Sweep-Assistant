@@ -9,6 +9,22 @@ from functools import lru_cache
 from following import XYZ
 
 
+def point_type(point):
+    """Classify destinations independently of task ownership and evolution stage."""
+    if getattr(point, "pet", 0):
+        return ("kibo", point.chain[-1])
+    kind = getattr(point, "kind", "")
+    for family in ("Egg", "Chest"):
+        if kind.startswith(family):
+            return family
+    return None
+
+
+def mixed_leg(origin, goal):
+    a, b = point_type(origin), point_type(goal)
+    return bool(a and b and a != b and origin.world == goal.world)
+
+
 @dataclass
 class Stop:
     kind: str
@@ -16,6 +32,7 @@ class Stop:
     ident: int
     data: object
     avoid: bool
+    include_boss: bool = False
 
     @property
     def key(self):
@@ -81,8 +98,8 @@ def leg_seconds(pad, a, b):
 
 
 @lru_cache(maxsize=128)
-def timed_legs(spots, nodes, avoid, include):
-    """Compare 3D flight time with every available landing and its overhead."""
+def timed_legs(spots, nodes, avoid, include, *, distance_only=False):
+    """Chest runs optimise movement only, even after mixed insertions."""
     import sweep
 
     if not spots:
@@ -94,7 +111,7 @@ def timed_legs(spots, nodes, avoid, include):
             preview_nodes={node.id: node for node in nodes},
             avoid_boss=avoid,
             include_boss=include,
-            overhead=sweep.RECORDING_TRANSFER_SECONDS,
+            overhead=0.0 if distance_only else sweep.RECORDING_TRANSFER_SECONDS,
         )
     except RuntimeError as exc:
         raise ValueError(str(exc)) from exc

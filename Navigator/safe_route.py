@@ -48,7 +48,7 @@ def legs(route, origins, tracks, shape=None, include_boss=True):
             points.append(stop)
             continue
         if unsafe(stop, stop.pet if include_boss else None):
-            raise Blocked(f"{stop.title} 位于 BOSS 范围内，请切换默认路径或关闭「绕开其他 BOSS」")
+            raise Blocked(f"{stop.title} 位于 BOSS 范围内，无法绕开其他 BOSS 到达")
         if stop.line in origins:
             points = [origins[stop.line]]
         curve = curves.get(stop.line) or tracks.get(stop.line)

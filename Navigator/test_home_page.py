@@ -81,15 +81,15 @@ class PreviewTests(TestCase):
             inv.bag[material] -= 1
             self.assertEqual(dispatch(cfg, inventory=inv)[pid], "材料不足")
 
-    def test_mill_shared_stock_cutoff_does_not_change_raw_priority(self):
+    def test_mill_legacy_below_ignored_and_raw_priority_kept(self):
         cfg = dict(defaults(), mill=[400101,400201], mill_starts={"400101":100},
                    below={"400101":101})
         inv = Inventory({"普通金麦":2100,"优质金麦":600,"普通新月薯":1800,
                          "优质金麦面粉":100}, [], {14:"磨坊"})
         jobs = mill.plan(cfg, inv.bag, 5, inv)
-        self.assertEqual([(b.pid,b.count) for b in jobs], [(400101,500),(400201,500),(400201,100)])
+        self.assertEqual([(b.pid,b.count) for b in jobs], [(400101,500),(400201,500),(400101,200),(400102,200),(400201,100)])
         cfg["below"]["400101"] = 100
-        self.assertTrue(all(b.pid == 400201 for b in mill.plan(cfg, inv.bag, 4, inv)))
+        self.assertEqual(mill.plan(cfg, inv.bag, 4, inv), jobs[:4])
         cfg["below"]["400101"] = 0
         inv.bag["普通金麦"] = inv.bag["优质金麦"] = 297
         self.assertTrue(all(b.pid == 400201 for b in mill.plan(cfg, inv.bag, 4, inv)))
@@ -100,15 +100,18 @@ class PreviewTests(TestCase):
             page = HomePage(Path(folder) / "settings.json")
             page.choose("磨坊")
             page.mill_start.setValue(20)
-            page.mill_below.setValue(200)
-            for col, value in ((5, 60), (6, 0)):
-                page.table.cellWidget(page.ids.index(400101), col).findChild(Field).setValue(value)
+            self.assertFalse(hasattr(page, "mill_below"))
+            self.assertEqual(page.table.columnCount(), 6)
+            page.table.cellWidget(page.ids.index(400101), 5).findChild(Field).setValue(60)
+            page.cfg["mill_below"] = 200
+            page.cfg["below"] = {"400101":123, "501001":55}
+            page.save()
             page.close()
             other = HomePage(page.path)
             self.assertEqual(mill.minimum(other.cfg, 400101), 60)
-            self.assertEqual(mill.stock_limit(other.cfg, 400101), 0)
             self.assertEqual(mill.minimum(other.cfg, 400201), 20)
-            self.assertEqual(mill.stock_limit(other.cfg, 400201), 200)
+            self.assertNotIn("mill_below", other.cfg)
+            self.assertEqual(other.cfg["below"], {"501001":55})
             other.close()
             qt.processEvents()
 
@@ -896,16 +899,9 @@ class PreviewTests(TestCase):
         )
         cycle = mill.Cycle()
         cycle.update(cfg, inv)
-        self.assertEqual(cycle.unstarted, 0)
-        self.assertEqual(mill.plan(cfg, inv.bag, 3, inv), [])
-        self.assertEqual(mill.projected_stock(cfg, inv, cycle)["盐"], 100)
-        cfg["below"]["400701"] = 101
-        cycle.update(cfg, inv)
-        self.assertEqual(cycle.unstarted, 500)
-        self.assertEqual([b.count for b in mill.plan(cfg, inv.bag, 3, inv)], [500])
-        self.assertEqual(mill.projected_stock(cfg, inv, cycle)["盐"], 600)
-        cfg["below"]["400701"] = 601
-        self.assertEqual([b.count for b in mill.plan(cfg, inv.bag, 3, inv)], [500, 500])
+        self.assertEqual(cycle.unstarted, 3000)
+        self.assertEqual([b.count for b in mill.plan(cfg, inv.bag, 3, inv)], [500,500,500])
+        self.assertEqual(mill.projected_stock(cfg, inv, cycle)["盐"], 3100)
         app = QApplication.instance() or QApplication([])
         with TemporaryDirectory() as folder:
             page = HomePage(Path(folder) / "settings.json")
@@ -916,10 +912,9 @@ class PreviewTests(TestCase):
             )
             page.choose("磨坊")
             page.table.item(page.ids.index(mill.SALT), 0).setCheckState(Qt.Checked)
-            page.salt_field.setValue(60)
-            self.assertFalse(page.mill_orders)
-            page.salt_field.setValue(61)
-            self.assertEqual(len(page.mill_orders), 1)
+            self.assertFalse(hasattr(page, "salt_field"))
+            self.assertEqual(page.mill_slots, 4)
+            self.assertEqual([b.count for b in page.mill_orders], [500] * page.mill_slots)
             page.choose("共鸣")
             self.assertEqual(page.table.horizontalHeaderItem(5).text(), "起做")
             self.assertEqual(page.table.horizontalHeaderItem(6).text(), "低于起做")
@@ -932,7 +927,7 @@ class PreviewTests(TestCase):
             self.assertEqual(page.ranks[501001], 1)
             page.save()
             other = HomePage(page.path)
-            self.assertEqual(other.cfg["below"], {"400701": 61, "501001": 1000})
+            self.assertEqual(other.cfg["below"], {"501001": 1000})
             page.close()
             other.close()
             app.processEvents()
@@ -1061,7 +1056,8 @@ class PreviewTests(TestCase):
             page.table.item(0, 0).setCheckState(Qt.Checked)
             self.assertFalse(page.ranks)
             self.assertEqual(page.table.cellWidget(0, 5).findChild(Field).value(), 1)
-            self.assertEqual(page.table.cellWidget(0, 6).findChild(Field).value(), 0)
+            self.assertEqual(page.table.columnCount(), 6)
+            self.assertEqual(page.table.horizontalHeaderItem(5).text(), "起做")
             self.assertFalse(page.table.manual_order)
             self.assertFalse(page.mill_orders)
             page.inventory = Inventory(SAMPLE.bag, [], {14: "磨坊"})

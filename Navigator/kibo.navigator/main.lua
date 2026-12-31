@@ -152,7 +152,7 @@ function M.on_stop(ctx)
         local manager=g.find('Lens.Gameplay.Managers','LuaShitManager')
         local env=g.get(g.invoke(manager,'get_PlayerManager',{}),'luaEnv')
         g.invoke(env,'DoString',{'System.String','System.String','XLua.LuaTable'},
-            "rawset(_G,'KiboAirPath',nil); local v=rawget(_G,'KiboRoutePreview'); if v then v.dispose() end",
+            "rawset(_G,'KiboAirPath',nil); rawset(_G,'KiboShoreSearch',nil); local v=rawget(_G,'KiboRoutePreview'); if v then v.dispose() end",
             '@AzurLua/kibo.navigator.stop',nil)
     end)
     pcall(ctx.write_state,'nav.txt','STOP')

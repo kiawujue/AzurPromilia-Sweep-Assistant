@@ -23,14 +23,21 @@ from boss_avoid import RADIUS as BOSS_RADIUS
 from boss_avoid import same_family, zones_for
 from dialog_style import dialog_parent
 from icons import portrait, transfer_icon
-from model import BASE, BOSSES, MAPS, NODE_LANDINGS, WORLDS, landing_node, waypoints
-from region_bosses import REGION_BOSSES, get_icon
+from model import (BASE, BOSSES, BOSS_MAP_PINS, DAILY_BOSSES, MAPS, NODE_LANDINGS,
+                   WORLDS, Spot, landing_node, waypoints)
+from region_bosses import REGION_BOSSES, boss_for, get_icon
 from route_book import highest
-from route_view import RouteView
+from route_view import MIXED_COLOR, RouteView
 
 
 # Building icons stay on the map pins. Route geometry uses landing nodes.
 _TRANSFER_MARKERS = waypoints()
+
+# Outline, ring and portrait background. Teleport bosses keep their original
+# red badge, including the aqua highlight when used as a transfer.
+_TELEPORT_BADGE = ("#551726", "#ff7560", "#411f2a")
+_REGION_BADGE = ("#653408", "#ffb627", "#75430e")
+_DAILY_BADGE = ("#34465c", "#ffffff", "#dce6f0")
 
 
 @lru_cache(maxsize=1)
@@ -110,7 +117,9 @@ class Chart(QWidget, RouteView):
         self.points = []
         self.spots = []
         self.hover = []
+        self.boss_hit_radii = {}
         self.boss_hits = []
+        self.boss_filter = None
         self.landing_hits = []
         self.avoid_boss = False
         self.include_boss = True
@@ -125,6 +134,9 @@ class Chart(QWidget, RouteView):
         self.ignored = set()
         self.route = []
         self.overview = None
+        self.native_paths = {}
+        self.is_mixed = False
+        self.mixed_keys = set()
         self.leg_parts = []
         self.fit_pending = False
         self.expanded = None
@@ -260,9 +272,9 @@ class Chart(QWidget, RouteView):
             view.hover_knot = self.hover_knot = None
         for attr in (
             "shape", "editing", "spots", "selected", "node", "nodes", "transfers",
-            "avoid_boss", "include_boss", "detours", "tracks", "trace", "ignored",
+            "avoid_boss", "include_boss", "boss_filter", "detours", "tracks", "trace", "ignored",
             "hero", "chest_numbers", "inactive", "dim_paths", "landing_paths",
-            "route_start", "marker_image", "route", "overview", "leg_parts", "pet", "family",
+            "route_start", "marker_image", "route", "overview", "leg_parts", "pet", "family", "native_paths", "is_mixed", "mixed_keys",
         ):
             setattr(view, attr, getattr(self, attr))
         if view.compact:
@@ -290,19 +302,9 @@ class Chart(QWidget, RouteView):
         self.expanded.picked.connect(self.picked.emit)
         self.expanded.edited.connect(self.edited.emit)
         self.redraw()
-        self.expanded.set_profile(self.profile)
         tools = QHBoxLayout()
         layout.addLayout(tools)
-        views = QButtonGroup(dlg)
-        def switch_view(mode):
-            self.expanded.set_profile(mode)
-        views.idClicked.connect(switch_view)
-        for text, mode in (("上下联动", False), ("放大高度图", True)):
-            btn = QPushButton(text)
-            btn.setCheckable(True)
-            btn.setChecked(mode == self.profile)
-            views.addButton(btn, int(mode))
-            tools.addWidget(btn)
+        tools.addWidget(QLabel("地图"))
         tools.addStretch()
         if hasattr(self, "point_button"):
             source = self.point_button
@@ -316,8 +318,6 @@ class Chart(QWidget, RouteView):
                 def switch_tool(index):
                     self.shape.drawing = bool(index)
                     self.shape.clear_pick()
-                    self.expanded.set_profile(False)
-                    views.button(0).setChecked(True)
                     self.expanded.edit_changed()
                 modes.idClicked.connect(switch_tool)
                 for index, title in enumerate(("顶点编辑", "线编辑")):
@@ -331,7 +331,7 @@ class Chart(QWidget, RouteView):
             finish.clicked.connect(dlg.accept)
             tools.addWidget(finish)
             self.expanded.setFocus()
-        layout.addWidget(self.expanded.combined(), 1)
+        layout.addWidget(self.expanded, 1)
         layout.addWidget(
             QLabel(
                 "滚轮缩放   ·   俯视图右键或中键拖动   ·   左键双击还原   ·   Esc 关闭       底图 Azur Promilia Wiki"
@@ -463,22 +463,36 @@ class Chart(QWidget, RouteView):
         boss = self.boss_at(pos)
         if not boss:
             return ""
-        text = f"{boss.name} · 地区首领"
-        if boss.id in BOSSES:
+        daily = boss in DAILY_BOSSES.get(self.world, ())
+        text = f"{boss.name} · 日常BOSS" if daily else f"{boss.name} · 地区首领"
+        if boss.id in BOSS_MAP_PINS:
             text += " · 可传送"
         if self.avoid_boss:
             if self.include_boss and same_family(boss, self.pet):
                 text += "\n与扫荡目标同族，可直接经过"
             else:
                 text += (
-                    f"\n已开启「绕开其他 BOSS」 · 绕行半径 {BOSS_RADIUS:g} 米"
+                    f"\n自动绕开其他 BOSS · 绕行半径 {BOSS_RADIUS:g} 米"
                     f"\n高出首领 {BOSS_HEIGHT:g} 米可直飞"
                 )
         return text
 
+    def chest_hint(self, pos):
+        if not self.chest_numbers:
+            return ""
+        for hits, radius in ((self.numbers, 10), (self.hover, 13)):
+            for center, index in reversed(hits):
+                delta = pos - center
+                if index < len(self.spots) and hypot(delta.x(), delta.y()) <= radius:
+                    spot = self.spots[index]
+                    if spot.line in self.chest_numbers and spot.kind in ("ChestSilver", "ChestEnemies", "EggPlain", "EggElement", "EggRare", "EggSpecial"):
+                        return f"{spot.name}{self.chest_numbers[spot.line]}"
+        return ""
+
     def event(self, event):
         if event.type() == QEvent.ToolTip:
-            text = self.boss_hint(QPointF(event.pos()))
+            pos = QPointF(event.pos())
+            text = self.chest_hint(pos) or self.boss_hint(pos)
             if text:
                 QToolTip.showText(event.globalPos(), text, self)
                 return True
@@ -550,7 +564,7 @@ class Chart(QWidget, RouteView):
             (hypot(p.x() - event.position().x(), p.y() - event.position().y()), i)
             for p, i in self.hover
         )
-        if distances[0][0] <= 13:
+        if distances[0][0] <= self.boss_hit_radii.get(distances[0][1], 13):
             hits = list(dict.fromkeys(i for d, i in distances if d <= distances[0][0] + 2))
             current = self.spots.index(self.selected) if self.selected in self.spots else -1
             i = hits[(hits.index(current) + 1) % len(hits)] if current in hits else hits[0]
@@ -610,6 +624,7 @@ class Chart(QWidget, RouteView):
             return
         p.fillRect(self.rect(), QColor("#dbe9fa"))
         self.hover = []
+        self.boss_hit_radii = {}
         self.numbers = []
         box = self.bounds()
         side = box.width()
@@ -641,6 +656,10 @@ class Chart(QWidget, RouteView):
         p.setClipRect(box, Qt.IntersectClip)
         transfer_ids = {n.id for n in self.transfers.values()}
         bosses = [b for b in REGION_BOSSES.values() if b.world == self.world]
+        daily = DAILY_BOSSES.get(self.world, ())
+        bosses.extend(daily)
+        if self.boss_filter is not None:
+            bosses = [b for b in bosses if b.id in self.boss_filter]
         if self.avoid_boss:
             # The danger radius scales with the terrain, unlike the portrait badges.
             p.save()
@@ -669,7 +688,7 @@ class Chart(QWidget, RouteView):
                 p.setOpacity(0.32)
                 self.paint_leg(p, xy, alt.points, alt.transfer)
                 p.restore()
-        if not self.editing and not self.live_chest:
+        if not self.editing and not self.live_chest and not hasattr(self, "daily_legs"):
             p.save()
             p.setPen(QPen(QColor(14, 31, 46, 148), 2.3))
             for routes in self.landing_paths.values():
@@ -680,18 +699,44 @@ class Chart(QWidget, RouteView):
                 p.drawPolyline(QPolygonF([xy(v) for v in path]))
             p.restore()
         pending = getattr(self.shape, "awaiting_terrain", ())
+        native = self.native_paths if not (self.editing or self.live_chest or self.trace) else {}
+        if native:
+            p.save()
+            for key, item in native.items():
+                if not item:
+                    continue
+                air, walk, _ = item
+                for path, color, width in ((air, "#268fff", 3.5), (walk, "#29f581", 2.0)):
+                    if path:
+                        if key == "live_mixed" or key in self.mixed_keys:
+                            color = MIXED_COLOR
+                        p.setPen(QPen(QColor(color), width, Qt.DashLine))
+                        p.drawPolyline(QPolygonF([xy(q) for q in path]))
+            p.restore()
         if self.live_chest:
-            points, transfer, waiting = self.live_chest
+            points, transfer, waiting, *continuation = self.live_chest
             self.paint_leg(p, xy, points, transfer, pending=waiting)
+            for guide in continuation:
+                self.paint_leg(p, xy, guide, False, pending=True)
         elif self.overview is not None:
             waiting = {id(path) for i, parts in enumerate(self.leg_parts, 1)
                        if i in pending for path, _ in parts}
+            # The map keeps each planned segment until the game returns
+            # usable corners. A pending or empty query is not a polyline.
+            replaced = {id(path) for i, parts in enumerate(self.leg_parts)
+                        if (item := native.get(f"s{i}")) and (item[0] or item[1])
+                        for path, _ in parts}
+            replaced.update(id(path) for key, paths in getattr(self, "daily_parts", {}).items()
+                            if key in native for path in paths)
             for path, transfer, inserted in self.overview:
-                self.paint_leg(p, xy, path, transfer, mixed=inserted, pending=id(path) in waiting)
+                if not self.is_mixed and id(path) not in replaced:
+                    self.paint_leg(p, xy, path, transfer, mixed=inserted, pending=id(path) in waiting)
         elif detours:
             self.segments = []
             self.hit_items = []
             for line, points in self.detour_legs():
+                if str(line) in native:
+                    continue
                 p.save()
                 if line in running_old:
                     p.setOpacity(0.32)
@@ -705,6 +750,9 @@ class Chart(QWidget, RouteView):
         elif self.shape:
             self.paint_curves(p, xy)
         for point in [] if self.overview is not None or detours or self.trace or self.shape else self.route:
+            if str(getattr(point, "line", None)) in native:
+                previous = point
+                continue
             node = self.transfers.get(getattr(point, "line", None))
             track = self.tracks.get(getattr(point, "line", None))
             if self.marker_image and hasattr(track, "knots"):
@@ -744,20 +792,26 @@ class Chart(QWidget, RouteView):
                 p.drawEllipse(center, size * 0.46, size * 0.46)
             p.drawImage(QRectF(center.x() - size / 2, center.y() - size / 2, size, size), icon)
             p.setOpacity(1)
+        boss_pins = {}
         for boss in bosses:
             q = xy(boss)
             active = boss.id in transfer_ids
             r = (15 if side >= 600 else 10) + (3 if active else 0)
             center = q - QPointF(0, r)
             self.boss_hits.append((center, r + 2, boss))
-            dot(center, r + 2, "#87fff0" if active else "#551726")
-            dot(center, r, "#ff7560")
-            dot(center, r - 1, "#411f2a")
+            boss_pins[boss.id] = (center, r + 2)
+            teleport = boss.id in BOSS_MAP_PINS
+            outline, ring, background = (
+                _TELEPORT_BADGE if teleport else _DAILY_BADGE if boss in daily else _REGION_BADGE
+            )
+            dot(center, r + 2, "#87fff0" if active else outline)
+            dot(center, r if teleport else r + 1, ring)
+            dot(center, r - 1, background)
             p.drawImage(
                 QRectF(center.x() - r, center.y() - r, 2 * r, 2 * r),
                 get_icon(boss) if boss.pet else self.boss_icon,
             )
-            dot(q, 2.5, "#ff7560")
+            dot(q, 2.5, ring)
             p.setOpacity(1)
 
         # Every badge is anchored to one world point. Screen-space collision
@@ -781,10 +835,33 @@ class Chart(QWidget, RouteView):
             points.sort(key=lambda pair: pair[1].chain.index(highest(pair[1])))
         p.setFont(QFont("Segoe UI", 8, 700))
         offset_text = ""
+        chest_label = None
+
+        def number_badge(center, index, line, dimmed=False):
+            self.numbers.append((center, index))
+            dot(center, 9, "#fffdf4")
+            dot(center, 8, "#596879" if dimmed else "#1764bb" if line in direct_landings else "#075f59")
+            pen("#ffffff")
+            p.drawText(QRectF(center.x() - 9, center.y() - 9, 18, 18), Qt.AlignCenter, str(order[line]))
+
         for i, spot in points:
             q = xy(anchors.get(spot.line, spot))
-            self.hover.append((q, i))
             selected = spot == self.selected
+            boss = boss_for(spot) if isinstance(spot, Spot) and (spot.pet or spot.kind == "精英BOSS") else None
+            if boss and boss.id in boss_pins and spot.line not in self.ignored:
+                # A boss has one portrait. Attach the visit number and hit target to it.
+                center, radius = boss_pins[boss.id]
+                self.hover.append((center, i))
+                self.boss_hit_radii[i] = radius
+                if selected:
+                    p.setBrush(Qt.NoBrush)
+                    pen("#ffffff", 1.5)
+                    p.drawEllipse(center, radius + 2, radius + 2)
+                if spot.line in order:
+                    offset = (radius + 2) * .75
+                    number_badge(center + QPointF(offset, -offset), i, spot.line)
+                continue
+            self.hover.append((q, i))
             collected = self.marker_image and spot.line in self.ignored
             if spot.line in self.ignored and not collected:
                 dot(q, 7, "#ffe897" if selected else "#e3e7e8")
@@ -825,7 +902,12 @@ class Chart(QWidget, RouteView):
                 dot(q, 4, "#cc8b20")
             if spot.line in self.inactive or collected:
                 dot(q, 11, "#a0111a26")
-            if spot.line in order:
+            if collected:
+                badge = q + QPointF(-10, 10)
+                dot(badge, 7, "#566779")
+                pen("#ffffff", 1.6)
+                p.drawLine(badge - QPointF(4, 0), badge + QPointF(4, 0))
+            if spot.line in order and not collected:
                 near = min(
                     (other for other in self.spots if other.line != spot.line),
                     key=lambda v: (spot.dist(v), v.line),
@@ -834,20 +916,9 @@ class Chart(QWidget, RouteView):
                 center = q + QPointF(
                     10 if spot.x >= near.x else -10, -10 if spot.z >= near.z else 10
                 )
-                if collected:
-                    badge = q + (q - center)
-                    dot(badge, 7, "#566779")
-                    pen("#ffffff", 1.6)
-                    p.drawLine(badge - QPointF(4, 0), badge + QPointF(4, 0))
-                self.numbers.append((center, i))
-                dot(center, 9, "#fffdf4")
-                dot(center, 8, "#596879" if collected or spot.line in self.inactive else "#1764bb" if spot.line in direct_landings else "#075f59")
-                pen("#ffffff")
-                p.drawText(
-                    QRectF(center.x() - 9, center.y() - 9, 18, 18),
-                    Qt.AlignCenter,
-                    str(order[spot.line]),
-                )
+                number_badge(center, i, spot.line, collected or spot.line in self.inactive)
+                if selected and spot.line in self.chest_numbers and spot.kind in ("ChestSilver", "ChestEnemies", "EggPlain", "EggElement", "EggRare", "EggSpecial"):
+                    chest_label = (q, f"{spot.name}{order[spot.line]}")
         for node in pins.values():
             if node.id in markers and node.id in NODE_LANDINGS:
                 node = landing_node(node)
@@ -861,6 +932,18 @@ class Chart(QWidget, RouteView):
                 QPolygonF([q + QPointF(dx, dy) for dx, dy in ((0, -7), (7, 0), (0, 7), (-7, 0))])
             )
             dot(q, 2.5, "#10464f")
+        if chest_label:
+            q, name = chest_label
+            p.save()
+            p.setFont(QFont("Microsoft YaHei UI", 9, 600))
+            width = p.fontMetrics().horizontalAdvance(name) + 16
+            rect = QRectF(q.x()-width/2, q.y()-46 if q.y() >= 48 else q.y()+22, width, 23)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor("#16304e"))
+            p.drawRoundedRect(rect, 6, 6)
+            pen("#ffffff")
+            p.drawText(rect, Qt.AlignCenter, name)
+            p.restore()
         if self.shape and not self.live_chest and not detours and self.overview is None:
             self.paint_controls(p, xy)
         if self.hover_knot and not self.drag:

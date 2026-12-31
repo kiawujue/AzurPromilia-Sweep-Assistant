@@ -67,6 +67,8 @@ class Spot:
 
     @property
     def area(self):
+        if self.kind == "日常BOSS":
+            return self.kind
         return "群居区" if self.members else "单点区域"
 
 
@@ -164,12 +166,26 @@ class Frame:
     walk_enabled: bool | None = None
     mount_floor: bool | None = None
     mount_feet: tuple[float, float, float] | None = None
+    mount_below: float = 0.
     tracking_feet: bool = False
     # Native HUD evidence is display-only, independent of route and capture state.
     markers: dict[int, tuple[int, int, int] | None] = field(default_factory=dict)
     inactive_groups: set[int] = field(default_factory=set)
     swimming: bool | None = None
     airpath: str = ""  # Reader capability / response to this worker's numeric query.
+    foot_sweep: bool = False
+    surface_nav: bool = False
+    support: tuple[str, float, float, float] | None = None
+    deep_water: tuple[str, float, float] | None = None
+    drop_clear: str = ""
+    mount_permission: str = ""
+    mount_request: str = ""
+    network_tip: bool = False
+    network_retry: tuple[int, int] | None = None
+    daily_known: bool = False
+    boss_counts: dict = field(default_factory=dict)  # object -> (remaining today, spawned)
+    boss_sample: float = -1
+    mixed_path: str = ""
 
     def refreshed_after(self, previous):
         """All slices must be newer than the action being checked."""
@@ -337,6 +353,7 @@ def spawn_groups():
             roaming=bool(obj),
             center=(x, None, z),
         )
+    result.update(daily_spots())
     return dict(sorted(result.items(), key=lambda it: (-len(it[1].sites), it[0])))
 
 
@@ -374,6 +391,9 @@ def located(s, f):
 
 def status_for(s, f):
     state = snapshot(s, f)
+    if (s.kind == "日常BOSS" and f and f.world == s.world and f.groups_ready and f.daily_known
+            and (not state or state[0] != s.group_id)):
+        return s.group_id, "0", "C"
     if not state:
         return None
     if state[0] != s.group_id:
@@ -480,10 +500,50 @@ class Boss:
         return hypot(self.x - other.x, self.z - other.z)
 
 
-BOSSES = {
+BOSS_MAP_PINS = {
     b.id: b
     for b in (Boss(**row) for row in json.loads((BASE / "maps/bosses.json").read_text("utf8")))
 }
+
+# Live heads cannot be used as teleport nodes or added to the static catalogue.
+DAILY_BOSSES = {}
+
+
+@dataclass(frozen=True)
+class DailyBoss(Boss):
+    object_id: int
+    group_id: int
+
+
+def daily_spots():
+    spots = {}
+    for world, heads in DAILY_BOSSES.items():
+        for boss in heads:
+            if not boss.pet:
+                continue
+            family = FORMS[boss.pet]["chain"][0]
+            line = ((world * 100_000_000 + boss.object_id) * 1_000_000 + boss.group_id) * 1_000_000 + family
+            spots[line] = Spot(world, boss.pet, boss.name, "日常BOSS", line, boss.x, boss.y, boss.z,
+                               object_id=boss.object_id, group_id=boss.group_id, capacity=1, exact=True,
+                               center=(boss.x, boss.y, boss.z))
+    return spots
+
+
+def daily_heads(world, data):
+    if data == "-":
+        return ()
+    result = {}
+    for row in data.split(";"):
+        ident, gid, pet, x, y, z = row.split(",")
+        ident, gid, pet = int(ident), int(gid), int(pet)
+        pos = tuple(map(float, (x, y, z)))
+        if not (0 < ident < 100_000_000 and 0 < gid < 1_000_000) or not all(abs(c) <= 10000 for c in pos):
+            raise ValueError("每日头目坐标无效")
+        if pet not in FORMS:
+            pet = 0
+        name = FORMS[pet]["name"] if pet else "未知气息·头目"
+        result[ident] = DailyBoss(world, -ident, name, *pos, pet, "", False, ident, gid)
+    return tuple(result[i] for i in sorted(result))
 
 
 # Border markers on the valley map lead to other worlds.
@@ -501,6 +561,10 @@ BOSS_LANDINGS = {
     1011002: (349.974, 212.290, 460.347),
     1011003: (1294.604, 174.789, 1384.756),
 }
+
+# The map can identify a teleport before its arrival point has been measured.
+# Automatic travel must never substitute the centre of the boss arena.
+BOSSES = {key: BOSS_MAP_PINS[key] for key in BOSS_LANDINGS}
 
 
 # Stable mounted positions observed after teleporting. Keep waypoints() and
@@ -574,12 +638,47 @@ def parse(text):
         raise ValueError("数据帧不完整")
     f = Frame(int(rows[0]), int(w), float(x), float(y), float(z), int(a), int(b), mode)
     members = []
+    heads = None
     for row in rows[2:-1]:
         tag, *v = row.split("\t")
         if tag == "PREVIEWERR" and v:
             f.preview_error = v[0]
+        elif tag == "BOSS_COUNTS" and len(v) == 2 and f.world in WORLDS:
+            try:
+                stamp = float(v[0])
+                counts = {}
+                for row in v[1].split(";"):
+                    obj, left, active = map(int, row.split(","))
+                    if obj <= 0 or obj in counts or not 0 <= left <= 5 or active not in (0, 1):
+                        raise ValueError
+                    counts[obj] = left, bool(active)
+                if isfinite(stamp) and stamp >= 0:
+                    f.boss_sample, f.boss_counts = stamp, counts
+            except ValueError:
+                pass
+        elif tag == "DAILY_HEADS" and len(v) == 1 and f.world in WORLDS:
+            try:
+                heads = daily_heads(f.world, v[0])
+            except ValueError:
+                pass
         elif tag == "AIRPATH" and len(v) == 1:
             f.airpath = v[0]
+        elif tag == "MIXEDPATH" and len(v) == 1:
+            f.mixed_path = v[0]
+        elif tag == "FOOT_SWEEP":
+            f.foot_sweep = v == ["1"]
+        elif tag == "SURFACE":
+            f.surface_nav = v == ["1"]
+        elif tag == "DROP_CLEAR" and len(v) == 1 and len(v[0]) == 32:
+            f.drop_clear = v[0]
+        elif tag == "DEEP_WATER" and len(v) == 3 and len(v[0]) == 32:
+            level, limit = map(float, v[1:])
+            if abs(level) <= 10000 and 0 < limit <= 6:
+                f.deep_water = v[0], level, limit
+        elif tag == "SUPPORT" and len(v) == 4:
+            point = tuple(map(float, v[1:]))
+            if len(v[0]) == 32 and all(abs(t) <= 10000 for t in point):
+                f.support = (v[0], *point)
         elif tag == "M":
             f.scene, f.selected, d = map(int, v)
             f.detail = bool(d)
@@ -607,6 +706,10 @@ def parse(text):
             f.boost_ready = ready == "1"
         elif tag == "CONTROL" and v in (["0"], ["1"]):
             f.mount_controls = v[0] == "1"
+        elif tag == "MOUNT_PERMISSION" and (len(v) == 1 or
+                len(v) == 2 and len(v[1]) == 32 and all(c in "0123456789abcdef" for c in v[1])):
+            f.mount_permission = v[0]
+            f.mount_request = v[1] if len(v) == 2 else ""
         elif tag == "WALK" and v in (["0"], ["1"]):
             f.walk_enabled = v[0] == "1"
         elif tag == "SWIM" and v in (["0"], ["1"]):
@@ -623,6 +726,13 @@ def parse(text):
             if (all(map(isfinite, (x,y,z))) and (x-f.x)**2 + (z-f.z)**2 <= 16
                     and -8 <= y-f.y <= 1):
                 f.mount_feet = x,y,z
+        elif tag == "MOUNT_BELOW" and len(v) == 1:
+            try:
+                below = float(v[0])
+            except ValueError:
+                continue
+            if 0 <= below <= 10:
+                f.mount_below = below
         elif tag == "RIDE" and len(v) in (2, 3):
             try:
                 speed, duration = map(float, v[:2])
@@ -681,6 +791,13 @@ def parse(text):
             f.rage[int(v[0])] = v[1] == "1"
         elif tag == "PAGE" and len(v) == 1:
             f.top_page = v[0]
+        elif tag == "NETTIP":
+            f.network_tip = True
+        elif tag == "NETRETRY" and len(v) == 2 and f.network_tip and f.mode == "map":
+            if all(a.isdecimal() and len(a) <= 6 for a in v):
+                x, y = map(int, v)
+                if 0 < x < f.width and 0 < y < f.height:
+                    f.network_retry = (x, y)
         elif tag == "CATCHACTIVE" and v == ["1"]:
             f.capture_active = True
         elif tag == "LOCALRARITY":
@@ -739,6 +856,17 @@ def parse(text):
         for v in (item.x, item.y, item.z)
     ) or not all(map(isfinite, f.forward or ())):
         raise ValueError("坐标无效")
+    # The live reader reports both capabilities in the same snapshot.
+    # An old or partial snapshot must never authorize an automatic flight.
+    if not f.foot_sweep or not f.airpath:
+        f.airpath = "UNAVAILABLE"
+    if heads is not None:
+        DAILY_BOSSES[f.world] = heads
+        f.daily_known = True
+        if f.groups_ready:
+            for boss in heads:
+                slot = (boss.object_id, boss.group_id, 0)
+                f.groups[boss.object_id] = (boss.group_id, "1", "L" if slot in f.foes.values() else "C")
     return f
 
 

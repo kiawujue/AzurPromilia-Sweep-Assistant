@@ -1,13 +1,10 @@
-"""Build editable task routes and the run log map from the same route libraries as the worker."""
+"""Automatic task routes and the run log map share the worker geometry."""
 
-import json
-from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import date
 from types import SimpleNamespace
 
 from PySide6.QtCore import QSignalBlocker, QTimer
-from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -19,9 +16,10 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+import boss_sweep
 import daily_chests
-import chest_routes
 import chests
+import eggs
 import route_preview
 import safe_route
 import sweep
@@ -47,50 +45,52 @@ class Leg:
 
 
 def ordinary(host, item, plan, world, *, mixed=False):
-    w, mode, pet, key = item
+    w, mode, pet, _ = item
+    ignored = host.book[w, mode][pet].ignored
     nodes = host.pools[w]
     frame = host.kibo.by_world.get(world)
     spots = [located(target(i, host.catalog), frame) for i in plan["sweep"]]
-    route = sweep.resolve(plan["drawing"], spots)
     ids = plan["transfers"] or [plan["origin"]]
     origins = {s.line: nodes[n] for s, n in zip(spots, ids) if n}
-    entry = host.book[w, mode][pet]
-    ignored = entry.ignored
     form = None if plan["family"] else pet
-    excluded = sweep.excluded_lines(entry.spots, form, ignored) if key is not None else set()
-    shape = None
-    tracks = {}
-    if plan["system"]:
-        shape = Shape(w, pet, mode, spots, origins)
-    elif plan["recorded"]:
-        data = tasks.library(w, mode, pet).records[key]["data"]
-        _, tracks, _ = sweep.decode_user(data, spots, excluded)
-    if shape and shape.error:
-        raise ValueError(shape.error)
-    detours = None
-    if plan["avoid_boss"]:
-        detours = safe_route.preview(route, origins, tracks, shape, include_boss=plan["include_boss"])
-    paths = sections(route, origins, tracks, shape, detours=detours)
-    automatic = key is None and (not shape or shape.automatic)
-    if not mixed and key is not None:
-        data = tasks.library(w, mode, pet).records[key]["data"]
-        if plan["recorded"]:
-            _, raw, transfers = sweep.decode_user(data, spots, excluded, raw=True)
-            shape = sweep.recording_shape(spots, raw, transfers, data)
-        else:
-            raw = {line: SimpleNamespace(points=pts) for line, pts in sections(route, origins, {}).items()}
-            shape = sweep.recording_shape(spots, raw, ids, {"schema": 3})
+    paths = sections(spots, origins, {})
     return [
         Leg(
-            Stop("奇波扫荡", s, s.line, form, plan["avoid_boss"]),
+            Stop("奇波扫荡", s, s.line, form, True, plan.get("include_boss", False)),
             origins.get(s.line),
             paths[s.line],
-            automatic=automatic and (not shape or not shape.changed(shape.edges[i])),
-            source=None if mixed else (item, shape),
+            automatic=True,
         )
-        for i, s in enumerate(spots)
+        for s in spots
         if not sweep.member_ids(s, form) <= ignored
     ]
+
+
+def boss_legs(host, world, types):
+    """One independent approach per visit, just like the quota-driven worker."""
+    frame = getattr(host, "frame", None)
+    nodes = transfer_nodes(world, getattr(frame, "nodes", None) if frame and frame.world == world else None)
+    legs = []
+    for boss in boss_sweep.selected(world, types):
+        data = boss_sweep.quota(boss, frame)
+        if data is not None and not data[0]:
+            continue
+        spot = boss_sweep.site(boss)
+        node = nodes[boss_sweep.departure(spot, nodes)]
+        # Keep the departure fixed. Other stops may be inserted on this
+        # approach, but a mixed-family optimisation must not ban its arena.
+        legs.append(Leg(Stop("BOSS 扫荡", spot, spot.line, boss, True, True), node, [node, spot]))
+    return legs
+
+
+def egg_legs(active, legs, nodes):
+    out, previous = [], None
+    for leg in legs:
+        point, node = leg.spot, nodes.get(leg.node)
+        out.append(Leg(Stop("奇波蛋扫荡", point, point.line, active[point.line], True),
+                       node, [node or previous, point], automatic=True))
+        previous = point
+    return out
 
 
 def chest_board(host, world):
@@ -101,7 +101,8 @@ def chest_board(host, world):
         active = page.by_world.get(world, {})
         claimed = getattr(page, "collected", {})
     history.update(claimed)
-    return daily_chests.Board(world, chests.remaining(active or {}, history), history)
+    return daily_chests.Board(world, chests.remaining(active or {}, history), history,
+                              avoid=host.boss_settings.avoid)
 
 
 def chest_legs(host, world, *, mixed=False, boards=None):
@@ -137,20 +138,15 @@ def special_legs(host, items, world, *, mixed=False):
         spots = [s for s in route if isinstance(s, Spot)]
         origins = {s.line: nodes[n] for s, n in zip(spots, plan["transfers"] or [plan["origin"]]) if n}
         mode = tasks.book.FAMILY if plan["family"] else tasks.book.NAME
-        shape = Shape(world, plan["pet"], mode, spots, origins) if plan["system"] else None
+        shape = None if mixed else Shape(world, plan["pet"], mode, spots, origins)
         tracks = {}
-        if plan["recorded"]:
-            data = tasks.library(world, mode, plan["pet"]).records[plan["recorded"]]["data"]
-            entry = host.book[world, mode][plan["pet"]]
-            excluded = sweep.excluded_lines(entry.spots, None if plan["family"] else plan["pet"], entry.ignored)
-            _, tracks, _ = sweep.decode_user(data, spots, excluded)
         detours = (
             safe_route.preview(route, origins, tracks, shape, include_boss=plan["include_boss"])
-            if plan["avoid_boss"]
+            if not mixed and plan["avoid_boss"]
             else None
         )
-        paths = sections(route, origins, tracks, shape, detours=detours)
-        dest = Stop("特殊奇波捕捉", station, station.object_id, None, plan["avoid_boss"])
+        paths = sections(spots if mixed else route, origins, tracks, shape, detours=detours)
+        dest = Stop("特殊奇波捕捉", station, station.object_id, None, True, plan.get("include_boss", False))
         # The worker may still need the bends of a skipped approach. Draw
         # them without recreating a clickable stop for the ignored point.
         pending = []
@@ -160,7 +156,7 @@ def special_legs(host, items, world, *, mixed=False):
             pending.extend(paths[s.line][1:] if pending else paths[s.line])
             if i != index and s.line in plan.get("ignored_stops", ()):
                 continue
-            stop = dest if i == index else Stop(dest.kind, s, s.object_id, None, dest.avoid)
+            stop = dest if i == index else Stop(dest.kind, s, s.object_id, None, dest.avoid, dest.include_boss)
             # Retain any required waypoints across a skipped station.
             automatic = bool(shape and shape.automatic and not shape.changed(shape.edges[i])
                              and len(pending) == len(paths[s.line]))
@@ -175,7 +171,16 @@ def schedule(host, items, world, *, mixed=False, boards=None):
     for item in items:
         w, mode, _, config = item
         try:
-            if mode == tasks.CHESTS:
+            if mode == tasks.BOSS:
+                legs = boss_legs(host, world, config)
+            elif mode == tasks.EGGS:
+                items_by_id = eggs.cached(world)
+                if items_by_id is None:
+                    notes.append("等待奇波蛋点位")
+                    continue
+                active = eggs.selected(items_by_id, config)
+                legs = egg_legs(active, *eggs.route(world, active))
+            elif mode == tasks.CHESTS:
                 legs = chest_legs(host, world, mixed=mixed, boards=boards)
             elif mode == tasks.SPECIAL:
                 legs = special_legs(host, items, world, mixed=mixed)
@@ -191,12 +196,12 @@ def schedule(host, items, world, *, mixed=False, boards=None):
                         p = Spot(world, 0, n.name, "扫图", n.id, n.x, n.y, n.z)
                         legs.append(Leg(Stop("一键扫图", p, n.id, None, False), n, [n, p]))
             elif w == world and not tasks.all_ignored(host, item):
-                legs = ordinary(host, item, tasks.resolve_task(host, item, mixed=mixed), world, mixed=mixed)
+                legs = ordinary(host, item, tasks.resolve_task(host, item, mixed=mixed, items=items), world, mixed=mixed)
             else:
                 continue
             if legs:
                 groups.append(legs)
-        except (ValueError, KeyError, OSError, IndexError, TypeError) as exc:
+        except (ValueError, KeyError, OSError, IndexError, TypeError, RuntimeError) as exc:
             notes.append(str(exc))
     return groups, notes
 
@@ -207,29 +212,23 @@ def render(chart, groups, radius, edits=None, pins=None, nodes=None, *, single=F
     from route_view import display_legs
 
     chart.overview = []
+    chart.native_paths = {}
     chart.leg_parts = []
     chart.is_mixed = bool(radius)
+    chart.mixed_keys = set()
     chart.landing_paths = {}
     chart.route, chart.transfers, chart.nodes = [], {}, dict(nodes or transfer_nodes(chart.world))
     chart.selected = chart.node = None
     chart.tracks, chart.detours, chart.shape = {}, {}, None
     chart.ignored, chart.inactive, chart.dim_paths, chart.chest_numbers = set(), set(), [], {}
     labels = {}
-    links = list(task_paths.layout(groups, radius, pins, single=single, nodes=nodes, edits=edits))
+    links = list(task_paths.layout(groups, radius, single=single, nodes=nodes))
     chart.links = links
     chart.air_legs = {i for i, link in enumerate(links) if link.generated}
-    chart.originals = {}
-    if not radius:
-        sources = {id(leg.stop): (i, leg.source) for i, group in enumerate(groups) for leg in group}
-        for i, link in enumerate(links, 1):
-            if id(link.stop) in sources:
-                chart.originals[i] = sources[id(link.stop)]
     if links:
-        chart.shape = task_paths.shape_for(chart.world, links, edits or {}, nodes, single=single)
+        chart.shape = task_paths.shape_for(chart.world, links, {}, nodes, single=single)
         if radius:
-            owners = {id(leg.stop): i for i, group in enumerate(groups) for leg in group}
-            chart.shape.mix_owners = {i: owners[id(link.stop)] for i, link in enumerate(links, 1)}
-            chart.shape.mixed_stations = {i for i, link in enumerate(links, 1) if link.mixed}
+            chart.shape.mix_points = {i: link.stop.point for i, link in enumerate(links, 1)}
         mixed = chart.shape.mixed_knots()
         for i, (link, edge) in enumerate(zip(links, chart.shape.edges), 1):
             chart.route.append(replace(link.stop.point, line=i))
@@ -241,10 +240,15 @@ def render(chart, groups, radius, edits=None, pins=None, nodes=None, *, single=F
             original = None if chart.shape.changed(edge) else link.points
             parts = list(display_legs(edge, bool(node), original))
             chart.leg_parts.append(parts)
+            if edge.knots[-1] in mixed:
+                chart.mixed_keys.add(f"s{i-1}")
             for points, transfer in parts:
                 chart.overview.append((points, transfer, edge.knots[-1] in mixed))
 
     def icon(p):
+        if p.kind.startswith("Egg"):
+            from egg_page import egg_icon
+            return egg_icon(p.kind)
         if p.pet:
             return portrait(p.pet)
         return transfer_icon(False) if p.kind == "扫图" else chest_icon(p.kind)
@@ -259,109 +263,6 @@ def render(chart, groups, radius, edits=None, pins=None, nodes=None, *, single=F
     return sum(link.key.split(":")[1] != task_paths.tag(link.stop) for link in links)
 
 
-def bind_originals(chart, shape):
-    """Edit the real control points, never the sampled detours shown in preview."""
-    native = {}
-    for i, (owner, source) in chart.originals.items():
-        shape.route_owners[i] = owner
-        if not source or not source[1]:
-            continue
-        item, template = source
-        if owner not in native:
-            native[owner] = item, template, deepcopy(template.edges)
-        edges = native[owner][2]
-        line = chart.links[i - 1].stop.ident
-        original = next((e for e in edges if e.knots[-1].line == line), None)
-        if original is None:
-            continue
-        edge = shape.edges[i - 1]
-        # Remap only after all original IDs have been resolved.
-        edge.knots = original.knots
-        edge.transfer = original.transfer
-        edge.rebuild()
-    for i, edge in enumerate(shape.edges, 1):
-        edge.knots[-1].line = i
-    shape.saved_geometry = shape.geometry()
-    shape.refresh_pads()
-    chart.original_edges = deepcopy(shape.edges)
-
-
-def save_originals(host, chart, shape):
-    """Translate overview line numbers back to each source's stable station IDs."""
-    shape.apply_lines()
-    shape.validate()
-    groups = {}
-    for i, (owner, source) in chart.originals.items():
-        groups.setdefault(owner, []).append(i)
-    changes = []
-
-    def signature(e):
-        return e.transfer, e.knots[0].line, [k.geometry() for k in e.knots]
-
-    for indices in groups.values():
-        if all(signature(shape.edges[i - 1]) == signature(chart.original_edges[i - 1]) for i in indices):
-            continue
-        source = chart.originals[indices[0]][1]
-        if not source or not source[1]:
-            raise ValueError("该任务没有可写入的原路径，请撤销这部分修改")
-        item, template = source
-        local = template.draft()
-        ids = {i: chart.links[i - 1].stop.ident for i in indices}
-        incoming = deepcopy([shape.edges[i - 1] for i in indices])
-        lookup = {e.knots[-1].line: e for e in local.edges}
-        rewired = False
-        for i, edge in zip(indices, incoming):
-            original = lookup[ids[i]]
-            before = chart.original_edges[i - 1]
-            rewired |= (
-                edge.transfer != before.transfer
-                or edge.knots[0].line != before.knots[0].line
-                or (edge.transfer and edge.knots[0].geometry()[:3] != before.knots[0].geometry()[:3])
-            )
-            original.knots, original.transfer = edge.knots, edge.transfer
-            original.rebuild()
-        for k in {k for e in incoming for k in e.knots if k.line is not None}:
-            k.line = ids[k.line]
-        local.validate()
-        if item is None:
-            if rewired or any(local.original_position(e.knots[-1]) for e in local.edges):
-                raise ValueError("宝箱原路线只支持调整途中顶点，请保留原点位和起点")
-            changes.append(("chest", local, None, None))
-            continue
-        world, mode, pet, key = item
-        lib = tasks.library(world, mode, pet)
-        if (
-            rewired
-            or (key and not isinstance(lib.records[key]["data"], dict))
-            or (key and lib.records[key]["data"].get("schema") not in (2, 3))
-        ):
-            if len(ids) != len(local.edges):
-                raise ValueError("原路径含隐藏站点，无法改变站点顺序")
-            data = task_paths.catalogue_document(local, pads=shape.pads)
-            changes.append(("record", item, lib, data))
-        elif key:
-            changes.append(("record", item, lib, dict(lib.records[key]["data"], edits=local.edits())))
-        else:
-            local.edits()
-            changes.append(("system", local, None, None))
-    for kind, destination, lib, data in changes:
-        if kind == "system":
-            destination.save()
-        elif kind == "chest":
-            chest_routes.save_geometry(destination)
-        else:
-            key = destination[3]
-            if key:
-                lib.commit({**lib.records, key: dict(lib.records[key], data=data)}, lib.selected)
-            else:
-                # Default route files hold geometry only. A changed traversal
-                # uses the same portable user-route format as the catalogue.
-                lib.save(lib.default_name(), data)
-                host.tasks.items[host.tasks.items.index(destination)] = [*destination[:3], lib.selected]
-    host.shapes.clear()
-    host.tasks.dirty()
-
-
 class Overview(QFrame):
     """A single map moves between task editing and the log without losing its viewport."""
 
@@ -372,6 +273,7 @@ class Overview(QFrame):
         self.owner = self.page = 0
         self.feed = None
         self.chest_version = None
+        self.egg_feed = self.egg_version = None
         self.context = None
         self.setObjectName("card")
         self.hide()
@@ -389,64 +291,23 @@ class Overview(QFrame):
         self.tabs.idClicked.connect(self.choose)
         self.tabs.button(100).setChecked(True)
         self.game_cache = {}
+        self.game_charts = {}
         self.preview_check = QCheckBox("游戏内显示路径")
         bar.addWidget(self.preview_check)
-        self.terrain_check = QCheckBox("自动避障")
-        bar.addWidget(self.terrain_check)
-        self.regenerate_button = QPushButton("重新生成")
-        self.regenerate_button.clicked.connect(lambda: host.regenerate_path())
-        bar.addWidget(self.regenerate_button)
-        self.generate_button = QPushButton("生成绕行")
-        self.generate_button.clicked.connect(lambda: host.generate_detour(schedule=True))
-        self.generate_button.hide()
-        bar.addWidget(self.generate_button)
         bar.addStretch()
-        self.profile = QPushButton("放大高度")
-        self.profile.clicked.connect(self.change_view)
-        bar.addWidget(self.profile)
-        self.pen = QPushButton("编辑路径")
-        self.pen.clicked.connect(self.begin_edit)
         self.expand = QPushButton("放大")
         bar.addWidget(self.expand)
         self.mixing = QFrame()
         self.mix_tools = QHBoxLayout(self.mixing)
         self.mix_tools.setContentsMargins(0, 0, 0, 0)
         self.mix_tools.addStretch()
-        self.mix_tools.addWidget(self.pen)
         layout.addWidget(self.mixing)
         self.mixing.hide()
         self.chart = Chart()
         self.chart.labels = {}
         self.chart.picked.connect(self.select)
-        self.chart.edited.connect(self.changed)
         self.expand.clicked.connect(self.chart.enlarge)
-        layout.addWidget(self.chart.combined(), 1)
-        self.controls = QFrame()
-        tools = QHBoxLayout(self.controls)
-        tools.setContentsMargins(0, 0, 0, 0)
-        tools.setSpacing(4)
-        self.commands = {}
-        for text, action in [
-            ("顶点编辑", "mode"),
-            ("线编辑", "wire"),
-            ("撤销", "undo"),
-            ("删点", "delete"),
-            ("重置", "reset"),
-            ("取消", "cancel"),
-            ("保存路径", "save"),
-        ]:
-            b = QPushButton(text)
-            if action in ("mode", "wire"):
-                b.setCheckable(True)
-                b.setStyleSheet(
-                    "QPushButton {padding:6px 5px} QPushButton:checked {background:#1666c5;color:white}"
-                )
-            b.clicked.connect(lambda checked=False, cmd=action: self.command(cmd))
-            tools.addWidget(b)
-            self.commands[action] = b
-        self.commands["save"].setShortcut(QKeySequence.Save)
-        self.controls.hide()
-        layout.addWidget(self.controls)
+        layout.addWidget(self.chart, 1)
         self.status = QLabel()
         self.status.setObjectName("hint")
         self.status.setWordWrap(True)
@@ -465,163 +326,7 @@ class Overview(QFrame):
         self.delay.setInterval(150)
         self.delay.timeout.connect(self.refresh)
 
-    def change_view(self):
-        self.chart.set_profile(not self.chart.profile)
-        self.profile.setText("上下联动" if self.chart.profile else "放大高度")
-        self.changed()
-
-    def begin_edit(self):
-        t = self.host.tasks
-        if self.page != 2 or not t or t.active or self.chart.editing:
-            return
-        t.edit_task()
-        self.original_edit = not t.mixed.isChecked()
-        self.delay.stop()
-        self.refresh()
-        if not self.chart.shape:
-            self.status.setText("请先添加任务，或切换到有路线的地图")
-            return
-        self.chart.shape = self.chart.shape.draft()
-        self.chart.nodes = self.host.pools[self.chart.world]
-        if self.original_edit:
-            bind_originals(self.chart, self.chart.shape)
-        self.commands["save"].setText("保存原路径" if self.original_edit else "保存路径")
-        self.chart.overview = None
-        self.chart.editing = True
-        self.chart.set_profile(self.chart.profile)
-        self.controls.show()
-        self.terrain_check.show()
-        self.generate_button.show()
-        self.mixing.hide()
-        t.sidebar.setEnabled(False)
-        for b in self.tabs.buttons():
-            b.setEnabled(False)
-        self.chart.setFocus()
-        self.changed()
-
-    def changed(self):
-        if self.chart.editing:
-            self.game_cache.clear()
-            self.host.queue_preview()
-            shape = self.chart.shape
-            self.chart.sync_visit_order()
-            active = shape.active
-            if (not active or not active.line or shape.drawing or not self.chart.selected
-                    or self.chart.selected.line != active.line):
-                self.chart.selected = None
-            self.update_ignore_button()
-            self.commands["undo"].setEnabled(bool(shape.history))
-            self.commands["delete"].setEnabled(
-                any(k.vertex for k in shape.selection)
-            )
-            for name in ("mode", "wire"):
-                self.commands[name].setVisible(not self.chart.profile)
-                self.commands[name].setChecked(shape.drawing == (name == "wire"))
-            self.commands["save"].setEnabled(shape.modified() or bool(shape.vertices))
-            self.status.setText(
-                "上下拖动或双击输入高度 · Ctrl+Z 撤销"
-                if self.chart.profile
-                else (
-                    shape.notice
-                    or (
-                        "单线模式 · 先删线再连接两端"
-                        if shape.single
-                        else "点线删除 · 依次点击两个端点连线 · 点空白取消"
-                    )
-                )
-                if shape.drawing
-                else "单击加点 · 拖空白框选 · 退格键删点 · Ctrl+Z 撤销"
-            )
-            if self.selected_kibo():
-                self.status.setText(self.chart.selected.title)
-            note, checking = self.host.terrain.observe(
-                self.chart, self.host.frame, self.terrain_check.isChecked()
-            )
-            if note:
-                self.status.setText(note)
-            if checking:
-                self.commands["save"].setEnabled(False)
-            self.generate_button.setEnabled(not checking)
-        self.chart.redraw()
-
-    def command(self, action):
-        if not self.chart.editing:
-            return
-        shape = self.chart.shape
-        if action in ("mode", "wire"):
-            shape.drawing = action == "wire"
-            self.chart.set_profile(False)
-            shape.clear_pick()
-            self.changed()
-            return
-        if action in ("undo", "delete", "reset"):
-            getattr(shape, action)()
-            self.changed()
-            return
-        t = self.host.tasks
-        if action == "save" and self.host.terrain.busy(self.chart, self.host.frame):
-            self.status.setText("正在检查地形，请在自动修正完成后保存。")
-            return
-        if action == "save" and self.original_edit:
-            try:
-                save_originals(self.host, self.chart, shape)
-                if t.name.text().strip() and not t.save():
-                    self.status.setText(t.status.text())
-                    return
-            except (ValueError, OSError, KeyError) as exc:
-                self.chart.redraw()
-                self.status.setText(str(exc))
-                return
-        elif action == "save":
-            try:
-                updated = task_paths.save_links(self.chart.links, shape, t.path_edits)
-            except ValueError as exc:
-                self.chart.redraw()
-                self.status.setText(str(exc))
-                return
-            previous, t.path_edits = t.path_edits, updated
-            old_pins = t.pins
-            owners = set(map(task_paths.base_key, task_paths.related(updated, updated, backwards=True)))
-            t.pins = {k: v for k, v in t.pins.items() if k in owners}
-            if not t.name.text().strip():
-                t.dirty()
-                t.status.setText("路径已加入草稿，请填写名称并保存任务")
-            elif not t.save():
-                t.path_edits = previous
-                t.pins = old_pins
-                self.status.setText(t.status.text())
-                return
-        if action == "save" and (warning := self.host.terrain.saved(self.chart)):
-            t.status.setText(warning)
-        self.host.terrain.close()
-        self.chart.editing = False
-        self.chart.set_profile(self.chart.profile)
-        self.controls.hide()
-        self.generate_button.hide()
-        self.terrain_check.show()
-        self.mixing.show()
-        t.sidebar.setEnabled(True)
-        for b in self.tabs.buttons():
-            b.setEnabled(True)
-        self.refresh()
-
     def can_leave(self):
-        if not self.chart.editing:
-            return True
-        if self.chart.shape.modified():
-            choice = QMessageBox.question(
-                dialog_parent(self),
-                "路径尚未保存",
-                "保存原路径修改吗？" if self.original_edit else "保存当前混合路径及任务修改吗？",
-                QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel,
-                QMessageBox.Cancel,
-            )
-            if choice == QMessageBox.Cancel:
-                return False
-            if choice == QMessageBox.Save:
-                self.command("save")
-                return not self.chart.editing
-        self.command("cancel")
         return True
 
     def can_ignore(self):
@@ -629,8 +334,7 @@ class Overview(QFrame):
         return (
             self.page == self.owner == 2 and t is not None
             and t.sidebar.currentWidget() is t.panel and t.pages.currentWidget() is t.main
-            and not (t.active or host.worker or host.chart.editing)
-            and host.draft is None
+            and not (t.active or host.worker or getattr(host, "run_owner", None) is not None)
         )
 
     def selected_kibo(self):
@@ -687,9 +391,6 @@ class Overview(QFrame):
         box.deleteLater()
         if not accepted or not self.can_ignore():
             return
-        editing = self.chart.editing
-        if editing and not self.can_leave():
-            return
         try:
             host.update_ignored(scope, [point], True)
         except (OSError, RuntimeError, ValueError) as exc:
@@ -698,8 +399,6 @@ class Overview(QFrame):
         self.delay.stop()
         self.clear_selection()
         self.refresh()
-        if editing and self.chart.shape:
-            self.begin_edit()
         self.status.setText(f"已忽略 {title} · 可在奇波扫荡的「{name}」中恢复")
 
     def select(self, i):
@@ -707,17 +406,14 @@ class Overview(QFrame):
             spot = self.chart.spots[i]
             self.chart.selected = spot
             self.update_ignore_button()
-            if not self.chart.editing:
-                self.chart.center_on(spot)
-            if spot.line < 0 and spot.line in self.chart.chest_numbers:
+            self.chart.center_on(spot)
+            if spot.line < 0 and spot.kind in chests.TARGET_KINDS:
                 status = "已领取" if spot.line in self.chart.ignored else "未刷新"
-                self.status.setText(f"宝箱 {self.chart.chest_numbers[spot.line]} · {status}")
+                self.status.setText(f"{spot.name} · {status}")
                 self.chart.redraw()
                 return
             stop = self.chart.labels.get(spot.line)
             label = f"第 {self.chart.visit_numbers[i]} 站 · {stop.kind if stop else '扫荡'} · {spot.title if spot.pet else spot.name}"
-            if self.chart.editing and self.chart.shape.drawing and self.chart.shape.pending:
-                label = f"{spot.title} · {self.chart.shape.notice}"
             self.status.setText(label)
             self.chart.redraw()
 
@@ -733,11 +429,12 @@ class Overview(QFrame):
 
     def attach(self, page):
         self.page = page
+        running = getattr(self.host, "run_owner", None)
+        if running is not None:
+            self.owner = running
         self.update_ignore_button()
         self.game_cache.clear()
-        self.regenerate_button.setVisible(page == 2 and not self.chart.editing)
         self.preview_check.setVisible(page == 2)
-        self.terrain_check.setVisible(page == 2)
         host = self.host
         if page == 2:
             self.owner = 2
@@ -751,7 +448,7 @@ class Overview(QFrame):
                 t.mixed.clicked.connect(t.edit_task)
                 t.radius.valueChanged.connect(lambda: t.edit_task() if not t.loading else None)
             self.mixing.setEnabled(not t.active)
-        self.mixing.setVisible(page == 2 and not self.chart.editing)
+        self.mixing.setVisible(page == 2)
         visible = page == 2 or (page == LOG_PAGE and self.enabled)
         button = host.run_log.map_toggle
         with QSignalBlocker(button):
@@ -768,6 +465,8 @@ class Overview(QFrame):
         self.show()
         if self.context is None:
             world = host.world
+            if self.owner == 8 and host.boss_page:
+                world = host.boss_page.world
             if self.owner == 2 and host.tasks:
                 world = next((t[0] for t in host.tasks.items if t[0] in WORLDS), world)
             self.chart.set_world(world)
@@ -776,21 +475,24 @@ class Overview(QFrame):
         self.refresh()
 
     def close_feed(self):
+        if self.egg_feed:
+            self.egg_feed.__exit__(None, None, None)
+            self.egg_feed = None
+        self.close_chest_feed()
+
+    def close_chest_feed(self):
         if self.feed:
             self.feed.__exit__(None, None, None)
             self.feed = None
 
     def game_preview(self, world):
         if world not in self.game_cache:
-            if self.chart.editing and self.chart.world == world:
-                chart = self.chart
-            else:
-                host, t = self.host, self.host.tasks
-                radius = t.radius.value() if t.mixed.isChecked() else None
-                groups, _ = schedule(host, t.items, world, mixed=bool(radius))
-                chart = SimpleNamespace(world=world, redraw=lambda: None)
-                edits, pins = tasks.active_paths(host, t.items, t.path_edits, t.pins) if radius else (None, None)
-                render(chart, groups, radius, edits, pins, host.pools[world], single=bool(radius))
+            host, t = self.host, self.host.tasks
+            radius = t.radius.value() if t.mixed.isChecked() else None
+            groups, _ = schedule(host, t.items, world, mixed=bool(radius))
+            chart = SimpleNamespace(world=world, redraw=lambda: None)
+            render(chart, groups, radius, nodes=host.pools[world], single=bool(radius))
+            self.game_charts[world] = chart
             self.game_cache[world] = route_preview.schedule_geometry(chart)
         return self.game_cache[world]
 
@@ -807,9 +509,17 @@ class Overview(QFrame):
         if self.chart.expanded:
             self.chart.expanded.hero = self.chart.hero
             self.chart.expanded.update()
+        if getattr(self.host, "run_owner", None) not in (None, 2):
+            return
         if self.owner != 2 or not self.host.tasks:
             return
         items = self.host.tasks.items
+        types = next((i[3] for i in items if i[1] == tasks.BOSS), ())
+        if types and frame and frame.world in WORLDS:
+            key = frame.world, tuple((b, boss_sweep.quota(b, frame)) for b in boss_sweep.selected(frame.world, types))
+            if key != getattr(self, "boss_key", None):
+                self.boss_key = key
+                self.queue()
         if any(item[1] == tasks.CHESTS for item in items):
             if self.page == 2 and not self.host.tasks.active and frame and frame.mode == "play":
                 try:
@@ -817,7 +527,7 @@ class Overview(QFrame):
                         self.feed = chests.ChestFeed().__enter__()
                     self.feed.sample(frame)
                 except (OSError, RuntimeError, ValueError):
-                    self.close_feed()
+                    self.close_chest_feed()
             try:
                 version = (DATA / "chest-overview.json").stat().st_mtime_ns
                 if version != self.chest_version:
@@ -826,7 +536,30 @@ class Overview(QFrame):
             except OSError:
                 pass
         else:
-            self.close_feed()
+            self.close_chest_feed()
+        need_eggs = any(item[1] == tasks.EGGS for item in items)
+        preview_eggs = (need_eggs and self.page == 2 and not self.host.tasks.active
+                       and frame and frame.mode == "play" and frame.world in WORLDS)
+        if preview_eggs:
+            try:
+                if not self.egg_feed:
+                    self.egg_feed = eggs.EggFeed().__enter__()
+                self.egg_feed.sample(frame)
+            except (OSError, RuntimeError, ValueError):
+                if self.egg_feed:
+                    self.egg_feed.__exit__(None, None, None)
+                    self.egg_feed = None
+        elif self.egg_feed:
+            self.egg_feed.__exit__(None, None, None)
+            self.egg_feed = None
+        if need_eggs:
+            try:
+                version = eggs.OVERVIEW.stat().st_mtime_ns
+                if version != self.egg_version:
+                    self.egg_version = version
+                    self.queue()
+            except OSError:
+                pass
         if frame and (frame.world == self.chart.world or self.preview_check.isChecked()) and any(item[1] == tasks.SPECIAL for item in items):
             key = (frame.world, frame.markers.copy(), frame.rarities.copy())
             if key != getattr(self, "rare_key", None):
@@ -834,13 +567,19 @@ class Overview(QFrame):
                 self.queue()
 
     def refresh(self):
-        if self.chart.editing or self.isHidden() or self.page not in (2, LOG_PAGE):
+        if self.isHidden() or self.page not in (2, LOG_PAGE):
             return
         host, chart = self.host, self.chart
         # Multiple task families share this map, so no single family is exempt.
         chart.avoid_boss = host.boss_settings.avoid
         chart.include_boss = False
         world = chart.world
+        boss_types = ()
+        if self.owner == 8 and host.boss_page:
+            boss_types = host.boss_page.types()
+        if self.owner == 2 and host.tasks:
+            boss_types = next((i[3] for i in host.tasks.items if i[1] == tasks.BOSS), ())
+        chart.boss_filter = None
         chart.hero = host.frame if host.frame and host.frame.world == world else None
         context = (
             self.owner,
@@ -858,15 +597,19 @@ class Overview(QFrame):
             groups, notes = schedule(host, host.tasks.items, world, mixed=host.tasks.mixed.isChecked(), boards=boards)
             if host.tasks.mixed.isChecked():
                 radius = host.tasks.radius.value()
+        elif self.owner == 8 and boss_types:
+            groups, notes = schedule(host, [[0, tasks.BOSS, 0, boss_types]], world)
         elif self.owner == 4:
             groups, notes = schedule(host, [[0, tasks.CHESTS, 0, None]], world, boards=boards)
+        elif self.owner == 9 and host.egg_page:
+            groups = [host.egg_page.overview_legs(world)]
         elif self.owner == 0 and host.chart.world == world:
             c = host.chart
             paths = sections(c.route, c.transfers, c.tracks, c.shape, detours=c.detours)
             groups = [
                 [
                     Leg(
-                        Stop("奇波扫荡", s, s.line, None, c.avoid_boss),
+                        Stop("奇波扫荡", s, s.line, None, True, c.include_boss),
                         c.transfers.get(s.line),
                         paths.get(s.line, []),
                     )
@@ -877,25 +620,17 @@ class Overview(QFrame):
         else:
             groups = []
         try:
-            t = host.tasks
-            edits, pins = tasks.active_paths(host, t.items, t.path_edits, t.pins) if radius else (None, None)
             count = render(
                 chart,
                 groups,
                 radius,
-                edits,
-                pins,
-                host.pools[world] if radius or self.page == 2 else None,
+                nodes=host.pools[world] if radius or self.page == 2 else None,
                 single=bool(radius),
             )
             for board in boards:
                 board.display(chart, (), overlay=True)
                 if all(stop.kind == "野生宝箱" for stop in chart.labels.values()):
-                    numbers = board.live_numbers()
-                    chart.chest_numbers.update({line:numbers[stop.ident] for line,stop in chart.labels.items()})
-                if radius:
-                    chart.dim_paths.extend(e.points for e in board.shape.edges
-                                           if e.knots[-1].line in board.used_global)
+                    chart.chest_numbers.update({line:chart.visit_numbers[line-1] for line in chart.labels})
                 chart.redraw()
         except (ValueError, KeyError, TypeError, IndexError, OverflowError, OSError) as exc:
             notes.append(str(exc))
@@ -911,15 +646,20 @@ class Overview(QFrame):
         if self.owner == 2:
             self.game_cache.pop(world, None)
             if self.preview_check.isChecked():
+                self.game_charts[world] = chart
                 self.game_cache[world] = route_preview.schedule_geometry(chart)
                 host.queue_preview()
         if self.page == 2:
             self.mixing.setEnabled(not host.tasks.active)
-            self.pen.setEnabled(bool(chart.shape))
-            self.pen.setToolTip(
-                "编辑当前任务的路线，自动开启混合扫荡" if chart.shape else "请先添加任务或切换地图"
-            )
-        text = f"{len(chart.spots)} 处 · 虚线为传送后路线" if chart.spots else "当前地图暂无任务点位"
+        text = f"{len(chart.spots)} 处 · 蓝虚线飞行 · 绿虚线步行" if chart.spots else "当前地图暂无任务点位"
+        if boss_types:
+            boss_ids = {b.id for b in boss_sweep.selected(world, boss_types)}
+            if self.owner == 8 or all(stop.kind == "BOSS 扫荡" for stop in chart.labels.values()):
+                chart.boss_filter = boss_ids
+                chart.avoid_boss = False
+                chart.redraw()
+            count_boss = sum(stop.kind == "BOSS 扫荡" for stop in chart.labels.values())
+            text += f" · BOSS {count_boss} 处（按剩余次数循环）"
         if self.selected_kibo():
             i = chart.spots.index(chart.selected)
             text = f"第 {chart.visit_numbers[i]} 站 · {chart.selected.title}"
@@ -928,7 +668,7 @@ class Overview(QFrame):
         ):
             text += " · 选中奇波点位后可忽略"
         if radius:
-            text += f" · {radius} 米内混合连接 {count} 处（粉色）"
+            text += f" · {radius} 米内混合连接 {count} 处（紫色虚线）"
         if notes:
             text += " · " + notes[0]
         self.status.setText(text)

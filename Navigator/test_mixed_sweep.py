@@ -386,13 +386,30 @@ class WiringTests(TestCase):
         self.assertFalse(links[-1].mixed)
         self.assertTrue(links[-1].planned)
 
-    def test_mixed_color_follows_connected_run_in_edit_and_game_preview(self):
+    def test_mix_uses_family_and_pickup_category(self):
+        from mixed_sweep import mixed_leg
+        from eggs import Egg
+        first = self.a.point
+        other = replace(first, pet=-700)
+        with patch.dict(model.FORMS, {first.pet: {"chain":[first.pet,-700]}, -700: {"chain":[first.pet,-700]}}):
+            self.assertFalse(mixed_leg(first, other))
+        chest = chests.Chest(first.world, 7, "ChestSilver", 0,0,0).point
+        egg = Egg(first.world, 8, "EggPlain", 1,0,1).point
+        self.assertFalse(mixed_leg(self.pad, first))
+        self.assertFalse(mixed_leg(chest, replace(chest,kind="ChestEnemies")))
+        self.assertFalse(mixed_leg(egg, replace(egg,kind="EggSpecial")))
+        self.assertTrue(mixed_leg(chest, egg))
+        self.assertTrue(mixed_leg(egg, first))
+        self.assertFalse(mixed_leg(egg, replace(first,world=first.world+1)))
+
+    def test_mixed_color_only_at_type_boundary_in_edit_and_game_preview(self):
         from route_overview import Leg, render
         from route_preview import schedule_geometry
         from route_view import RouteView
         from PySide6.QtCore import QPointF
 
         extra, separate = stop(3, 60, 4), stop(4, 0, 160)
+        extra.point = replace(extra.point, pet=-9001)
         groups = [
             [Leg(self.a, self.pad, [self.pad, self.a.point], automatic=True),
              Leg(self.b, None, [self.a.point, XYZ(125, 14, 12), self.b.point], automatic=True),
@@ -402,14 +419,21 @@ class WiringTests(TestCase):
         chart = Mock(world=100, editing=False)
         render(chart, groups, 10, nodes={self.pad.id: self.pad}, single=True)
         shape = chart.shape
-        self.assertEqual([mixed for _, _, mixed in chart.overview], [True, True, True, False])
+        self.assertEqual([mixed for _, _, mixed in chart.overview], [False, True, False, False])
         self.assertFalse(chart.links[2].mixed)
         preview, _ = schedule_geometry(chart)
-        self.assertEqual([s for s in preview.splitlines() if s.startswith("L ")], ["L 3", "L 2", "L 2", "L 1"])
+        self.assertEqual([s for s in preview.splitlines() if s.startswith('L ')], ['L 1', 'L 2', 'L 0', 'L 1'])
+        self.assertNotIn("待复查",preview)
+        self.assertIn("\nP ",preview)
+        with patch("route_preview.terrain_routes.verified",return_value=True):
+            preview, _ = schedule_geometry(chart)
+        self.assertEqual([s for s in preview.splitlines() if s.startswith("L ")], ["L 1", "L 2", "L 0", "L 1"])
         chart.editing = True
         chart.paint_leg = Mock()
         RouteView.paint_curves(chart, Mock(), lambda p: QPointF(p.x, p.z))
-        self.assertTrue(all(call.kwargs.get("mixed") for call in chart.paint_leg.call_args_list[:-1]))
+        self.assertEqual(chart.mixed_keys, {"s1"})
+        self.assertEqual(sum(bool(c.kwargs.get("mixed")) for c in chart.paint_leg.call_args_list),
+                         len(shape.edges[1].samples))
         self.assertFalse(chart.paint_leg.call_args_list[-1].kwargs.get("mixed"))
         edge = shape.edges[2]
         shape.cut(edge, 0)
@@ -417,7 +441,7 @@ class WiringTests(TestCase):
         shape.connect(edge.knots[1])
         preview, _ = schedule_geometry(chart)
         self.assertIn("L 1", preview)
-        self.assertNotIn("L 0", preview)
+        self.assertIn("L 0", preview)
         self.assertNotIn(shape.edges[-1].knots[-1], shape.mixed_knots())
         render(chart, groups, None, nodes={self.pad.id: self.pad})
         self.assertFalse(chart.shape.mixed_knots())
@@ -564,7 +588,7 @@ class MixedTests(TestCase):
         with patch.object(tracker, "Travel", return_value=Mock(d=driver, zones=())) as travel:
             for ident in map(int, plan):
                 _, flight = self.mix.prepare_leg(travel.return_value, f, ident, primary[ident])
-                self.assertEqual(flight.points[-1].x, points[ident].x)
+                self.assertIsNone(flight)
                 trace.append(ident)
                 self.mix.finish_chain(driver, replace(points[ident], line=ident), False)
         self.assertEqual(trace, [i for run in runs for i in run])
@@ -613,7 +637,7 @@ class MixedTests(TestCase):
         )
         self.mix = tracker.MixedSweep(self.cfg, self.enterContext(ExitStack()))
 
-    def test_worker_replays_edited_approach_and_return(self):
+    def test_worker_ignores_edited_approach_and_return(self):
         path = [XYZ(-10, 0, 3), XYZ(10, 0, 3)]
         self.mix.bind(100, {2: path})
         self.mix.plan(self.frame)
@@ -631,15 +655,12 @@ class MixedTests(TestCase):
         self.mix.insert = Mock(return_value=self.frame)
         with patch.object(tracker, "Travel") as travel:
             _, last = self.mix.prepare_leg(mover, self.frame, 2, primary)
-            first = travel.return_value.run.call_args.args[0]
+            travel.return_value.run.assert_called_once_with()
         self.mix.insert.assert_called_once()
-        self.assertTrue(first.transfer)
-        self.assertFalse(last.transfer)
-        for flight in (first, last):
-            self.assertTrue(flight.edited)
-            self.assertEqual(max(p.y for p in flight.points), 8)
+        self.assertEqual(travel.return_value.spot, links[0].stop.point)
+        self.assertIsNone(last)
 
-    def test_moved_insert_and_next_leg_use_authored_positions(self):
+    def test_moved_insert_uses_live_spawn_instead_of_authored_offset(self):
         path = [XYZ(-30, 0, 10), XYZ(30, 0, 10)]
         self.mix.bind(100, {2: path})
         self.mix.plan(self.frame)
@@ -658,11 +679,10 @@ class MixedTests(TestCase):
         with patch.object(tracker, "Travel") as travel:
             _, last = self.mix.prepare_leg(mover, self.frame, 2, primary)
         station = self.mix.insert.call_args.args[2].point
-        self.assertEqual((station.x, station.y, station.z), (9, 4, 18))
+        self.assertEqual((station.x, station.y, station.z), (5, 0, 23))
         self.assertEqual(travel.return_value.spot, station)
-        self.assertTrue(mover.rejoin_route)
-        self.assertEqual(last.points[0], moved)
-        self.assertEqual(last.points[-1], path[-1])
+        travel.return_value.run.assert_called_once_with()
+        self.assertIsNone(last)
 
     def test_worker_continues_without_branch(self):
         path = [XYZ(-30, 0, 10), XYZ(30, 0, 10)]
@@ -674,12 +694,12 @@ class MixedTests(TestCase):
         self.mix.insert = Mock(return_value=replace(self.frame, x=5, z=23))
         with patch.object(tracker, "Travel") as travel:
             _, last = self.mix.prepare_leg(mover, self.frame, 2, stop(2, 30, 10))
-            first = travel.return_value.run.call_args.args[0]
-        self.assertEqual(first.points[-1], XYZ(5, 0, 23))
-        self.assertEqual(last.points, [XYZ(5, 0, 23), XYZ(30, 0, 10)])
+            travel.return_value.run.assert_called_once_with()
+        self.assertEqual(travel.return_value.spot, self.mix.assignments[2][0][1][0].point)
+        self.assertIsNone(last)
         self.mix.insert.assert_called_once()
 
-    def test_skipped_insert_keeps_one_way_bends(self):
+    def test_skipped_insert_discards_one_way_bends(self):
         a, b, c = stop(2, 80, 0), stop(3, 60, 30), stop(4, 25, 55)
         via, corner = XYZ(70, 3, 9), XYZ(60, 0, 50)
         links = [
@@ -690,9 +710,9 @@ class MixedTests(TestCase):
         self.mix.bind(100, {4: [a.point, c.point]})
         self.mix.available = Mock(return_value=[])
         remaining = list(self.mix.chain_links([(l.stop.ident, l.key) for l in links], self.frame, c))
-        self.assertEqual(remaining[0].points[1:-1], [via, XYZ(60, 0, 30), corner])
+        self.assertEqual(remaining[0].points, [XYZ(0, 0, 0), c.point])
 
-    def test_skipped_insert_joins_generated_air_gates_only(self):
+    def test_skipped_insert_discards_old_air_gates(self):
         a, b, c = stop(2, 80, 0), stop(3, 60, 30), stop(4, 25, 55)
         enter, leave = XYZ(63, 3.75, 25), XYZ(56, 5.5, 31)
         links = [
@@ -704,12 +724,12 @@ class MixedTests(TestCase):
         self.mix.available = Mock(return_value=[])
         steps = [(l.stop.ident, l.key) for l in links]
         through = list(self.mix.chain_links(steps, self.frame, c))[0]
-        self.assertEqual(through.points[1:-1], [enter, XYZ(60, 3.75, 30), leave])
+        self.assertEqual(through.points, [XYZ(0, 0, 0), c.point])
         self.cfg["edits"] = {links[0].key: [[p.x, p.y, p.z, [0, 0], [0, 0]] for p in links[0].points]}
         edited = list(self.mix.chain_links(steps, self.frame, c))[0]
-        self.assertIn(XYZ(60, 0, 30), edited.points)
+        self.assertEqual(edited.points, through.points)
 
-    def test_mixed_chain_skips_finished_spur_but_keeps_return_bends(self):
+    def test_mixed_chain_skips_finished_spur_and_return_bends(self):
         a, b, c = stop(2, 80, 0), stop(3, 60, 30), stop(4, 25, 55)
         via, fork = XYZ(70, 3, 9), XYZ(60, 0, 0)
         links = [
@@ -722,7 +742,7 @@ class MixedTests(TestCase):
         steps = [[l.stop.ident, l.key] for l in links]
         remaining = list(self.mix.chain_links(steps, self.frame, c))
         self.assertEqual(len(remaining), 1)
-        self.assertEqual(remaining[0].points[1:-1], [via, fork])
+        self.assertEqual(remaining[0].points, [XYZ(0, 0, 0), c.point])
 
     def test_worker_only_inserts_on_chosen_leg(self):
         self.mix.bind(
@@ -736,6 +756,65 @@ class MixedTests(TestCase):
         self.assertIs(check(mover, self.frame), self.frame)
         self.assertIsNone(check(mover, self.frame))
         self.mix.insert.assert_called_once()
+
+    def test_live_boss_insertion_rechecks_quota_and_home(self):
+        import boss_sweep
+        self.cfg["boss_types"] = ["elite"]
+        boss = next(boss_sweep.selected(100, ["elite"]))
+        def frame(left,live):
+            return replace(self.frame,world=100,groups_ready=True,boss_counts={boss.object_id:(left,live)})
+        def candidates(f):
+            return [s for s in self.mix.available(f) if s.kind=="BOSS 扫荡"]
+        self.assertFalse(candidates(frame(0,True)))
+        self.assertFalse(candidates(frame(2,False)))
+        f = frame(2,True)
+        stop, = candidates(f)
+        driver = Mock(spot=None,deadline=10)
+        driver.wait.return_value = frame(1,False)
+        with (patch.object(self.mix,"encounter") as fight,
+              patch.object(boss_sweep,"confirm",return_value=True) as confirm,
+              patch.object(boss_sweep,"home_after_boss") as home):
+            self.mix.insert(driver,frame(0,False),stop,True)
+            fight.assert_not_called()
+            self.mix.insert(driver,f,stop,True)
+            fight.assert_called_once()
+            self.assertEqual(confirm.call_args.args[-1],2)
+            home.assert_called_once_with(driver,boss)
+            self.assertIsNone(driver.spot)
+
+    def test_egg_insertion_uses_selected_live_target_and_resumes_original_leg(self):
+        import eggs
+        egg = eggs.Egg(100,5,"EggRare",2,0,1)
+        f = replace(self.frame,world=100,foot_sweep=True,top_page="pageMainCity")
+        sample = eggs.Sample(10,0,{5:egg,6:replace(egg,kind="EggPlain",id=6)},set())
+        cfg = dict(self.cfg, egg_types=["EggRare"], stops=[])
+        with patch("eggs.EggFeed") as reader, patch("rotation.load") as plan:
+            feed = reader.return_value.__enter__.return_value
+            feed.sample.return_value = sample
+            mix = tracker.MixedSweep(cfg, self.enterContext(ExitStack()))
+        candidate, = mix.available(f)
+        self.assertEqual(candidate.data, egg)
+        driver = Mock(spot=None,deadline=100, mount_mode="base")
+        driver.wait.return_value = f
+        chest = chests.Chest(100,5,"ChestSilver",10,0,0)
+        primary = Stop("野生宝箱",chest.point,5,chest,True)
+        mix.bind(100,{5:[XYZ(0,0,0),chest.point]},{5:"100:c5"})
+        with (patch("eggs.snapshot",return_value=(f,sample)) as snapshot,
+              patch("eggs.approach",return_value=f) as approach,
+              patch("home_idle.checkpoint",return_value=f) as check):
+            result, replacement = mix.prepare_leg(Mock(d=driver),f,5,primary)
+            self.assertIsNone(replacement)
+            self.assertEqual(result,f)
+            approach.assert_called_once()
+            self.assertEqual(approach.call_args.args[1:3],(feed,egg))
+            self.assertIsNone(driver.spot)
+            self.assertEqual(driver.mount_mode,"base")
+            mix.prepare_leg(Mock(d=driver),f,5,primary)
+            snapshot.return_value = f, replace(sample,active={})
+            mix.pickup_egg(driver, egg)
+            approach.assert_called_once()
+            check.assert_called_once_with(driver, "奇波蛋扫荡 · #5 拾取完成")
+            self.assertIn(candidate.key,mix.attempted)
 
     def test_special_chest_and_scan(self):
         routes = [{"sweep": [1], "family": True, "include_boss": True, "avoid_boss": False}]

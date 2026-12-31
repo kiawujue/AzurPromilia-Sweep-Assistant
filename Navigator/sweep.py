@@ -118,6 +118,7 @@ def plan(
     avoid_boss=False,
     include_boss=True,
     destination_zones=None,
+    use_passages=True,
 ):
     zones = ()
     if avoid_boss and spots:
@@ -173,7 +174,7 @@ def plan(
             continue
         node, arrival = best_transfer(nodes, dest, zones)
         if initial and node is None:
-            raise RuntimeError("开启「绕开其他 BOSS」后没有可用的传送路线")
+            raise RuntimeError("没有可避开 BOSS 的传送路线")
         margin = TRANSFER_MARGIN / CRUISE_SPEED if overhead is None else overhead
         warp = margin + arrival
         row = []
@@ -197,10 +198,10 @@ def plan(
     else:
         order = optimal(costs, guard, exact=initial)
     result = [edges[j][i] for i, j in zip([n] + order, order)]
-    if len(result) > 1 and not recordings and overhead is None and not destination_zones:
+    if use_passages and len(result) > 1 and not recordings and overhead is None and not destination_zones:
         compare_passages(result, nodes, zones)
     if (zones or destination_zones) and any(not math.isfinite(leg.seconds) for leg in result):
-        raise RuntimeError("开启「绕开其他 BOSS」后无法安全到达所选位置")
+        raise RuntimeError("无法绕开 BOSS 到达所选位置")
     return result
 
 
@@ -361,7 +362,8 @@ def system_path(spots, nodes=None, avoid_boss=False, include_boss=True):
     if nodes is None:
         nodes = transfer_nodes(targets[0].world)
     return plan(
-        None, targets, preview_nodes=nodes, avoid_boss=avoid_boss, include_boss=include_boss
+        None, targets, preview_nodes=nodes, avoid_boss=avoid_boss, include_boss=include_boss,
+        use_passages=False,
     )
 
 

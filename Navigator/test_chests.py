@@ -36,6 +36,7 @@ class ChestTests(TestCase):
             top_page="pageMainCity",
         )
         self.box = chests.Chest(101, 5, "ChestSilver", 0, 100, 1)
+        self.riding = replace(self.frame, mount=6)
         self.remote = replace(self.box, world=100)
         self.sample = chests.Sample(1000, 5, {5: self.box}, set(), {5: self.remote}, floor=True)
         self.feed = Mock()
@@ -45,13 +46,19 @@ class ChestTests(TestCase):
         self.mover.direction.side_effect = chests.toward
         self.mover.next.side_effect = lambda f: f
 
+    def test_fixed_chest_height(self):
+        mover = self.collector.mover(Mock())
+        self.assertTrue(mover.strict)
+        self.assertEqual(mover.strict_height, 3.0)
+
     def test_daily_refresh_follows_preview_and_marks_pickups(self):
         import daily_chests
         self.enterContext(patch.object(daily_chests,"DATA",self.tmp))
         for world in (100,101):
             base = daily_chests.Board(world,{},{})
             boxes = list(base.boxes.values())
-            stops = {i:replace(boxes[i-1],id=i) for i in (1,3,6,7,30,31)}
+            stops = {i:replace(boxes[i-1],id=i,kind="ChestEnemies" if i == 30 else "ChestSilver")
+                     for i in (1,3,6,7,30,31)}
             route = daily_chests.Board(world,stops,{}).route(True)
             sample = replace(self.sample,active=stops)
             frame = replace(self.frame,world=world)
@@ -77,7 +84,7 @@ class ChestTests(TestCase):
         for inherited in (False, True):
             with self.subTest(inherited=inherited):
                 self.collector.daily = chests.Daily(self.tmp / str(inherited))
-                live = {n:replace(boxes[n-1], id=n) for n in (29, 31, 32)}
+                live = {n:replace(boxes[n-1], id=n, kind="ChestSilver") for n in (29, 31, 32)}
                 board = daily_chests.Board(101, live, {})
                 route = board.route(True)
                 self.assertEqual(len(route), 3)
@@ -92,7 +99,7 @@ class ChestTests(TestCase):
                 self.collector.after_pickup = Mock()
                 driver = Mock(mixed=None)
                 driver.prepare_opener.return_value = self.frame
-                stops = {b.spot.line:replace(boxes[b.spot.line-1],id=b.spot.line) for b in route}
+                stops = {b.spot.line:replace(boxes[b.spot.line-1],id=b.spot.line,kind="ChestSilver") for b in route}
                 board.route = Mock(return_value=route)
                 board.restart = Mock(wraps=board.restart)
                 with patch("daily_chests.Board", return_value=board), patch("home_idle.checkpoint"), \
@@ -209,15 +216,21 @@ class ChestTests(TestCase):
             self.assertEqual(driver.transfer.call_count, 3)
 
     def test_completion_requires_confirmed_pickups(self):
+        from run_log import important
+
         driver = Mock()
         self.collector.snapshot = Mock(return_value=(self.frame, replace(self.sample, remote={})))
         self.collector.run = Mock(return_value=0)
         with patch("model.read", return_value=self.frame):
             chests.run_worlds(driver, self.collector)
             self.assertFalse(self.daily.finished())
+            self.assertIn("未确认或跳过 1 个", driver.finish_summary)
+            self.assertEqual(important(driver.finish_summary)[0], "提醒")
             self.daily.mark(self.box)
             chests.run_worlds(driver, self.collector)
             self.assertTrue(self.daily.finished())
+            self.assertIn("未确认或跳过 0 个", driver.finish_summary)
+            self.assertEqual(important(driver.finish_summary)[0], "成功")
             self.collector.snapshot.return_value = self.frame, replace(
                 self.sample, remote={}, active={8: replace(self.box, id=8)}
             )
@@ -250,7 +263,7 @@ class ChestTests(TestCase):
         legs, _ = chest_routes.saved_layout(101, boxes, {333, 444})
         self.assertEqual([(l.spot.line, l.node) for l in legs], [(44, 444)])
 
-    def test_saved_curves_survive_rotating_daily_positions(self):
+    def test_rotating_daily_positions_ignore_legacy_curves(self):
         import model
         self.enterContext(patch("sweep.drawing", return_value=self.tmp / "route.json"))
         self.enterContext(patch("chest_routes.DATA", self.tmp))
@@ -266,10 +279,11 @@ class ChestTests(TestCase):
             today = replace(self.box, x=x, id=999)
             legs, origin = chest_routes.saved_layout(101, {999: today}, nodes)
             shape = chest_routes.geometry(101, legs, nodes, origin)
-            self.assertEqual(shape.edges[0].knots[1].y, height)
+            self.assertNotIn(height,[k.y for k in shape.edges[0].knots])
+            self.assertEqual(shape.edges[0].knots[-1].x,x)
             self.assertEqual(legs[0].spot.line, 999)
 
-    def test_missing_stop_is_a_bend_and_manual_daily_edits_win(self):
+    def test_missing_stop_does_not_resurrect_saved_waypoints(self):
         import model
         self.enterContext(patch("sweep.drawing", return_value=self.tmp / "route.json"))
         self.enterContext(patch("chest_routes.DATA", self.tmp))
@@ -290,34 +304,16 @@ class ChestTests(TestCase):
         self.assertEqual(len(current.edges), 1)
         self.assertFalse(current.changed(current.edges[0]))
         edge = current.execution_edges()[0]
-        self.assertEqual([k.line for k in edge.knots], [None, None, None, 789])
-        self.assertEqual(edge.knots[-2].y, 123)
-        for height, extra in ((130, False), (140, False), (150, True)):
-            old = load(extra).old_draft()
-            old.edges[0].knots[-2].y = height
-            old.edges[0].rebuild()
-            self.assertTrue(old.can_save())
-            chest_routes.save_geometry(old)
-        self.assertEqual(load(True).execution_edges()[0].knots[-2].y, 150)
-        self.assertEqual(load().execution_edges()[0].knots[-2].y, 140)
-        old = load().old_draft()
-        old.restore_version(0)
-        self.assertEqual(old.edges[0].knots[-2].y, 130)
-        chest_routes.save_geometry(old)
-        current = load()
-        self.assertEqual(current.execution_edges()[0].knots[-2].y, 130)
-        current.edges[0].insert(0, 0.5, 180)
-        chest_routes.save_geometry(current)
-        after = load()
-        self.assertEqual(after.execution_edges()[0].knots[1].y, 180)
-        self.assertEqual(after.old_draft().edges[0].knots[-2].y, 130)
-        after.reset()
-        chest_routes.save_geometry(after)
-        self.assertEqual(load().execution_edges()[0].knots[-2].y, 130)
+        self.assertEqual([k.line for k in edge.knots], [None,789])
+        self.assertNotIn(123,[k.y for k in edge.knots])
+        for extra in (True,False):
+            edges=load(extra).execution_edges()
+            self.assertEqual({e.knots[-1].line for e in edges},{789,88} if extra else {789})
+            self.assertFalse(any(k.y==123 for e in edges for k in e.knots))
 
     def test_decode_two_maps_and_reject_stale_or_unsynced_data(self):
-        line = "101,101,1000,5,1;5,ChestSilver,0,100,1,1;9,Chest,0,0,0,0;3,Chest,1,0,0,-1;8,Ore,1,1,1,1|100;5,ChestSilver,0,100,1,1"
-        collected = {(101, 9): chests.Chest(101, 9, "Chest", 0, 0, 0)}
+        line = "101,101,1000,5,1;5,ChestSilver,0,100,1,1;9,ChestEnemies,0,0,0,0;3,Chest,1,0,0,-1;8,Ore,1,1,1,1|100;5,ChestSilver,0,100,1,1"
+        collected = {(101, 9): chests.Chest(101, 9, "ChestEnemies", 0, 0, 0)}
         self.assertEqual(chests.decode(line, self.frame), replace(self.sample, complete={9}, collected=collected))
         for f in (
             replace(self.frame, world=100),
@@ -328,6 +324,47 @@ class ChestTests(TestCase):
                 chests.decode(line, f)
         self.assertIsNone(chests.decode("101,101,1000,0|", self.frame).remote)
         self.assertEqual(chests.decode("101,101,1000,0|100", self.frame).remote, {})
+
+    def test_only_silver_and_enemy_chests_on_both_maps(self):
+        kinds = ("ChestSilver", "ChestEnemies", "ChestWooden", "Chest", "ChestGold", "ChestIron")
+        rows = "".join(f";{i},{kind},1,2,3,1" for i,kind in enumerate(kinds,1))
+        sample = chests.decode(f"101,101,1000,0,1{rows}|100{rows}", self.frame)
+        for boxes in (sample.active, sample.remote):
+            self.assertEqual(set(boxes), {1, 2})
+            self.assertEqual(boxes[2].point.title, "宝箱怪")
+
+    def test_old_receipts_survive_new_pickups_without_entering_selection(self):
+        retired = replace(self.box, id=99, kind="ChestGold")
+        self.daily._save(self.daily.path(), {(101,99):retired})
+        self.daily.mark(self.box)
+        self.assertEqual(self.daily.read(), {(101,5):self.box})
+        self.assertEqual(self.daily._read_all()[101,99], retired)
+        self.assertFalse(chests.remaining({99:retired}, {}))
+
+    def test_chest_auto_route_uses_common_navigation_to_live_pin(self):
+        mover = self.collector.mover(Mock())
+        mover.pickup = chests.PickupInput(self.box, 1)
+        mover.go = Mock(return_value=self.riding)
+        mover.follow_leg = Mock(side_effect=AssertionError("legacy flight"))
+        f = replace(self.frame, foot_sweep=True)
+        self.assertIs(mover.fly(f, replace(self.box.point, y=110), ()), self.riding)
+        mover.go.assert_called_once_with(f, self.box.point, air_only=True)
+        mover.go.reset_mock()
+        mimic = replace(self.box, kind="ChestEnemies")
+        mover.pickup = chests.PickupInput(mimic, 2)
+        mover.fly(f, mimic.point, ())
+        mover.go.assert_called_once_with(f, mimic.point, air_only=True)
+
+    def test_reconcile_requires_current_map_receipt_and_preserves_history(self):
+        rows = {(101, 5): self.box, (100, 5): self.remote}
+        sample = replace(self.sample, collected=rows, complete={5})
+        self.assertEqual(self.daily.reconcile(101, sample), 0)  # still active
+        sample = replace(sample, active={})
+        self.assertEqual(self.daily.reconcile(101, replace(sample, complete=set())), 0)
+        self.assertEqual(self.daily.reconcile(101, sample), 1)
+        rows[101, 5] = replace(self.box, x=99)
+        self.assertEqual(self.daily.reconcile(101, sample), 0)
+        self.assertEqual(self.daily.read(), {(101, 5): self.box})
 
     def test_history_survives_restart_and_resets_at_midnight(self):
         today = date(2026, 12, 20)
@@ -346,14 +383,15 @@ class ChestTests(TestCase):
         self.assertFalse(store.read())
         self.assertTrue((self.tmp / "2026-12-20.json").exists())
 
-    def test_chest_is_kept_inside_arena_and_neighboring_boss_still_avoided(self):
+    def test_chest_inside_arena_does_not_exempt_any_boss(self):
         zone, other = boss_avoid.zones_for(101)[:2]
         box = replace(self.box, x=zone.x, y=zone.y, z=zone.z)
         self.assertTrue(boss_avoid.unsafe(box.point))
-        self.assertNotIn(zone, chests.approach_zones(box.point))
+        self.assertIn(zone, chests.approach_zones(box.point))
         self.assertIn(other, chests.approach_zones(box.point))
         legs = chests.legs_for(101, {5: box}, {}, True)
-        self.assertEqual([leg.spot.title for leg in legs], ["银宝箱"])
+        self.assertEqual(legs, [])
+        self.assertFalse(chests.remaining({5: box}, {}))
         self.assertFalse(boss_avoid.contains(replace(box, x=zone.x + 14.1), zone))
         self.assertTrue(boss_avoid.contains(replace(box, x=zone.x + 13.9), zone))
         self.assertFalse(boss_avoid.contains(replace(box, y=zone.top), zone))
@@ -471,6 +509,24 @@ class ChestTests(TestCase):
         self.assertAlmostEqual(mover.d.wait.call_args_list[0].kwargs["timeout"],short)
         mover.keys.assert_called_once_with({vk.VK_SPACE})
 
+    def test_fixed_flight_does_not_pulse_w_on_slow_frames(self):
+        driver = Mock(spot=self.box.point)
+        mover = self.collector.mover(driver)
+        mover.fixed_pickup = mover._approaching = True
+        mover.pickup = chests.PickupInput(self.box,1)
+        mover.held = {ord("W")}
+        mover.keys = Mock()
+        for x in (80, 10):
+            frame = replace(self.frame, mount=6, in_battle=False,
+                            mount_feet=(self.box.x+x,self.box.y,self.box.z))
+            driver.wait.return_value=frame
+            self.assertIs(mover.motion_frame(frame),frame)
+            kwargs=driver.wait.call_args.kwargs
+            self.assertEqual(kwargs["stale_after"],.5)
+            self.assertGreater(kwargs["timeout"],.5)
+            self.assertEqual("on_idle_frame" in kwargs, x==10)
+        mover.keys.assert_not_called()
+
     def test_reader_stall_releases_held_approach_before_waiting_for_recovery(self):
         driver = Mock(spot=self.box.point)
         mover = self.collector.mover(driver)
@@ -496,7 +552,7 @@ class ChestTests(TestCase):
         mover.keys = lambda desired=(): events.append(tuple(desired))
         driver.key.side_effect = lambda k: events.append(chr(k))
         self.feed.sample.return_value = self.sample
-        with patch.object(chests.Travel, "next", return_value=self.frame):
+        with patch.object(chests.Travel, "next", return_value=self.riding):
             with self.assertRaises(chests.PickupReached):
                 mover.next(self.frame)
         self.assertEqual(events, [(), "F"])
@@ -576,17 +632,17 @@ class ChestTests(TestCase):
         events, _ = self.pickup_motion_trace(slow)
         self.assertEqual(events, [("F", 0)])
 
-    def test_airborne_pickup_only_brakes_twice_if_forward_motion_continues(self):
+    def test_airborne_pickup_taps_w_once_even_if_motion_continues(self):
         samples = [(i * 110, 0, i * 1.1) for i in range(1, 15)]
         events, _ = self.pickup_motion_trace(samples)
-        self.assertEqual(events, [("F", 0), ("W", .33), ("S", .88)])
+        self.assertEqual(events, [("F", 0), ("W", .33)])
         for changes in ({"top_page": "pageBigMap"}, {"mount": 0}, {"world": 100},
                         {"mount_entity": 987}, {"current": 999}, {"capture_active": True}):
             events, _ = self.pickup_motion_trace(samples, interrupt=changes)
             self.assertEqual(events, [("F", 0)])
         events, mover = self.pickup_motion_trace(samples, interrupt={"in_battle": True})
         self.assertEqual(events, [("F", 0)])
-        mover.finish_battle.assert_called_once()
+        mover.finish_battle.assert_not_called()  # Silver chest was already claimed.
 
     def test_airborne_pickup_ignores_normal_coasting_sideways_or_no_w(self):
         natural = [(110, 0, 1.1), (220, 0, 1.98), (330, 0, 2.64), (440, 0, 3.1),
@@ -687,6 +743,217 @@ class ChestTests(TestCase):
             self.mover.dismount.assert_not_called()
             self.mover.d.key.assert_not_called()
 
+    def test_reappearing_target_can_be_pressed_before_continuous_repeat(self):
+        pickup = chests.PickupInput(self.box, 1)
+        pickup.press(self.mover, self.sample, self.riding)
+        pickup.observe(replace(self.sample, ms=1100, ready=0))
+        pickup.press(self.mover, replace(self.sample, ms=1210), self.riding)
+        pickup.press(self.mover, replace(self.sample, ms=1330), self.riding)
+        self.assertEqual(pickup.presses, 2)
+        self.assertEqual(pickup.last_press, 1210)
+
+    def test_flight_interrupts_between_coordinates_for_a_brief_prompt(self):
+        f = replace(self.riding, foot_sweep=True, mount_feet=(0,103,-6), mount_speed=10)
+        driver = Mock(spot=self.box.point)
+        mover = chests.ChestTravel(driver, Mock(), transit=True)
+        mover.keys = Mock()
+        mover.fixed_pickup = mover._approaching = True
+        mover.pickup = chests.PickupInput(self.box,1)
+        mover.pickup_feed = self.feed
+        self.feed.sample.side_effect = [replace(self.sample,ready=0), self.sample]
+        def wait(**kwargs):
+            tick = kwargs["on_idle_frame"]
+            self.assertFalse(tick(f))
+            self.assertTrue(tick(f))
+            return f
+        driver.wait.side_effect = wait
+        self.assertIs(mover.motion_frame(f),f)
+        driver.key.assert_called_once_with(ord("F"))
+        self.assertTrue(mover.fixed_interaction(f))
+        self.assertIsNone(mover._intercepted)
+
+    def test_only_brake_early_when_fast_and_approaching_the_selected_chest(self):
+        f = replace(self.riding, foot_sweep=True, mount_feet=(0,103,-5), mount_speed=10)
+        driver = Mock(spot=self.box.point)
+        mover = chests.ChestTravel(driver, Mock(), transit=True)
+        mover.keys = Mock()
+        mover.fixed_pickup = mover.used_forward = True
+        mover.pickup = chests.PickupInput(self.box,1)
+        mover.pickup_feed = self.feed
+        self.feed.sample.return_value = replace(self.sample,ready=0)
+        self.assertFalse(mover.fixed_interaction(replace(f,forward=(0,0,-1))))
+        self.assertFalse(mover.fixed_interaction(replace(f,mount_speed=1)))
+        self.assertTrue(mover.fixed_interaction(f))
+        driver.key.assert_called_once_with(ord("W"))
+
+    def test_dive_brakes_before_overflying_lid(self):
+        mover = chests.ChestTravel(Mock(spot=self.box.point), Mock(), transit=True)
+        mover.keys = Mock()
+        mover.used_forward = mover.fixed_pickup = True
+        mover.pickup = chests.PickupInput(self.box, 1)
+        mover.pickup_feed = self.feed
+        self.feed.sample.return_value = replace(self.sample,ready=0)
+        f = replace(self.riding, mount_feet=(0,106.76,-2.38), motion_ms=1000,
+                    forward=(0,-.707,.707), mount_speed=10)
+        self.assertFalse(mover.fixed_interaction(f))
+        self.assertTrue(mover.fixed_interaction(replace(f, motion_ms=1110,
+                                                        mount_feet=(0,105.88,-1.53))))
+        mover.d.key.assert_called_once_with(ord("W"))
+
+    def test_steep_camera_levels_before_approach(self):
+        mover = chests.ChestTravel(Mock(spot=self.box.point), Mock(), transit=True)
+        mover.keys = Mock()
+        mover.fixed_pickup = True
+        f = replace(self.riding, mount_feet=(0,100.36,-1.42), mount_speed=0,
+                    forward=(0,-.707,.707), foot_sweep=True)
+        level = replace(f, forward=(0,0,1))
+        mover.next = Mock(side_effect=[replace(f, forward=(0,-.35,.94)),level] +
+                           [replace(level,mount_feet=(0,100.4,.92))]*6)
+        mover.passage_query = Mock(return_value=(level,chests.airpath.Inspection("CLEAR",1)))
+        self.feed.sample.return_value = replace(self.sample,ready=0)
+        pickup = chests.PickupInput(self.box,1)
+        _,moved = mover.retry_pickup(f,pickup,self.feed,(),1)
+        self.assertTrue(moved)
+        self.assertEqual(mover.d.turn.call_count,2)
+        self.assertLess(mover.d.turn.call_args_list[0].args[1],0)
+        mover.keys.assert_any_call({ord("W")})
+        mover.d.pause.assert_not_called()
+
+    def test_backing_up_one_decimetre_and_rising_does_not_count_as_progress(self):
+        mover = chests.ChestTravel(Mock(spot=self.box.point), Mock(), transit=True)
+        mover.keys = Mock()
+        mover.fixed_pickup = True
+        f = replace(self.riding,mount_feet=(0,100.36,4.42),mount_speed=0,foot_sweep=True)
+        mover.next = Mock(return_value=replace(f,mount_feet=(0,100.77,4.33)))
+        mover.passage_query = Mock(return_value=(f,chests.airpath.Inspection("HIT",1,"START")))
+        self.feed.sample.return_value = replace(self.sample,ready=0)
+        pickup = chests.PickupInput(self.box,1)
+        _,moved = mover._pickup_step(f,pickup,{ord("S")},chests.XYZ(0,100.36,2.77),"S")
+        self.assertFalse(moved)
+        self.assertEqual(pickup.short_steps,1)
+        mover.keys.assert_any_call({ord("S")})
+
+    def test_long_return_faces_box_and_keeps_moving_past_initial_bob(self):
+        mover = chests.ChestTravel(Mock(spot=self.box.point), Mock(), transit=True)
+        mover.keys = Mock()
+        mover.fixed_pickup = True
+        self.feed.sample.return_value = replace(self.sample,ready=0)
+        f = replace(self.riding,mount_feet=(0,102.9,5.8),foot_sweep=True,mount_speed=0)
+        face = replace(f,forward=(0,0,-1),seq=f.seq+1)
+        mover.next = Mock(side_effect=[face,face] + [
+            replace(face,motion_ms=1100+100*i,mount_feet=(0,102.9,z))
+            for i,z in enumerate((5.68,5.1,4.3,3.4,2.6,1.8,1.15,1.1,1.1,1.1))])
+        mover.passage_query = Mock(return_value=(face,chests.airpath.Inspection("HIT",1,"START")))
+        _,moved = mover.retry_pickup(f,chests.PickupInput(self.box, 1),self.feed,(),2)
+        mover.d.turn.assert_called_once()
+        mover.keys.assert_any_call({ord("W")})
+        self.assertTrue(moved)
+
+    def test_platform_approach_releases_w_presses_f_and_brakes_once(self):
+        mover = chests.ChestTravel(Mock(spot=self.box.point), Mock(), transit=True)
+        mover.fixed_pickup = True
+        f = replace(self.riding,foot_sweep=True,mount_feet=(0,100.33,-2),mount_speed=0)
+        self.feed.sample.return_value = replace(self.sample,ready=0)
+        events = []
+        def keys(codes=()):
+            if codes:
+                self.assertEqual(set(codes),{ord("W")})
+                events.append("hold")
+                mover.used_forward = True
+            elif events and events[-1]=="hold":
+                events.append("release")
+        def advance(frame):
+            if mover.next.call_count==3:
+                self.feed.sample.return_value=self.sample
+            mover.retry_watch(frame)
+            return frame
+        mover.keys = Mock(side_effect=keys)
+        mover.next = Mock(side_effect=advance)
+        mover.d.key.side_effect=lambda k: events.append(chr(k))
+        mover.passage_query = Mock(side_effect=AssertionError("no terminal sweep"))
+        mover.retry_pickup(f,chests.PickupInput(self.box,1),self.feed,(),1)
+        self.assertEqual(events,["hold","release","F","W"])
+        self.assertFalse(mover.used_forward)
+
+    def test_ctrl_continues_to_chest_height_and_stops_if_perched(self):
+        mover = chests.ChestTravel(Mock(spot=self.box.point), Mock(), transit=True)
+        mover.keys = Mock()
+        def frame(i,height,floor=False):
+            return replace(self.riding,mount_feet=(0,100+height,1),foot_sweep=True,
+                           mount_floor=floor,motion_ms=1000+100*i)
+        for heights,end in [([3.1,2.8,2.4,2.,1.6,1.2,.86],7),([3.2]*8,7)]:
+            mover.next = Mock(side_effect=[frame(i,h) for i,h in enumerate(heights,1)])
+            mover._descend_to_box(frame(0,3.2),self.box)
+            self.assertEqual(mover.next.call_count,end)
+        mover.next = Mock(return_value=frame(1,2.9,True))
+        mover._descend_to_box(frame(0,3.2),self.box)
+        self.assertEqual(mover.next.call_count,1)
+
+    def test_pickup_vertical_taps_require_height_error_and_no_closing_trend(self):
+        for dy,trend,key in [(-.8,0,None),(-1.45,.2,None),(-1.45,0,chests.vk.VK_SPACE),
+                             (2.6,-.2,None),(2.6,0,chests.vk.VK_CONTROL)]:
+            mover = chests.ChestTravel(Mock(spot=self.box.point), Mock(), transit=True)
+            mover.keys = Mock()
+            mover.fixed_pickup = True
+            f = replace(self.riding,mount_feet=(0,100+dy,-1),mount_speed=0,
+                        mount_floor=False,foot_sweep=True)
+            nxt = replace(f,mount_feet=(0,100+dy+trend,-1))
+            mover.next = Mock(return_value=nxt)
+            mover.passage_query = Mock(return_value=(nxt,chests.airpath.Inspection("CLEAR",1)))
+            self.feed.sample.return_value = replace(self.sample,ready=0)
+            mover.retry_pickup(f,chests.PickupInput(self.box,1),self.feed,(),1)
+            if key is None:
+                mover.d.pause.assert_not_called()
+                mover.keys.assert_any_call({ord("W")})
+            else:
+                mover.keys.assert_any_call({key})
+                if dy>0:
+                    mover.d.pause.assert_not_called()
+                else:
+                    mover.d.pause.assert_called_once_with(.035)
+
+    def test_chest_endpoint_skips_sweep_descends_then_approaches(self):
+        f = replace(self.riding, foot_sweep=True, mount_feet=(0,102.95,-.92),
+                    mount_speed=0, mount_floor=False)
+        mover = chests.ChestTravel(Mock(spot=self.box.point), Mock(), transit=True)
+        mover.fixed_pickup = True
+        mover.keys = Mock()
+        mover.next = Mock(return_value=f)
+        mover.passage_query = Mock(return_value=(f,chests.airpath.Inspection("HIT",1,"START")))
+        self.feed.sample.return_value = replace(self.sample,ready=0)
+        pickup = chests.PickupInput(self.box, 1)
+        for i,key in enumerate((chests.vk.VK_CONTROL,ord("W")),1):
+            mover.retry_pickup(f,pickup,self.feed,(),i)
+            mover.keys.assert_any_call({key})
+        self.feed.sample.return_value = self.sample
+        mover.retry_pickup(f,pickup,self.feed,(),3)
+        self.assertEqual([c.args[0] for c in mover.d.key.call_args_list],[ord("W"),ord("F")])
+        mover.passage_query.assert_not_called()
+
+    def test_fixed_prompt_preempts_steering_before_arrival(self):
+        f = replace(self.riding, foot_sweep=True, x=5, y=105.3)
+        driver = Mock(spot=self.box.point)
+        mover = chests.ChestTravel(driver, Mock(), transit=True)
+        mover.pickup = chests.PickupInput(self.box, 1)
+        mover.pickup_feed = self.feed
+        mover.used_forward = True
+        mover.keys = Mock()
+        self.feed.sample.return_value = self.sample
+        self.assertIs(mover.go(f, self.box.point, air_only=True), f)
+        self.assertEqual([c.args[0] for c in driver.key.call_args_list], [ord("F"), ord("W")])
+        self.assertEqual(mover.pickup.presses, 1)
+        driver.turn.assert_not_called()
+        self.assertFalse(mover.used_forward)
+
+    def test_fixed_prompt_ignores_wrong_box_or_stale_selection(self):
+        mover = chests.ChestTravel(Mock(spot=self.box.point), Mock(), transit=True)
+        mover.pickup = chests.PickupInput(self.box, 1)
+        mover.pickup_feed = self.feed
+        for sample in (None, replace(self.sample, ready=7), replace(self.sample, active={})):
+            self.feed.sample.return_value = sample
+            self.assertFalse(mover.fixed_interaction(self.riding))
+        mover.d.key.assert_not_called()
+
     def test_prompt_prioritizes_pickup_above_height_gate(self):
         f = replace(self.frame, mount=6, x=2, z=1, y=104.1)
         self.mover.next.return_value = f
@@ -719,7 +986,7 @@ class ChestTests(TestCase):
     def test_delayed_chest_confirmation_allows_eight_spaced_attempts(self):
         pickup = chests.PickupInput(self.box, 1)
         for i in range(20):
-            pickup.press(self.mover, replace(self.sample, ms=1000 + 400*i))
+            pickup.press(self.mover, replace(self.sample, ms=1000 + 400*i), self.riding)
         self.assertEqual(self.mover.d.key.call_count, 8)
         self.assertEqual(pickup.last_press, 6600)
 
@@ -752,9 +1019,81 @@ class ChestTests(TestCase):
               self.assertRaisesRegex(RetrySegment, "避让区域")):
             mover.fly(start, goal, [boss_avoid.Zone(0, 100, 0, radius=2)], samples)
 
+    def test_lid_without_receipt_moves_out_and_reacquires_same_box(self):
+        frame=replace(self.riding,mount_feet=(0,103,1),foot_sweep=True,mount_speed=0)
+        pickup=chests.PickupInput(self.box,22,stop=chests.XYZ(0,103,1))
+        hidden=replace(self.sample,ready=0,choices=(7,))
+        self.feed.sample.side_effect=[self.sample,replace(hidden,ms=1200),replace(hidden,ms=1550),
+            replace(hidden,ms=2400),replace(self.sample,ms=3200),
+            replace(self.sample,ms=3400,complete={5})]
+        self.mover.retry_pickup.return_value=(frame,True)
+        self.assertTrue(self.collector.collect(self.mover,frame,self.box,(),pickup))
+        self.mover.retry_pickup.assert_called_once_with(frame,pickup,self.feed,(),1)
+        self.assertEqual(pickup.presses,2)
+        self.assertEqual([c.args for c in self.mover.d.key.call_args_list],[(ord('F'),)]*2)
+        self.mover.dismount.assert_not_called()
+
+    def test_late_receipt_on_lid_prevents_outbound_leg(self):
+        frame=replace(self.riding,mount_feet=(0,104,1),foot_sweep=True,mount_speed=0)
+        self.feed.sample.side_effect=[self.sample,replace(self.sample,ms=1600,ready=0),
+                                      replace(self.sample,ms=2400,complete={5})]
+        self.assertTrue(self.collector.collect(self.mover,frame,self.box,()))
+        self.mover.retry_pickup.assert_not_called()
+        self.mover.d.key.assert_called_once_with(ord('F'))
+
+    def test_no_transfer_from_unconfirmed_nearby_chest(self):
+        f = replace(self.riding,mount_feet=(0,100.33,-2),foot_sweep=True,mount_speed=0)
+        self.mover.fixed_pickup = True
+        self.mover.retry_pickup.return_value = (f,False)
+        self.feed.sample.side_effect = [replace(self.sample,ms=t,ready=0)
+                                        for t in range(1000,3000,110)]
+        with self.assertRaisesRegex(RuntimeError,"停在原地"):
+            self.collector.collect(self.mover,f,self.box,())
+        self.mover.d.transfer.assert_not_called()
+        self.assertFalse(self.daily.read())
+
+    def test_lid_retry_is_bounded_even_if_movement_is_blocked(self):
+        frame=replace(self.riding,mount_feet=(0,104,1),foot_sweep=True,mount_speed=0)
+        self.feed.sample.side_effect=[replace(self.sample,ms=t,ready=7,choices=(7,))
+                                      for t in range(1000,8000,1000)]
+        self.mover.retry_pickup.return_value=(frame,False)
+        self.assertFalse(self.collector.collect(self.mover,frame,self.box,()))
+        self.assertEqual(self.mover.retry_pickup.call_count,2)
+        self.mover.d.key.assert_not_called()
+
+    def test_upward_exit_does_not_consume_slow_return_budget(self):
+        mover = chests.ChestTravel(Mock(spot=self.box.point), Mock())
+        mover.keys = Mock()
+        frame = replace(self.riding, mount_feet=(0, 103, 1), foot_sweep=True, mount_speed=0)
+        outside = replace(frame, mount_feet=(7, 105, 1))
+        self.feed.sample.return_value = replace(self.sample, ready=0)
+        with patch.object(chests.time, "monotonic", return_value=0.) as now:
+            def leg(f, *args, returning):
+                now.return_value += 5.
+                mover.retry_watch(outside)
+                return (frame if returning else outside), True
+            mover.pickup_retry_leg = leg
+            self.assertEqual(mover.retry_pickup(frame, chests.PickupInput(self.box, 22),
+                                               self.feed, (), 1), (frame, True))
+        self.assertIsNone(mover.retry_watch)
+
+    def test_receipt_during_reposition_cancels_motion(self):
+        mover=chests.ChestTravel(Mock(spot=self.box.point),Mock())
+        mover.keys=Mock()
+        frame=replace(self.riding,mount_feet=(0,104,1),foot_sweep=True,mount_speed=0)
+        arrived=replace(frame,seq=frame.seq+1)
+        self.feed.sample.return_value=replace(self.sample,complete={5})
+        mover.pickup_retry_leg=Mock(side_effect=lambda f,*args,**kw: mover.next(f))
+        with patch.object(chests.Travel,'next',return_value=arrived):
+            self.assertEqual(mover.retry_pickup(frame,chests.PickupInput(self.box,22),
+                                                 self.feed,(),1),(arrived,True))
+        self.assertIsNone(mover.retry_watch)
+        mover.keys.assert_called_with()
+        mover.d.key.assert_not_called()
+
     def test_side_stop_awaits_prompt_without_flying_into_canopy(self):
         box = replace(self.box, world=100, x=549.89, y=221.74, z=-342.32)
-        stop = chests.terrain_routes.mounted_stop(100, box)
+        stop = chests.XYZ(box.x-1,box.y+2,box.z)
         frame = replace(self.frame, world=100, mount=6, x=stop.x, y=stop.y, z=stop.z)
         sample = replace(self.sample, active={5: box})
         self.feed.sample.side_effect = [replace(sample, ready=0), sample, replace(sample, complete={5})]
@@ -766,15 +1105,18 @@ class ChestTests(TestCase):
         mover = chests.ChestTravel(Mock(spot=self.box.point), Mock())
         mover.pickup = chests.PickupInput(self.box, 1)
         mover.keys = Mock()
-        frame = replace(self.frame,mount=6,boost_ready=True)
+        frame = replace(self.frame,mount=6,boost_ready=True,mount_speed=9.,
+                        forward=(0,0,1),in_battle=False)
+        mover.held = {87}
         mover.replay_speed(frame,{ord("W")},80,100)
-        mover.d.key.assert_not_called()
+        mover.keys.assert_called_with({87})
         mover.replay_speed(replace(frame,z=-80),{ord("W")},80,101)
-        mover.d.key.assert_called_once_with(vk.VK_SHIFT)
+        mover.keys.assert_called_with({87,vk.VK_SHIFT})
+        mover.d.key.assert_not_called()
 
     def test_covered_chest_without_prompt_never_flies_past_stop_or_marks_success(self):
         box = replace(self.box, world=100, x=549.89, y=221.74, z=-342.32)
-        stop = chests.terrain_routes.mounted_stop(100, box)
+        stop = chests.XYZ(box.x-1,box.y+2,box.z)
         frame = replace(self.frame, world=100, mount=6, x=stop.x, y=stop.y, z=stop.z)
         self.feed.sample.return_value = replace(self.sample, ready=0, active={5: box})
         pickup = chests.PickupInput(box, 36, stop=stop)
@@ -892,7 +1234,7 @@ class ChestTests(TestCase):
             replace(self.sample, ms=1300),
             replace(self.sample, ms=1450, complete={5}, active={}),
         ]
-        self.assertTrue(self.collector.collect(mover, self.frame, self.box, ()))
+        self.assertTrue(self.collector.collect(mover, self.riding, self.box, ()))
         driver.key.assert_called_once()
         mover.dismount.assert_called_once()
         self.assertTrue(mover.dismount.call_args.kwargs["for_combat"])
@@ -929,7 +1271,7 @@ class ChestTests(TestCase):
             self.sample,
             replace(self.sample, ms=1400, complete={5}, active={}),
         ]
-        self.assertTrue(self.collector.collect(mover, self.frame, self.box, ()))
+        self.assertTrue(self.collector.collect(mover, self.riding, self.box, ()))
         self.assertEqual(events, [ord("F"), "battle"])
 
     def local_route(self, driver, legs=None):
@@ -939,7 +1281,72 @@ class ChestTests(TestCase):
         self.enterContext(patch("daily_chests.supports", return_value=False))
         self.enterContext(patch("chests.route_layout", return_value=(legs, self.frame)))
 
-    def test_mounted_mimic_dismounts_lands_locks_and_attacks_before_confirmation(self):
+    def test_chest_foe_owner_confirms_mimic_without_attacker_flag(self):
+        import aiming
+        import model
+        box = chests.Chest(101,10001516,"ChestEnemies",453.68,245.72,1055.4)
+        mob = model.Monster(91785,500602,456.30,245.63,1056.69)
+        f = replace(self.frame, x=453.21,y=246.56,z=1055.07,scanned=True,in_battle=True,
+                    attackers=set(),monsters={91785:mob},foes={91785:(10001516,3863,0)})
+        choose = lambda frame: aiming.active_attacker(frame,box.point,chest=True)
+        entity,spot = choose(f)
+        self.assertEqual((entity,spot.entity,spot.object_id),(91785,91785,10001516))
+        self.assertIsNone(choose(replace(f,foes={91785:(10001517,3863,0)})))
+        self.assertIsNone(choose(replace(f,target_hp=(91785,0))))
+        self.assertIsNone(choose(replace(f,in_battle=False)))
+        self.assertIsNone(aiming.active_attacker(f,replace(box,kind="ChestSilver").point,chest=True))
+
+    def test_mimic_clear_releases_unrelated_lock_and_accepts_receipt_during_combat(self):
+        import model
+        import tracker
+        box = replace(self.box, kind="ChestEnemies")
+        driver = Mock(spot=box.point)
+        driver.finish_chest_battle.side_effect = lambda *a, **k: tracker.Driver.finish_chest_battle(driver, *a, **k)
+        mover = self.collector.mover(driver)
+        mover.keys = Mock()
+        pickup = chests.PickupInput(box, 1)
+        opened = replace(self.sample, active={5:box})
+        pickup.press(mover, opened, self.frame)
+        self.assertIsNotNone(pickup.mimic)
+        mobs = {e:model.Monster(e,500602,0,100,1) for e in (21,22,99)}
+        hit = replace(self.frame,seq=2,in_battle=True,scanned=True,locked=99,
+                      attackers={99},monsters=mobs,enemy_hp={},target_hp=(99,80),
+                      foes={21:(5,31,0),22:(5,31,1),99:(123,32,0)})
+        second = replace(hit,seq=3,enemy_hp={21:0})
+        other = replace(hit,seq=4,monsters={99:mobs[99]},foes={99:(123,32,0)})
+        driver.wait.side_effect = [second,other,replace(other,seq=5,scanned=False),replace(other,seq=6)]
+        self.feed.sample.return_value = replace(opened,ms=1800,active={},complete={5})
+        attacked = []
+        with patch("tracker.Battle") as battle, patch("tracker.log"):
+            battle.return_value.run.side_effect = lambda: attacked.append(battle.return_value.attacker)
+            self.assertTrue(self.collector.collect(mover,hit,box,(),pickup))
+            self.collector.after_pickup(mover)
+        self.assertEqual(attacked,[21,22])
+        driver.release_lock.assert_called_once()
+        driver.transfer.assert_not_called()
+        self.assertEqual(driver.spot,box.point)
+        self.assertEqual(driver.wait.call_count,4)
+
+    def test_mimic_scan_checks_all_task_attackers_even_if_camera_targets_another(self):
+        import model
+        box = replace(self.box,kind="ChestEnemies")
+        scan = chests.MimicTargets(box)
+        scan.task = lambda f,e,m: e == 42
+        mobs = {e:model.Monster(e,500602,0,100,2) for e in (42,43,44)}
+        hit = replace(self.frame,seq=2,in_battle=True,scanned=True,locked=43,
+                      attackers={42,43},monsters=mobs,enemy_hp={44:0},
+                      foes={42:(12,31,0),43:(123,32,0),44:(5,31,0)})
+        self.assertEqual(scan.choose(hit)[0],42)
+        self.assertEqual(scan.choose(replace(hit,seq=3,attackers={43}))[0],42)
+        empty = replace(hit,seq=4,monsters={43:mobs[43]},foes={43:(123,32,0)},enemy_hp={})
+        for f in (empty,empty,replace(empty,seq=5,scanned=False)):
+            self.assertIsNone(scan.choose(f))
+            self.assertFalse(scan.cleared)
+        self.assertEqual(scan.choose(replace(hit,seq=6))[0],42)
+        self.assertIsNone(scan.choose(replace(hit,seq=7,enemy_hp={42:0,44:0})))
+        self.assertTrue(scan.cleared)
+
+    def test_mounted_chest_aggro_dismounts_lands_and_attacks_before_lock(self):
         import combat
         import model
         import tracker
@@ -964,7 +1371,7 @@ class ChestTests(TestCase):
                 sim.f = replace(sim.f, mount=0, grounded=False)
             elif key == "left":
                 self.assertTrue(sim.f.grounded)
-                self.assertEqual(sim.f.locked, 94401)
+                self.assertEqual(sim.f.locked, 0)
                 sim.f = replace(sim.f, locked=0, in_battle=False, monsters={}, attackers=set())
 
         def wait(predicate=lambda f: True, *args, **kwargs):
@@ -986,11 +1393,31 @@ class ChestTests(TestCase):
             patch("tracker.log"),
         ):
             self.assertTrue(self.collector.collect(mover, riding, self.box, ()))
-        self.assertEqual(events, [ord("F"), ord("T"), "middle", "left"])
+        self.assertEqual(events, [ord("F"), ord("T"), "left"])
         self.assertTrue(driver.prepare_opener.call_args.kwargs["confirmed_idle"])
         self.assertFalse(sim.held)
 
+    def test_chest_ignores_transit_aggro_and_uses_actual_feet_at_arrival(self):
+        mover = self.collector.mover(Mock(spot=self.box.point))
+        mover.pickup = chests.PickupInput(self.box, 1)
+        far = replace(self.riding, in_battle=True, mount_feet=(0,108,1))
+        self.assertFalse(mover.needs_battle(far))
+        self.assertFalse(mover.combat_blocks_mount(far))
+        self.assertTrue(mover.travel_clear(far))
+        self.assertTrue(mover.needs_battle(replace(far, mount_feet=(0,103,1))))
+        mover.pickup = chests.PickupInput(replace(self.box,kind="ChestEnemies"), 1, last_press=900)
+        self.assertTrue(mover.needs_battle(far))
+
+    def test_silver_receipt_does_not_start_nearby_combat(self):
+        mover = self.collector.mover(Mock(spot=self.box.point))
+        mover.pickup = chests.PickupInput(self.box, 1, last_press=900)
+        mover.d.wait.return_value = replace(self.frame, in_battle=True)
+        self.collector.after_pickup(mover)
+        mover.d.finish_chest_battle.assert_not_called()
+
     def test_delayed_enemy_on_last_box_uses_saved_plan_after_confirmed_pickup(self):
+        self.box = replace(self.box, kind="ChestEnemies")
+        self.sample = replace(self.sample, active={5:self.box})
         driver = Mock(spot=self.box.point)
         self.local_route(driver)
         hit = replace(self.frame, seq=3, in_battle=True)
@@ -1058,11 +1485,11 @@ class ChestTests(TestCase):
 
     def test_other_prompt_after_w_blocks_interaction(self):
         self.feed.sample.side_effect = [
-            replace(self.sample, ready=0),
+            *self.landing_samples(),
             replace(self.sample, ready=7, ms=1250),
             replace(self.sample, active={}, complete={5}, ms=1350),
         ]
-        self.assertTrue(self.collector.collect(self.mover, self.frame, self.box, ()))
+        self.assertTrue(self.collector.collect(self.mover, self.riding, self.box, ()))
         self.mover.keys.assert_any_call({ord("W")})
         self.mover.d.key.assert_not_called()
 
@@ -1071,7 +1498,7 @@ class ChestTests(TestCase):
             *(replace(self.sample, ready=0, ms=t) for t in (1000, 1000, 1100, 1250, 1400, 1500)),
             replace(self.sample, ms=1800, active={}, complete={5}),
         ]
-        self.assertTrue(self.collector.collect(self.mover, self.frame, self.box, ()))
+        self.assertTrue(self.collector.collect(self.mover, self.riding, self.box, ()))
         self.mover.d.key.assert_not_called()
         self.mover.d.scroll_interaction.assert_not_called()
         self.mover.board.assert_not_called()
@@ -1106,7 +1533,7 @@ class ChestTests(TestCase):
             menu(1400, 2), menu(1650, 2), menu(1750, 2),
             replace(self.sample, ms=1800, active={}, complete={5}),
         ]
-        self.assertTrue(self.collector.collect(self.mover, self.frame, self.box, ()))
+        self.assertTrue(self.collector.collect(self.mover, self.riding, self.box, ()))
         self.assertEqual([c.args for c in self.mover.d.scroll_interaction.call_args_list], [(-1,), (-1,)])
         self.mover.d.key.assert_called_once_with(ord("F"))
 
@@ -1115,7 +1542,7 @@ class ChestTests(TestCase):
         for header in ("1000,0,1,2,0,5,0", "1300,0,1,1,0,0", "1700,5,1,0,0,5", "2000,5,1,-1,5"):
             line = f"101,101,{header};5,ChestSilver,0,100,1,1"
             f = replace(self.frame, motion_ms=int(header.split(",")[0]))
-            pickup.press(self.mover, chests.decode(line, f))
+            pickup.press(self.mover, chests.decode(line, f), replace(f, mount=6))
         self.mover.d.scroll_interaction.assert_called_once_with(1)
         self.mover.d.key.assert_not_called()
 
@@ -1235,6 +1662,34 @@ class ChestTests(TestCase):
         driver.transfer.assert_not_called()
         self.assertFalse(self.daily.read())
 
+    def test_system_stall_changes_pad_once_and_requires_a_real_receipt(self):
+        import daily_chests
+        self.enterContext(patch.object(daily_chests, "DATA", self.tmp))
+        pin = list(daily_chests.Board(101, {}, {}).boxes.values())[25]
+        box = replace(pin, id=12345)
+        stops = {box.id:box}
+        for success, failure in ((False,chests.SectionBlocked("无法续算")),
+                                 (False,chests.ChestFlightStalled("起飞停滞", departure=True)),
+                                 (True,chests.ChestFlightStalled("起飞停滞", departure=True))):
+            with self.subTest(success=success,failure=failure):
+                board = daily_chests.Board(101, stops, {})
+                leg, = board.route(True)
+                other, replacement = board.restart(box.id, excluded={leg.node})
+                driver = Mock(mixed=None)
+                driver.prepare_opener.return_value = driver.prepare_segment_retry.return_value = self.frame
+                self.collector.snapshot = Mock(return_value=(self.frame, replace(self.sample,active=stops)))
+                self.collector.collect = Mock(return_value=True)
+                self.collector.after_pickup = Mock()
+                with (patch("chests.ChestTravel") as travel, patch("home_idle.checkpoint"),
+                      patch("daily_chests.Board", return_value=board)):
+                    travel.return_value.fly.side_effect = [failure, self.frame if success else failure]
+                    self.assertEqual(self.collector.run(driver,101,stops,landed=leg.node),int(success))
+                self.assertEqual(travel.return_value.fly.call_count, 2)
+                self.assertEqual(travel.return_value.fly.call_args.args[3][1:], replacement.points[1:])
+                self.assertEqual([c.args[2] for c in driver.transfer.call_args_list], [other])
+                self.assertEqual(self.collector.collect.call_count, int(success))
+                self.assertEqual(self.daily.read(), {(101, box.id):box} if success else {})
+
     def test_chest_recovers_while_locked_and_never_marks_a_blocked_pickup(self):
         driver = Mock()
         self.local_route(driver)
@@ -1249,6 +1704,33 @@ class ChestTests(TestCase):
         self.assertTrue(all(c.args[1] is hit for c in driver.transfer.call_args_list))
         self.assertEqual(self.collector.collect.call_count, 2)
         self.assertFalse(self.daily.read())
+
+    def test_no_backup_leaves_battle_without_replaying_or_claiming(self):
+        import daily_chests
+        self.enterContext(patch.object(daily_chests, "DATA", self.tmp))
+        pin = list(daily_chests.Board(101, {}, {}).boxes.values())[27]
+        box = replace(pin, id=54321)
+        stops = {box.id:box}
+        board = daily_chests.Board(101, stops, {})
+        leg, = board.route(True)
+        # Model a map with just one unlocked entrance to this chest.
+        board.entries = {leg.node:board.entries[leg.node]}
+        for fighting in (False,True):
+            driver = Mock(mixed=None)
+            driver.prepare_opener.return_value = self.frame
+            driver.prepare_segment_retry.return_value = replace(self.frame,in_battle=fighting)
+            self.collector.snapshot = Mock(return_value=(self.frame, replace(self.sample,active=stops)))
+            self.collector.collect = Mock()
+            self.collector.log.reset_mock()
+            with (patch("chests.ChestTravel") as travel, patch("home_idle.checkpoint"),
+                  patch("daily_chests.Board", return_value=board)):
+                travel.return_value.fly.side_effect = chests.ChestFlightStalled("起飞停滞", departure=True)
+                self.assertEqual(self.collector.run(driver,101,stops,landed=leg.node),0)
+            travel.return_value.fly.assert_called_once()
+            self.assertEqual(driver.transfer.call_count,int(fighting))
+            self.assertTrue(any("待复查宝箱 #1" in c.args[0] for c in self.collector.log.call_args_list))
+            self.collector.collect.assert_not_called()
+            self.assertFalse(self.daily.read())
 
     def test_stalled_mimic_after_confirmed_pickup_escapes_without_collecting_twice(self):
         driver = Mock()
@@ -1368,7 +1850,7 @@ class ChestTests(TestCase):
 
     def test_chest_rejoin_stops_at_live_prompt(self):
         driver = Mock(spot=self.box.point)
-        driver.wait.return_value = self.frame
+        driver.wait.return_value = self.riding
         mover = chests.ChestTravel(driver, Mock(), transit=True)
         mover.rejoin_route = True
         mover.pickup = chests.PickupInput(self.box, 1)
@@ -1377,7 +1859,7 @@ class ChestTests(TestCase):
         mover.keys = Mock()
         mover.restore_ride = Mock(side_effect=AssertionError("unexpected mount"))
         line = [chests.XYZ(0, 100, -50), self.box.point]
-        self.assertIs(mover.fly(self.frame, self.box.point, (), line), self.frame)
+        self.assertIs(mover.fly(self.riding, self.box.point, (), line), self.riding)
         driver.key.assert_called_once_with(ord("F"))
         self.assertFalse(mover.flying)
 
@@ -1391,15 +1873,173 @@ class ChestTests(TestCase):
             mover.fly(self.frame, goal, ())
             mover.approach.assert_called_with(self.frame, goal, keep_mount=True)
 
-    def test_collect_on_foot_approaches_without_remount(self):
+    def test_mimic_brakes_dismounts_and_rechecks_selection_on_land(self):
+        box = replace(self.box, kind="ChestEnemies")
+        seen = replace(self.sample, active={5:box})
         self.feed.sample.side_effect = [
-            replace(self.sample, ready=0), self.sample, replace(self.sample, complete={5}),
+            seen, seen, replace(seen, ms=1100, ready=7), replace(seen, ms=1200),
+            replace(seen, ms=1300, complete={5}),
         ]
-        start = replace(self.frame, z=-12, mount=0)
-        self.assertTrue(self.collector.collect(self.mover, start, self.box, ()))
-        self.mover.board.assert_not_called()
-        self.mover.sprint.assert_called_once()
+        driver = Mock(spot=box.point)
+        mover = self.collector.mover(driver)
+        mover.used_forward = True
+        mover.keys = Mock()
+        mover.board = Mock(side_effect=AssertionError("unexpected summon"))
+        driver.wait.return_value = self.frame
+        mover.next = Mock(return_value=self.frame)
+        events = []
+        driver.key.side_effect = lambda code: events.append((chr(code),self.feed.sample.call_count))
+        self.assertTrue(self.collector.collect(mover, self.riding, box, ()))
+        self.assertEqual(events, [("W",1),("T",1),("F",4)])
+
+    def test_mimic_fast_prompt_stops_flight_without_opening(self):
+        box = replace(self.box, kind="ChestEnemies")
+        sample = replace(self.sample, active={5:box})
+        self.feed.sample.return_value = sample
+        mover = self.collector.mover(Mock(spot=box.point))
+        mover.keys = Mock()
+        mover.pickup_feed, mover.pickup = self.feed, chests.PickupInput(box, 1)
+        mover._approaching = True
+        self.assertTrue(mover._prompt_tick(self.riding))
+        self.assertTrue(mover.fixed_interaction(self.riding))
+        for frame in (self.riding, replace(self.frame, grounded=False), replace(self.frame, swimming=True)):
+            mover.pickup.press(mover, sample, frame)
+            mover.pickup.press(mover, replace(sample, ready=7, choices=(7,5), selected=0), frame)
+        mover.d.key.assert_not_called()
+        mover.d.scroll_interaction.assert_not_called()
+
+    def test_mimic_new_prompt_during_landing_wait(self):
+        box = replace(self.box, kind="ChestEnemies")
+        mover = self.collector.mover(Mock(spot=box.point))
+        mover.pickup_feed, mover.pickup = self.feed, chests.PickupInput(box, 1, dismount_ms=1000)
+        mover.keys = Mock()
+        seen = replace(self.sample, active={5:box})
+        self.feed.sample.side_effect = [seen,replace(seen,ms=1050),replace(seen,ms=1100)]
+        self.assertFalse(mover._prompt_tick(self.frame))
+        self.assertFalse(mover._prompt_tick(replace(self.frame,grounded=False)))
+        mover.d.key.assert_not_called()
+        self.assertTrue(mover._prompt_tick(self.frame))
+        mover.d.key.assert_called_once_with(ord("F"))
+
+    def test_mimic_on_foot_walks_to_prompt_and_never_remounts(self):
+        self.mover.walk_to_interaction = chests.Travel.walk_to_interaction.__get__(self.mover)
+        self.mover.check_walk.return_value = None
+        box = replace(self.box, kind="ChestEnemies")
+        seen = replace(self.sample, active={5:box})
+        self.feed.sample.side_effect = [replace(seen, ready=0),seen,replace(seen, complete={5})]
+        self.assertTrue(self.collector.collect(self.mover, self.frame, box, ()))
+        self.mover.keys.assert_any_call({ord("W")})
         self.mover.d.key.assert_called_once_with(ord("F"))
+        self.mover.board.assert_not_called()
+        self.mover.dismount.assert_not_called()
+
+    def test_swim_back_holds_shift_after_w_and_releases_on_exit(self):
+        wet = replace(self.frame, swimming=True, grounded=False)
+        shore = replace(self.frame, swimming=False)
+        for end in (shore, RuntimeError("stop")):
+            mover = self.collector.mover(Mock(spot=self.box.point))
+            steps = []
+            def keys(k=()):
+                mover.held = set(k)
+                steps.append(set(k))
+            mover.keys = keys
+            mover.d.wait.side_effect = [wet, end]
+            if end is shore:
+                self.assertIs(mover.swim_back(wet, self.box.point), shore)
+            else:
+                with self.assertRaisesRegex(RuntimeError,"stop"):
+                    mover.swim_back(wet, self.box.point)
+            fast = {ord("W"), vk.VK_SHIFT}
+            self.assertEqual(steps, [{ord("W")},fast,fast,set()])
+            self.assertFalse(mover.used_forward)
+
+    def test_water_between_chests_respects_next_transfer(self):
+        node = next(iter(chests.transfer_nodes(101)))
+        for pad in (None, node):
+            self.collector.daily = chests.Daily(self.tmp / str(pad))
+            self.mover.reset_mock()
+            other = replace(self.box, id=6, x=34)
+            boxes = {5:self.box, 6:other}
+            sample = replace(self.sample, active=boxes,ready=0)
+            wet = replace(self.frame, swimming=True, grounded=False)
+            legs = [chests.sweep.Leg(self.box.point,0,None),chests.sweep.Leg(other.point,0,pad)]
+            driver = Mock()
+            self.local_route(driver, legs)
+            self.collector.snapshot = Mock(side_effect=[(self.frame,sample),(wet,sample),(self.frame,sample)])
+            self.collector.collect = Mock(return_value=True)
+            self.collector.after_pickup = Mock()
+            self.collector.avoid = False
+            mover = self.mover
+            mover.swim_back.return_value = self.frame
+            mover.fly.return_value = self.riding
+            self.collector.mover = Mock(return_value=mover)
+            with patch("chest_routes.recorded", return_value=[]):
+                self.assertEqual(self.collector.run(driver,101,boxes),2)
+            if pad:
+                mover.swim_back.assert_not_called()
+                driver.transfer.assert_called_once_with(other.point,wet,pad)
+            else:
+                mover.swim_back.assert_called_once_with(wet,self.box.point)
+                driver.transfer.assert_not_called()
+
+    def test_final_water_exit_uses_ordinary_node(self):
+        wet = replace(self.frame,swimming=True,grounded=False)
+        driver = Mock()
+        chests.exit_water(driver,wet,Mock())
+        goal, current, node = driver.transfer.call_args.args
+        self.assertEqual(goal.world,wet.world)
+        self.assertIs(current,wet)
+        self.assertNotIn(node,chests.BOSSES)
+        self.assertNotIn(node,chests.sweep.BORDERS)
+
+    def test_collect_on_foot_remounts_then_needs_new_selected_prompt(self):
+        self.mover.board.return_value = self.riding
+        self.feed.sample.side_effect = [
+            self.sample, self.sample, replace(self.sample, ready=7, ms=1100),
+            replace(self.sample, ms=1200), replace(self.sample, ms=1300, complete={5}),
+        ]
+        self.mover.d.key.side_effect = lambda key: self.assertEqual(self.feed.sample.call_count, 4)
+        self.assertTrue(self.collector.collect(self.mover, self.frame, self.box, ()))
+        self.mover.board.assert_called_once_with(self.frame)
+        self.mover.d.key.assert_called_once_with(ord("F"))
+
+    def test_no_chest_input_without_confirmed_mount(self):
+        pickup = chests.PickupInput(self.box, 1)
+        for frame in (None, self.frame, replace(self.frame, mount=-1),
+                      replace(self.riding, in_battle=True), replace(self.riding, world=100)):
+            pickup.press(self.mover, self.sample, frame)
+            pickup.press(self.mover, replace(self.sample, ready=7, choices=(7,5), selected=0), frame)
+        self.mover.d.key.assert_not_called()
+        self.mover.d.scroll_interaction.assert_not_called()
+        self.assertEqual(pickup.presses, 0)
+
+    def test_on_foot_prompt_does_not_interrupt_a_walk_gate(self):
+        mover = self.collector.mover(Mock(spot=self.box.point))
+        mover.flying = mover.rejoin_route = True
+        mover.leg_goal = self.box.point
+        mover.pickup = chests.PickupInput(self.box, 1)
+        mover.keys = Mock()
+        mover.pickup_feed = self.feed
+        self.feed.sample.return_value = self.sample
+        with patch.object(chests.Travel, "next", return_value=self.frame):
+            self.assertIs(mover.next(self.frame), self.frame)
+        mover.d.key.assert_not_called()
+        mover.keys.assert_not_called()
+        self.assertFalse(mover.at_pickup(self.frame))
+
+    def test_unconfirmed_remount_keeps_chest_pending(self):
+        self.mover.board.return_value = self.frame
+        self.feed.sample.return_value = self.sample
+        self.assertFalse(self.collector.collect(self.mover, self.frame, self.box, ()))
+        self.mover.d.key.assert_not_called()
+
+    def test_receipt_after_mount_loss_neither_summons_nor_repeats_f(self):
+        self.mover.next.side_effect = [self.frame, self.frame]
+        self.feed.sample.side_effect = [self.sample, replace(self.sample, ms=1100),
+                                        replace(self.sample, ms=1200, complete={5})]
+        self.assertTrue(self.collector.collect(self.mover, self.riding, self.box, ()))
+        self.mover.d.key.assert_called_once_with(ord("F"))
+        self.mover.board.assert_not_called()
 
     def test_short_steep_leg_mounts_before_navigation(self):
         mover = chests.ChestTravel(Mock(spot=self.box.point), Mock(), transit=True)
@@ -1467,7 +2107,7 @@ class ChestTests(TestCase):
             self.collector.run(driver, 101, boxes)
         self.assertEqual([c.args[2].id for c in self.collector.collect.call_args_list], [2, 3, 1])
 
-    def test_system_edit_and_user_recording_reach_driver(self):
+    def test_automatic_chest_route_ignores_legacy_edit_and_recording(self):
         self.enterContext(patch("chest_routes.DATA", self.tmp))
         self.enterContext(patch("system_path.filename", return_value=self.tmp / "shape.json"))
         nodes = {333: SimpleNamespace(x=0, y=100, z=-1, id=333)}
@@ -1484,7 +2124,8 @@ class ChestTests(TestCase):
         chest_routes.save_geometry(draft)
         with patch("chests.ChestTravel") as mock:
             self.collector.run(Mock(), 101, self.sample.active)
-            self.assertTrue(any(p.y == 107 for p in mock.return_value.fly.call_args.args[3]))
+            automatic = mock.return_value.fly.call_args.args[3]
+            self.assertFalse(any(p.y == 107 for p in automatic or ()))
         capture = chest_routes.Recording(self.frame, 101, nodes, self.sample.active)
         capture.observe(replace(self.frame, x=3, z=0, motion_ms=1100))
         capture.observe(replace(self.frame, z=1, motion_ms=1200))
@@ -1497,13 +2138,13 @@ class ChestTests(TestCase):
             driver.prepare_opener.return_value = self.frame
             self.collector.run(driver, 101, self.sample.active)
             driver.transfer.assert_called_once_with(self.box.point, self.frame, 333)
-            self.assertEqual(mock.return_value.fly.call_args.args[3][1].x, 3)
+            self.assertEqual(mock.return_value.fly.call_args.args[3], automatic)
         with self.assertRaises(ValueError):
             chest_routes.recorded(book, {5: replace(self.box, x=90)}, nodes)
         book.delete(book.selected)
         self.assertEqual(chest_routes.library(101).selected, "system")
 
-    def test_page_edits_and_records(self):
+    def test_page_rebuilds_routes_without_edit_or_record_controls(self):
         app = QApplication.instance() or QApplication([])
         self.enterContext(patch("chest_routes.DATA", self.tmp))
         self.enterContext(patch("system_path.filename", return_value=self.tmp / "shape.json"))
@@ -1528,35 +2169,19 @@ class ChestTests(TestCase):
         page.daily = self.daily
         self.feed.sample.return_value = self.sample
         page.refresh()
-        page.edit()
-        self.assertTrue(page.chart.editing)
-        self.assertFalse(page.save_button.isEnabled())
-        page.chart.shape.edges[0].insert(0, 0.5, 108)
-        page.chart.edited.emit()
-        self.assertTrue(page.save_button.isEnabled())
-        page.tick()
-        page.save()
-        self.assertFalse(page.save_button.isEnabled())
-        self.assertEqual(page.chart.shape.edges[0].knots[1].y, 108)
-        page.edit()
-        page.adjust("reset")
-        page.cancel()
-        self.assertEqual(page.chart.shape.edges[0].knots[1].y, 108)
-        page.record()
-        self.assertFalse(page.save_button.isEnabled())
+        from catalogue_ui import StationDelegate
+        self.assertIsInstance(page.list.itemDelegate(),StationDelegate)
+        page.chart.picked.emit(0)
+        self.assertEqual(len(page.list.selectedIndexes()),page.list.columnCount())
+        self.assertEqual(page.chart.selected,page.rows[0])
+        self.assertFalse(page.list.item(0,1).icon().isNull())
+        for name in ("edit", "save_button", "record", "edit_btn", "mark"):
+            self.assertFalse(hasattr(page, name))
+        self.assertFalse(page.chart.editing)
         host.frame = replace(self.frame, z=1, motion_ms=1200)
         page.tick()
-        page.mark()
-        self.assertTrue(page.save_button.isEnabled())
-        page.name.setText("默认路径")
-        self.assertFalse(page.save_button.isEnabled())
-        page.name.setText("我的路径")
-        self.assertTrue(page.save_button.isEnabled())
-        page.save()
-        self.assertFalse(page.save_button.isEnabled())
-        self.assertFalse(page.busy())
-        self.assertIn(5, page.chart.tracks)
-        self.assertFalse(page.edit_btn.isEnabled())
+        self.assertFalse(page.chart.editing)
+        self.assertEqual(page.world,101)
         app.processEvents()
 
     def test_scan_launch_is_not_a_stationary_test(self):
@@ -1589,6 +2214,24 @@ class ChestTests(TestCase):
         self.assertIn("--avoid-boss", args)
         self.assertNotIn("--test", args)
 
+    def test_dry_run_obeys_frozen_transfers_without_collection(self):
+        driver = Mock()
+        driver.wait.return_value = self.frame
+        boxes = [self.box,replace(self.box,kind="ChestEnemies",id=8,x=21)]
+        layout = {101:{"boxes":[list(vars(b).values()) for b in boxes],"legs":[[5,333],[8,None]]}}
+        node = SimpleNamespace(x=10,y=100,z=1)
+        with (patch("chests.transfer_nodes",return_value={333:node}),
+              patch("chests.FixedTravel") as trip, patch("chests.Collector") as collect,
+              patch("chests.approach_zones",return_value=("avoid",))):
+            chests.run_path_test(driver,layout,True,Mock())
+        driver.transfer.assert_called_once_with(self.box.point,self.frame,333)
+        self.assertEqual(trip.return_value.run.call_count, 2)
+        self.assertIs(trip.return_value.route_test,True)
+        self.assertEqual(trip.return_value.zones,("avoid",))
+        self.assertEqual(trip.return_value.test_origin,self.box.point)
+        self.assertEqual(driver.spot,boxes[-1].point)
+        collect.assert_not_called()
+
     def test_page_map_selection_does_not_limit_sweep_or_edit_path(self):
         app = QApplication.instance() or QApplication([])
         host = SimpleNamespace(
@@ -1597,7 +2240,8 @@ class ChestTests(TestCase):
             tasks=None,
             stop=Mock(),
             running=Mock(),
-            ready_reason=lambda world: "",
+            ready_reason=lambda world, **kwargs: "",
+            message=SimpleNamespace(text=lambda: "测试结束"),
             boss_settings=SimpleNamespace(avoid=True),
         )
         host.preview_check = QCheckBox()
@@ -1612,14 +2256,34 @@ class ChestTests(TestCase):
         page.refresh()
         self.assertTrue(page.go.isEnabled())
         self.assertEqual(page.left_count(), 2)
+        self.assertFalse(hasattr(page, "avoid_check"))
+        self.assertFalse(hasattr(page,"terrain_check"))
+        self.assertFalse(hasattr(page,"scan_ground"))
         page.tabs.button(100).click()
         app.processEvents()
-        self.assertEqual(len(page.chart.inactive), 47)
+        self.assertFalse(page.chart.inactive)
+        self.assertEqual(page.list.rowCount(), 1)
+        self.assertTrue(all(s.kind in chests.TARGET_KINDS for s in page.chart.route))
         self.assertIn(self.remote.point, page.chart.route)
         self.assertFalse(page.chart.editing)
-        page.chart.picked.emit(47)
-        self.assertEqual(page.list.currentRow(), 47)
+        page.chart.picked.emit(0)
+        self.assertEqual(page.list.currentRow(), 0)
         self.assertEqual(page.chart.selected, self.remote.point)
+        label = f"{self.remote.point.title}{page.chart.chest_numbers[self.remote.id]}"
+        self.assertEqual(page.list.item(0, 1).text(), label)
+        self.assertEqual(page.list.item(0, 0).text(), "1")
+        self.assertTrue(page.detail.text().startswith(label))
+        with patch("launch.start", return_value=Mock()) as start:
+            page.test_path_button.click()
+        start.assert_called_once_with(None, chest_route="sample", avoid_boss=True, test_path=True)
+        self.assertEqual(list(page.run_layouts), [100])
+        self.assertEqual(page.run_layouts[100]["numbers"][str(self.remote.id)],
+                         page.chart.chest_numbers[self.remote.id])
+        self.assertTrue(page.testing)
+        self.assertFalse(page.test_path_button.isEnabled())
+        host.worker = None
+        page.tick()
+        host.running.reset_mock()
         host.frame = replace(self.frame, mode="map")
         page.tick()
         self.assertFalse(page.go.isEnabled())

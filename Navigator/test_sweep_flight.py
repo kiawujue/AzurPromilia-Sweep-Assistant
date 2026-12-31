@@ -214,7 +214,7 @@ class SweepFlightTests(TestCase):
 
     def test_dragon_leg_fights_before_summoning(self):
         start = replace(self.air, mount=0, in_battle=True)
-        clear = replace(start, in_battle=False, grounded=True, mount_controls=True)
+        clear = replace(start, in_battle=False, grounded=True, mount_controls=True, mount_permission="ready")
         self.travel.battle_check = Mock(return_value=clear)
         self.travel.next.side_effect = [clear, replace(self.air, z=7), replace(self.air, z=70)]
         end = self.travel.approach(start, XYZ(0, 100, 70.9), keep_mount=True)
@@ -231,8 +231,8 @@ class SweepFlightTests(TestCase):
             replace(start, z=2),
             replace(start, z=3, in_battle=False),
             replace(start, z=4, in_battle=False),
-            replace(start, z=5, in_battle=False, grounded=True, mount_controls=True),
-            replace(start, z=6, in_battle=False, grounded=True, mount_controls=True),
+            replace(start, z=5, in_battle=False, grounded=True, mount_controls=True, mount_permission="ready"),
+            replace(start, z=6, in_battle=False, grounded=True, mount_controls=True, mount_permission="ready"),
             replace(self.air, z=7),
             replace(self.air, z=70),
         ]
@@ -269,7 +269,7 @@ class SweepFlightTests(TestCase):
         self.assertFalse(self.travel.held)
 
     def test_cleared_station_can_take_off_while_unrelated_enemy_keeps_aggro(self):
-        foot = replace(self.air, mount=0, grounded=True, mount_controls=True, in_battle=True,
+        foot = replace(self.air, mount=0, grounded=True, mount_controls=True, mount_permission="ready", in_battle=True,
                        scanned=True, attackers={77}, monsters={77: Monster(77, 500002, 0, 100, 1)})
         self.driver.departing = True
         self.travel.sweep_leg = True
@@ -285,7 +285,7 @@ class SweepFlightTests(TestCase):
         self.assertTrue(self.travel.needs_battle(foot))
 
     def test_projectile_breaks_hold_then_waits_for_standing_before_retry(self):
-        foot = replace(self.air, mount=0, grounded=True, mount_controls=True, in_battle=False)
+        foot = replace(self.air, mount=0, grounded=True, mount_controls=True, mount_permission="ready", in_battle=False)
         down = replace(foot, mount_controls=False)
         self.travel.sweep_leg = True
         del self.travel.next
@@ -314,7 +314,7 @@ class SweepFlightTests(TestCase):
     def test_new_battle_interrupts_mount_hold_without_four_idle_retries(self):
         foot = replace(self.air, mount=0, in_battle=False)
         hit = replace(foot, in_battle=True)
-        self.travel.next.side_effect = [replace(foot, grounded=True, mount_controls=True), hit]
+        self.travel.next.side_effect = [replace(foot, grounded=True, mount_controls=True, mount_permission="ready"), hit]
         result = self.travel.restore_ride(foot, XYZ(0, 100, 71), initial=True)
         self.assertIs(result, hit)
         self.assertEqual([keys for keys in self.events if keys], [{vk.VK_SPACE}])
@@ -1137,12 +1137,13 @@ class SweepFlightTests(TestCase):
                             avoid_boss=avoid,
                             include_boss=include,
                         )
-                        self.assertEqual(flight.call_count, int(avoid))
-                        run = travel_class.return_value.run
-                        if avoid and (not include or pet != 500057):
-                            self.assertGreater(len(run.call_args.args[0].points), 2)
+                        flight.assert_not_called()
+                        mover = travel_class.return_value
+                        mover.run.assert_called_once_with()
+                        if avoid:
+                            self.assertEqual(mover.zones, tracker.zones_for(start.world, pet if include else None))
                         else:
-                            run.assert_called_once_with()
+                            self.assertNotIn("zones", vars(mover))
 
     def test_low_detour_retains_terrain_clearance(self):
         with patch.object(safe_route, "zones_for", return_value=(Zone(0, 100, 0),)):

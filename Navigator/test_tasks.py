@@ -22,6 +22,29 @@ from test_combat import state
 
 
 class TaskTests(TestCase):
+    def test_stop_button_can_skip_pending_menu_confirmation(self):
+        from run_log import RunLog
+        q = QApplication.instance() or QApplication([])
+        panel = RunLog(None)
+        host = SimpleNamespace(tasks=None,editor=None,worker=True,run_log=panel,
+                               chest_page=None,egg_page=None,message=Mock())
+        host.stop = lambda: app.App.stop(host)
+        panel.stop.clicked.connect(lambda: app.App.stop_from_log(host))
+        with TemporaryDirectory() as tmp, patch("app.CANCEL",Path(tmp)/"cancel.flag"):
+            panel.begin("野生宝箱",worker=False)
+            panel.stop.click()
+            self.assertTrue(panel.stop.isEnabled())
+            self.assertEqual(panel.stop.text(),"跳过暂停等待")
+            self.assertEqual(app.CANCEL.read_bytes(),b"")
+            panel.stop.click()
+            self.assertEqual(app.CANCEL.read_bytes(),b"skip-pause")
+            self.assertFalse(panel.stop.isEnabled())
+            panel.begin("新一轮",worker=False)
+            self.assertTrue(panel.stop.isEnabled())
+            self.assertFalse(panel.stopping)
+            self.assertEqual(panel.stop.text(),"停止运行")
+        panel.close()
+
     def test_authorization_only_on_unelevated_start(self):
         with (
             patch.object(launch, "is_elevated", side_effect=[False, True]),
@@ -120,8 +143,7 @@ class TaskTests(TestCase):
                 u.by_family.click()
                 u.search.setText("迅狼")
                 entry = u.book[u.world, u.mode][u.pet]
-                tasks.library(u.world, u.mode, u.pet).save("用户路径", [entry.legs[0].spot.line])
-                u.load_user_path(select=True)
+                self.assertTrue(entry.legs)
                 u.pages.button(1).click()
                 self.assertFalse(u.editor.isWindow())
                 with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
@@ -135,7 +157,7 @@ class TaskTests(TestCase):
                 self.assertEqual(u.stack.currentIndex(), 2)
                 t.name.setText("巡回")
                 t.show_add()
-                t.route.setCurrentIndex(1)
+                self.assertFalse(hasattr(t,"route"))
                 t.append()
                 t.show_add()
                 t.append()
@@ -152,7 +174,8 @@ class TaskTests(TestCase):
                 start.side_effect = start_worker
                 t.run()
                 self.assertEqual(start.call_count, 1)
-                self.assertEqual(len(start.call_args.kwargs["sweep"]), 1)
+                self.assertEqual(start.call_args.kwargs["sweep"],[l.spot.line for l in entry.legs])
+                self.assertTrue(start.call_args.kwargs["system"])
                 finished.return_value = False
                 t.tick()
                 self.assertEqual(start.call_count, 1)
@@ -200,14 +223,8 @@ class TaskTests(TestCase):
                 self.assertEqual(restored.items, t.items)
                 self.assertEqual(restored.interval.value(), 30)
                 u.pages.button(0).click()
-                with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
-                    u.delete_path()
-                self.assertEqual(u.picker.count(), 0)
-                self.assertTrue(u.system.isChecked())
-                u.pages.button(2).click()
-                t.run()
-                self.assertFalse(t.active)
-                self.assertIn("已删除", t.status.text())
+                self.assertFalse(hasattr(u,"delete_path"))
+                self.assertTrue(all(it[3] is None for it in t.items))
                 self.assertEqual(start.call_count, 9)
             finally:
                 u.close()
@@ -251,6 +268,45 @@ class BossTaskTests(TestCase):
         }
         return item
 
+    def test_quota_worker_owns_exact_boss_only_in_either_order(self):
+        import boss_sweep as bs
+        import route_overview as ro
+        import task_paths as tp
+        self.host.kibo = SimpleNamespace(by_world={})
+        queue = [0, tasks.BOSS, 0, ["normal"]]
+        for mode in (book.NAME,book.FAMILY):
+            item = self.entry([self.boss,self.regular],Policy(True,True),mode)
+            for items in ([item,queue],[queue,item]):
+                args = tasks.resolve_task(self.host,item,items=items)
+                self.assertEqual(args["sweep"],[self.regular.line])
+                self.assertTrue(args["transfers"][0])
+                self.assertFalse(args["include_boss"])
+                self.assertEqual([r[0] for r in tasks.scheduled_stops(self.host,items)],[self.regular.line])
+                for mixed in (False,True):
+                    groups, errors = ro.schedule(self.host,items,100,mixed=mixed)
+                    self.assertFalse(errors)
+                    links = list(tp.layout(groups, 30 if mixed else None,single=mixed,nodes=self.nodes))
+                    owners = [l.stop.kind for l in links if l.stop.point.object_id==self.boss.object_id]
+                    self.assertEqual(owners,["BOSS 扫荡"])
+            self.assertIn(self.boss.line,tasks.resolve_task(self.host,item,items=[item,[0,tasks.BOSS,0,["elite"]]])["sweep"])
+            self.assertIn(self.boss.line,tasks.resolve_task(self.host,item)["sweep"])
+        item = self.entry([self.boss],Policy(True,True))
+        self.assertEqual(tasks.resolve_task(self.host,item,items=[item,queue])["sweep"],[])
+        self.host.frame = model.Frame(1,100,0,0,0,100,100,"play",boss_counts={self.boss.object_id:(0,False)})
+        groups, errors = ro.schedule(self.host,[item,queue],100,mixed=True)
+        self.assertFalse(errors)
+        self.assertFalse(any(l.stop.point.object_id==self.boss.object_id for g in groups for l in g))
+        head = replace(self.boss,kind="日常BOSS",object_id=123456789)
+        self.assertTrue(bs.owns(head,["daily"]))
+        self.assertFalse(bs.owns(head,["normal"]))
+
+    def test_family_member_in_reserved_arena_keeps_its_own_stop(self):
+        ordinary = replace(self.regular,x=self.boss.x+5,y=self.boss.y,z=self.boss.z)
+        item = self.entry([self.boss,ordinary],Policy(True,True),book.FAMILY)
+        args = tasks.resolve_task(self.host,item,items=[item,[0,tasks.BOSS,0,["normal"]]])
+        self.assertEqual(args["sweep"],[ordinary.line])
+        self.assertTrue(args["transfers"][0])
+
     def test_item_flags_reach_launcher_independently(self):
         with (
             patch.object(launch, "game_pid", return_value=1),
@@ -293,48 +349,24 @@ class BossTaskTests(TestCase):
                     flags = start.call_args.kwargs["lpParameters"].split()
                     self.assertEqual(commands.intersection(flags), expected)
 
-    def test_user_paths_are_blocked_intact_and_reusable(self):
+    def test_obsolete_route_id_cannot_override_the_system_boss_policy(self):
         a, b = self.regular, self.boss
         item = self.entry([a, b], Policy(False, False))
-        lib = tasks.library(*item[:3])
-        path = [a.line, [a.x, a.z], b.line]
-        lib.save("手绘", path)
-        lib.save(
-            "录制",
-            {
-                "schema": 2,
-                "sections": [
-                    {
-                        "lines": [b.line],
-                        "cuts": [0, 1],
-                        "node": 1000001,
-                        "points": [
-                            {"x": b.x + dx, "y": b.y, "z": b.z, "riding": True} for dx in (2, 0)
-                        ],
-                    }
-                ],
-            },
-        )
-        original = lib.file.read_bytes()
-        for key in lib.records:
-            with self.assertRaisesRegex(ValueError, "用户路径.*扫荡 BOSS"):
-                tasks.resolve_task(self.host, [*item[:3], key])
-        self.entry([a, b], Policy(True, True))
-        draw, recorded = [tasks.resolve_task(self.host, [*item[:3], key]) for key in lib.records]
-        self.assertEqual(draw["drawing"], path)
-        self.assertEqual(recorded["recorded"], lib.selected)
-        for key, original_plan in zip(lib.records, (draw, recorded)):
-            self.assertEqual(tasks.resolve_task(self.host, [*item[:3], key], mixed=True), original_plan)
-        self.assertEqual(tasks.resolve_task(self.host, item, mixed=True),
-                         tasks.resolve_task(self.host, item))
-        self.assertEqual(lib.file.read_bytes(), original)
+        key = [*item[:3],"legacy"]
+        baseline = tasks.resolve_task(self.host,item)
+        self.assertEqual(baseline["sweep"],[a.line])
+        self.assertEqual(tasks.resolve_task(self.host,key),baseline)
+        self.entry([a,b],Policy(True,True))
+        enabled = tasks.resolve_task(self.host,key,mixed=True)
+        self.assertEqual(enabled,tasks.resolve_task(self.host,item))
+        self.assertIn(b.line,enabled["sweep"])
+        self.assertTrue(enabled["system"])
+        self.assertNotIn("recorded",enabled)
 
     def test_other_boss_zone_blocks_user_stop_even_when_boss_sweeps_enabled(self):
         item = self.entry([self.nearby], Policy(True, True))
-        lib = tasks.library(*item[:3])
-        lib.save("穿越", [self.nearby.line])
-        item[3] = lib.selected
-        with self.assertRaisesRegex(ValueError, "绕开其他 BOSS"):
+        item[3] = "legacy"
+        with self.assertRaisesRegex(ValueError, "BOSS"):
             tasks.resolve_task(self.host, item)
         self.entry([self.nearby], Policy(True, False))
         self.assertEqual(tasks.resolve_task(self.host, item)["sweep"], [self.nearby.line])
@@ -364,10 +396,8 @@ class BossTaskTests(TestCase):
         item = self.entry([stop], Policy(False, True))
         with self.assertRaisesRegex(ValueError, "BOSS"):
             tasks.resolve_task(self.host, item)
-        lib = tasks.library(*item[:3])
-        lib.save("同族首领附近", [stop.line])
-        item[3] = lib.selected
-        with self.assertRaisesRegex(ValueError, "绕开其他 BOSS"):
+        item[3] = "legacy"
+        with self.assertRaisesRegex(ValueError, "BOSS"):
             tasks.resolve_task(self.host, item)
         for policy in (Policy(False, False), Policy(True, True)):
             self.entry([stop], policy)
@@ -444,13 +474,15 @@ class BossTaskTests(TestCase):
             driver.wait.side_effect = [present, present, frame]
             driver.run_sweep([boss.line], boss.pet, [boss.line], pin.id, [pin.id], avoid_boss=True)
             driver.wait.side_effect = None
-            self.assertTrue(legs.call_args.kwargs["include_boss"])
-            self.assertEqual(flight.call_args.kwargs["pet"], boss.pet)
+            legs.assert_not_called()
+            flight.assert_not_called()
+            self.assertEqual(travel.return_value.zones, tracker.zones_for(boss.world, boss.pet))
             travel.return_value.run.assert_called_once()
             driver.run_sweep(
                 [self.regular.line], self.regular.pet, avoid_boss=True, include_boss=False
             )
             self.assertFalse(plan.call_args.kwargs["include_boss"])
-            self.assertFalse(legs.call_args.kwargs["include_boss"])
-            self.assertIsNone(flight.call_args.kwargs["pet"])
+            legs.assert_not_called()
+            flight.assert_not_called()
+            self.assertEqual(travel.return_value.zones, tracker.zones_for(self.regular.world, None))
             fight.assert_not_called()

@@ -5,13 +5,14 @@ import math
 from functools import lru_cache
 from hashlib import sha256
 
-from following import XYZ
+from following import FLIGHT_HEIGHT, MOUNT_DISTANCE, XYZ
 from userdata import BASE, DATA
 
-VERSION = 1
+VERSION = 2
 FOLDER = DATA / "routes"
 DISABLED = FOLDER / "disable-auto-avoidance"
 ALTITUDE = 5.5
+CHEST_KEY_HEIGHT = 5.0
 
 
 def key(a, b):
@@ -37,8 +38,14 @@ def erase_loops(points):
     return tuple(chain)
 
 
+@lru_cache(maxsize=8)
+def _filenames(base, folder, world):
+    return (base / "maps" / f"air_routes_{world}.json",
+            folder / f"air-routes-v{VERSION}-{world}.json")
+
+
 def cache_file(world):
-    return FOLDER / f"air-routes-v{VERSION}-{world}.json"
+    return _filenames(BASE, FOLDER, world)[1]
 
 
 @lru_cache(maxsize=4)
@@ -58,7 +65,7 @@ def atlas(world):
 
 
 def catalog(world):
-    return _read(BASE / "maps" / f"air_routes_{world}.json", world)
+    return _read(_filenames(BASE, FOLDER, world)[0], world)
 
 
 def endpoints(name):
@@ -99,16 +106,20 @@ def needs_survey(world, name):
             bool(revision and cache.get("checked", {}).get(name) != revision))
 
 
+def provisional(data, name):
+    return any(name in data.get(group, ()) for group in ("local", "low_roofs", "provisional", "refine", "partial"))
+
+
 def generation_pending(world, name):
     """An installed route is final unless the atlas marks it as provisional."""
     if blocked(world, name) or changed_contacts(world, name):
         return True
     if not needs_survey(world, name):
         return False
-    if name in additions(world) or name not in atlas(world):
+    if uses_local_path(world, name) or name not in atlas(world):
         return True
     data = catalog(world)
-    return any(name in data.get(group, ()) for group in ("local", "low_roofs", "provisional", "refine", "partial"))
+    return data.get("direct_baselines", False) or provisional(data, name)
 
 
 def survey_path(world, a, b):
@@ -201,7 +212,15 @@ def additions(world):
         # unique off-atlas geometry available for preview and regeneration.
         checked, graph = cache.get("checked", {}), cache.get("graph", {})
         for name in paths.keys() & data.get("paths", {}).keys():
-            if checked.get(name) != revision and graph.get(name) != revision:
+            if checked.get(name) == revision:
+                continue
+            # A graph hint can predate a corrected flight in the same body
+            # revision. Keep local measurements, including unfinished sweeps,
+            # but never let an untouched remote hint undo a final atlas route.
+            if (graph.get(name) != revision
+                    or (not cache.get("passage_edges", {}).get(name)
+                        and name not in cache.get("contacts", {})
+                        and not provisional(data, name))):
                 del paths[name]
     return paths
 
@@ -213,6 +232,19 @@ def mounted_stop(world, p):
     stops = catalog(world).get("mounted_stops")
     row = stops and stops.get(position(p))
     return XYZ(*row) if row else None
+
+
+def has_endpoint(world, p):
+    """A measured or rejected live pin must take precedence over an estimate."""
+    name = position(p)
+    for table in (catalog(world), _read(cache_file(world), world)):
+        if name in table.get("landings", {}) or name in table.get("mounted_stops", {}):
+            return True
+        for field in ("paths", "blocked"):
+            if any(edge.startswith(name + ",") or edge.endswith("," + name)
+                   for edge in table.get(field, {})):
+                return True
+    return False
 
 
 def connects_hover(stop, gate):
@@ -228,10 +260,19 @@ def landing(world, p):
         return stop
     name = position(p)
     data, cache = catalog(world), _read(cache_file(world), world)
-    newer = (data.get("body", 0) and cache.get("landing_revision", {}).get(name) != data["body"])
+    # A former sweep may stop on a roof or too close to a branch. Retire
+    # that one contact, while retaining any different local measurement.
+    retired = data.get("superseded_landings", {}).get(name)
+    newer = ((data.get("body", 0) and cache.get("landing_revision", {}).get(name) != data["body"])
+             or (retired is not None and retired == cache.get("landings", {}).get(name)))
     for table in ((data, cache) if newer else (cache, data)):
         try:
             pos = XYZ(*table["landings"][name])
+            # Old local sweeps could save a clear roof above an interaction.
+            # Transfer pads and ordinary route markers can be on higher decks.
+            if (table is cache and pos.y - p.y > CHEST_KEY_HEIGHT
+                    and name in cache.get("hover_pins", ())):
+                continue
             if pos.flat(p) <= 3.02 and -0.02 <= pos.y - p.y <= 8.02:
                 return pos
         except (TypeError, ValueError, KeyError, OverflowError):
@@ -241,34 +282,65 @@ def landing(world, p):
 
 def hover_stops(world):
     """Include only current generated chest stops and fixed atlas stops."""
-    stops = {name: XYZ(*row) for name, row in catalog(world).get("mounted_stops", {}).items()}
+    data = catalog(world)
+    stops = {name: XYZ(*row) for name, row in data.get("mounted_stops", {}).items()}
     cache = _read(cache_file(world), world)
-    for name in cache.get("hover_pins", ()):
-        if name not in stops:
-            pin = XYZ(*map(float, name.split(",")))
-            contact = landing(world, pin)
-            if contact.distance(pin) > .01:
-                stops[name] = contact
+    local = set(cache.get("hover_pins", ()))
+    for name in local.union(data.get("hover_pins", ())):
+        if name in stops:
+            continue
+        pin = XYZ(*map(float, name.split(",")))
+        contact = landing(world, pin)
+        # A bundled hover is valid at its recorded position only. Do not
+        # put a newly surveyed ground entrance into precision flight mode.
+        if name not in local and data.get("landings", {}).get(name) != [contact.x, contact.y, contact.z]:
+            continue
+        if contact.distance(pin) > .01 and abs(contact.y - pin.y) <= CHEST_KEY_HEIGHT:
+            stops[name] = contact
     return stops
+
+
+def uses_local_path(world, name):
+    """Keep local measurements except for an exact, known failed sweep."""
+    local = additions(world)
+    if name not in local:
+        return False
+    data = catalog(world)
+    contacts = data.get("contacts", {}).get(name)
+    if not contacts or name not in atlas(world) or provisional(data, name):
+        return True
+    # A collision sweep can miss a low branch. Only retire the exact
+    # sequence that failed in flight. A later re-survey with even one
+    # different bend still wins and the local file is never rewritten.
+    if not needs_survey(world, name) and data.get("superseded", {}).get(name) != local[name]:
+        previous = _read(cache_file(world), world).get("contacts", {}).get(name)
+        if not previous or previous == contacts:
+            return True
+    # Compare the two physical stops, not just the marker IDs. A different
+    # landing still needs a local sweep. Keep the partial work in the cache.
+    a, b = endpoints(name)
+    return contacts != key(landing(world, a), landing(world, b))
 
 
 def changed_contacts(world, name):
     """A shared landing can move after another corridor has been checked."""
     cache = _read(cache_file(world), world)
-    if name in additions(world):
+    if uses_local_path(world, name):
         previous = cache.get("contacts", {}).get(name)
         if previous is None:
             return False
         a, b = endpoints(name)
     else:
         data = catalog(world)
-        if name not in data.get("paths", {}) or not cache.get("landings"):
+        previous = data.get("contacts", {}).get(name)
+        if name not in data.get("paths", {}) or not (previous or cache.get("landings")):
             return False
         a, b = endpoints(name)
         def original(pin):
             row = data.get("landings", {}).get(position(pin))
             return mounted_stop(world, pin) or (XYZ(*row) if row else pin)
-        previous = key(original(a), original(b))
+        if not previous:
+            previous = key(original(a), original(b))
     return previous != key(landing(world, a), landing(world, b))
 
 
@@ -322,7 +394,8 @@ def bends(world, a, b):
     if a.y is None or b.y is None:
         return ()
     name = key(a, b)
-    rows = additions(world).get(name, atlas(world).get(name))
+    local = uses_local_path(world, name)
+    rows = (additions(world) if local else atlas(world)).get(name)
     # A roof may have older, high vertical entries in either the local
     # cache or the remote graph. Use only a short, level terminal approach.
     stops = catalog(world).get("mounted_stops")
@@ -347,8 +420,8 @@ def bends(world, a, b):
         path = tuple(XYZ(*xyz) for xyz in rows)
         # A swept diagonal can remove either or both old vertical gates.
         # Retain the legacy endpoint constraints on unsurveyed graph hints.
-        measured = (name in additions(world) and
-                    name in _read(cache_file(world), world).get("contacts", {}))
+        table = _read(cache_file(world), world) if local else catalog(world)
+        measured = name in table.get("contacts", {})
         legacy = len(path) >= 2 and path[0].flat(a) <= 11.02 and path[-1].flat(b) <= 11.02
         if (measured or legacy) and all(math.isfinite(v) and abs(v) <= 10000 for row in rows for v in row):
             if measured:
@@ -367,7 +440,7 @@ def known(world, a, b):
     """Whether geometry exists, including provisional graph candidates."""
     for start, end in pieces(world, a, b):
         name = key(start, end)
-        rows = additions(world).get(name, atlas(world).get(name))
+        rows = (additions(world) if uses_local_path(world, name) else atlas(world)).get(name)
         if (rows != [] or mounted_stop(world, start) or mounted_stop(world, end)) and not bends(world, start, end):
             return False
     return True
@@ -450,6 +523,29 @@ def air_gate(pin, gate):
     run = math.hypot(gate.x - pin.x, gate.z - pin.z)
     rise = gate.y - pin.y
     return (run <= 0.02 and 0.25 < rise <= 28.02) or (run <= 6.05 and 3.4 <= rise <= 6.5)
+
+
+def level_link(points):
+    """A short link with no turn other than a default pair of lift gates."""
+    if len(points) not in (2, 4):
+        return False
+    a, b = points[0], points[-1]
+    if (a.y is None or b.y is None or abs(a.y-b.y) > FLIGHT_HEIGHT
+            or math.hypot(a.x-b.x, a.z-b.z) > MOUNT_DISTANCE):
+        return False
+    return len(points) == 2 or all(
+        math.hypot(pin.x-gate.x, pin.z-gate.z) < .02
+        and abs(gate.y-pin.y-ALTITUDE) < .02
+        for pin, gate in ((a, points[1]), (b, points[-2]))
+    )
+
+
+def automatic_points(world, a, b):
+    """Leave the measured atlas intact. The live mesh supplies local turns."""
+    bends = points(world, a, b)
+    if bends and level_link((a, *bends, b)):
+        return ()
+    return bends
 
 
 def pass_over(points):
@@ -676,6 +772,8 @@ def remember(world, a, b, vertices, *, contacts=(), verified=True, partial=False
     hover_pins = set(cache.get("hover_pins", ()))
     for pin, contact, chest in zip((a,b), contacts, chest_ends):
         if chest:
+            if abs(contact.y - pin.y) > CHEST_KEY_HEIGHT:
+                return False
             if contact.distance(pin) > .01:
                 hover_pins.add(position(pin))
             else:

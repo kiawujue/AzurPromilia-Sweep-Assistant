@@ -1,4 +1,5 @@
--- Dynamic overworld chests only. Never invoke an interaction or send a map request.
+-- Read-only dynamic pickups. An optional classifier selects a separate object family.
+local source=...
 local S=CS.System
 local A=CS.Lens.Gameplay.Modules.Azur
 local W=A.AzurWorld
@@ -12,7 +13,7 @@ local function get(o,key)
     if f then return f:GetValue(o) end
 end
 local sf=typeof(W):GetField('<service>k__BackingField',flags)
-local names={'Chest','ChestWooden','ChestIron','ChestSilver','ChestGold'}
+local names=source and source.names or {'ChestSilver','ChestEnemies'}
 local kinds={}
 local function kind(id)
     if kinds[id]==nil then
@@ -22,7 +23,12 @@ local function kind(id)
         kinds[id]=false
         for _,name in ipairs(names) do
             if S.Object.Equals(typ,A.EWorldObjectType[name]) then
-                kinds[id]=name
+                if source then
+                    local ok,value=pcall(source.classify,sp)
+                    kinds[id]=ok and value or false
+                else
+                    kinds[id]=name
+                end
                 break
             end
         end
@@ -72,7 +78,9 @@ local function remote(m,world)
                 if data and data.mapId==other and data.worldMapId==id and state and state.objectId==id then
                     local p=data.pos
                     local status=state.complete and 0 or (state.active and 1 or -1)
-                    rows[#rows+1]=table.concat({id,name,p.x,p.y,p.z,status},',')
+                    local category=name
+                    if source then category=kind(data.spawnerId) end
+                    if category then rows[#rows+1]=table.concat({id,category,p.x,p.y,p.z,status},',') end
                 end
             end
         end
@@ -117,5 +125,10 @@ return function()
     end
     table.insert(rows,1,table.concat(header,','))
     local cached,other=pcall(remote,m,world)
-    return table.concat(rows,';')..'|'..(cached and other or '')
+    local line=table.concat(rows,';')..'|'..(cached and other or '')
+    if source then
+        local seen,hint=pcall(source.result)
+        return line..'#'..(seen and hint or '')
+    end
+    return line
 end

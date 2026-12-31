@@ -448,6 +448,11 @@ def choose(spot, options, s, f, tracked, completed=(), *, pending=(), preferred=
         ):
             continue
         family, rarity = m.key
+        if m.boss(f.world):
+            if not getattr(options, "catch_boss", True):
+                continue
+        elif m.key in getattr(options, "boss_only", ()):
+            continue
         rule = options.get(m.key)
         if rule is rules.SPECIAL:
             if not nearby_special(spot, m, f, completed):
@@ -670,6 +675,8 @@ class Catcher:
         spot = self.station
         for m in s.targets.values():
             if m.obj in self.reserved:
+                continue
+            if m.boss(f.world) and not getattr(self.options, "catch_boss", True):
                 continue
             if self.options.get(m.key) is rules.SPECIAL and nearby_special(
                 spot, m, f, self.completed

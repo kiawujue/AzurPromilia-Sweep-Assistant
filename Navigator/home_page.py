@@ -191,7 +191,7 @@ def requires_max_button(pid):
 
 def stock_limit(cfg, pid):
     if pid in mill.BASE:
-        return mill.stock_limit(cfg, mill.BASE[pid])
+        return 0
     owner = cfg.get("dish_targets", {}).get(str(cook.BASE.get(pid)), pid)
     return cfg.get("below", {}).get(str(owner), 0)
 
@@ -774,20 +774,6 @@ class HomePage(QWidget):
         self.mill_start.valueChanged.connect(self.change_mill_start)
         tools.addWidget(self.mill_start_label)
         tools.addWidget(self.mill_start)
-        self.mill_below_label = label("低于起做", "strong")
-        self.mill_below = Field()
-        self.mill_below.setAccessibleName("磨坊全局低于起做")
-        self.mill_below.setRange(0, 999999999)
-        self.mill_below.setSpecialValueText("不限")
-        self.mill_below.setButtonSymbols(QSpinBox.NoButtons)
-        self.mill_below.setAlignment(Qt.AlignCenter)
-        self.mill_below.setFixedWidth(88)
-        self.mill_below.setKeyboardTracking(False)
-        self.mill_below.setValue(self.cfg["mill_below"])
-        self.mill_below.setToolTip("修改后统一设置全部加工品的库存条件。可在表格逐项调整，0 表示不限。")
-        self.mill_below.valueChanged.connect(self.change_mill_below)
-        tools.addWidget(self.mill_below_label)
-        tools.addWidget(self.mill_below)
         self.farm_hours_label = label("目标时长", "strong")
         self.farm_hours = QDoubleSpinBox()
         self.farm_hours.setAccessibleName("耕作小屋目标耕种时长")
@@ -1042,8 +1028,6 @@ class HomePage(QWidget):
         self.all_groups.setVisible(not special and group not in ("磨坊", "奇波餐桌"))
         self.mill_start_label.setVisible(group == "磨坊")
         self.mill_start.setVisible(group == "磨坊")
-        self.mill_below_label.setVisible(group == "磨坊")
-        self.mill_below.setVisible(group == "磨坊")
         for widget in (self.farm_below_label, self.farm_below, self.farm_hours_label, self.farm_hours):
             widget.setVisible(group == "耕作小屋")
         if group == "耕作小屋":
@@ -1584,14 +1568,14 @@ class HomePage(QWidget):
         self.title.setText("磨坊 · 动态调度")
         self.only.setEnabled(True)
         self.columns(
-            ["加工", "顺位", "加工品", "成品库存", "可加工", "起做", "低于起做"],
-            [46, 42, 0, 85, 75, 64, 82],
+            ["加工", "顺位", "加工品", "成品库存", "可加工", "起做"],
+            [46, 42, 0, 85, 75, 78],
         )
         self.table.fit()
         mills = self.inventory.buildings.get("磨坊", [])
         self.mill_slots = sum(self.inventory.free_slots(n) for n in mills)
         available = self.remaining
-        stock = mill.available_stock(self.cfg, available, self.inventory, project=False)
+        stock = mill.raw_stock(self.cfg, available)
         self.mill_orders = (
             []
             if self.paused or not group_enabled(self.cfg, "磨坊")
@@ -1629,7 +1613,7 @@ class HomePage(QWidget):
                     PRODUCTS[base][1],
                     stock,
                     str(first.amount // first.cost),
-                    "", "",
+                    "",
                 ],
                 base,
             )
@@ -1661,17 +1645,10 @@ class HomePage(QWidget):
         self.changed()
         self.fill()
 
-    def change_mill_below(self, value):
-        self.cfg["mill_below"] = value
-        for base in mill.VARIANTS:
-            self.cfg["below"].pop(str(base), None)
-        self.changed()
-        self.fill()
-
     def mill_detail(self):
         self.side_title.setText("磨坊排程")
         self.paragraph(
-            f"同一品质可做至少 {mill.minimum(self.cfg, self.pid)} 份，且成品库存低于设定值才开一格。每格最多 {mill.MAX_BATCH} 份。",
+            f"同一品质可做至少 {mill.minimum(self.cfg, self.pid)} 份就开工。每格最多 {mill.MAX_BATCH} 份。",
             "muted",
         )
         if self.pid == mill.WHEAT_FLOUR:
@@ -1699,12 +1676,9 @@ class HomePage(QWidget):
             total = sum(self.inventory.total[n] for n in names)
             queued = sum(self.inventory.in_progress[n] for n in names)
             self.paragraph(
-                f"背包和待收 {total:,} 份，排队及在磨 {queued:,} 份。低于设定值按 MAX 开一格，填 0 不限。",
+                f"背包和待收 {total:,} 份，排队及在磨 {queued:,} 份。",
                 "muted",
             )
-            limit = mill.stock_limit(self.cfg, self.pid)
-            if limit and total + queued >= limit:
-                self.paragraph("已达库存门槛，暂停新增加工。", "blue")
         if self.mill_cycle.note:
             self.paragraph(self.mill_cycle.note, "strong")
         self.station_panel([14])
@@ -1827,7 +1801,8 @@ class HomePage(QWidget):
         if pid:
             start = mill.minimum(self.cfg, pid) if pid in mill.BASE else cook.start_count(pid, self.cfg)
             self.field(i, 5, pid, start, PRODUCT_STATS[pid][0])
-            self.field(i, 6, pid, stock_limit(self.cfg, pid), 999999999)
+            if pid not in mill.BASE:
+                self.field(i, 6, pid, stock_limit(self.cfg, pid), 999999999)
 
     def field(self, row, col, pid, value, maximum):
         host = QWidget()
@@ -1852,6 +1827,8 @@ class HomePage(QWidget):
         elif low:
             amount = product_stock(self.cfg, self.inventory, pid)
             spin.setToolTip(f"背包、待收和在制共 {amount:,} 份。合计低于此数且达到起做份数才开工，0 表示不限库存。")
+        elif pid in mill.BASE:
+            spin.setToolTip(f"同一品质的原料至少可做此数量才开工，每格最多 {maximum} 份。")
         else:
             spin.setToolTip(f"单格至少可做此数量才开工，上限 {maximum} 份。还需满足库存条件。")
         spin.setAccessibleName(
@@ -1870,8 +1847,6 @@ class HomePage(QWidget):
         if col == 1:
             spin.valueChanged.connect(lambda n: self.reorder(pid, n))
         else:
-            if pid == mill.SALT and low:
-                self.salt_field = spin
             spin.valueChanged.connect(lambda n: self.threshold(pid, n, low=low))
 
     def priority_key(self, pid):
@@ -2791,7 +2766,7 @@ class HomePage(QWidget):
         if self.updating:
             return
         if low:
-            if amount or (pid in mill.BASE and self.cfg.get("mill_below")):
+            if amount:
                 self.cfg["below"][str(pid)] = amount
             else:
                 self.cfg["below"].pop(str(pid), None)

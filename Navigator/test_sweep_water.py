@@ -71,6 +71,141 @@ class SweepSafety(TestCase):
         self.assertFalse(self.c.all_targets(self.f, s))
         self.assertTrue(self.c.all_targets(replace(self.f, groups={FIRST.obj: (FIRST.group, "10", "L")}), scan(FIRST)))
 
+    def arrival(self, *, distance=3., height=100., clear=True):
+        p = XYZ(PAIR.x, PAIR.y, PAIR.z)
+        token = "b" * 32
+        f = replace(self.f, world=PAIR.world, x=p.x+distance, z=p.z, y=p.y+height,
+                    mount_feet=(p.x+distance, p.y+height, p.z), in_battle=False,
+                    surface_nav=True, foot_sweep=True, support=(token, p.x, p.y, p.z),
+                    drop_clear=token if clear else "")
+        m = travel.Travel(self.d, Mock(), transit=True)
+        m.spawn_pin = Mock(token=token, point=p, confirmed=True)
+        m.ground_destination = p
+        m.keep_for_capture = True
+        self.d.wait.return_value = replace(f, y=p.y, mount=0, grounded=True, mount_feet=None)
+        return m, f
+
+    def test_air_arrival_before_full_station_check_never_sends_t(self):
+        mover, high = self.arrival()
+        self.assertTrue(mover.over_spawn(high))
+        got = mover.reach_spawn(high)
+        self.d.key.assert_not_called()
+        self.assertIs(got, high)
+        self.assertIsNone(mover.dismount_position)
+        low = replace(high, y=3., mount_feet=(high.x, 3., high.z))
+        self.d.wait.return_value = low
+        self.c.monitor = False
+        self.c.sample = Mock(return_value=(low, replace(scan(FIRST, SHINY), active=False)))
+        self.c.run = Mock()
+        with (patch.object(mover, "descend", return_value=low),
+              patch.object(mover, "settle_capture", return_value=low)):
+            _, pending, mounted = tracker.prepare_station_capture(mover, got, PAIR, self.c, rotation.DEFAULT, False)
+        self.assertTrue(pending and mounted)
+        self.c.run.assert_called_once_with(rotation.DEFAULT, mounted=True)
+        self.d.key.assert_not_called()
+
+    def test_overflight_of_empty_spawn_preserves_long_hold_until_next_plan(self):
+        mover, high = self.arrival(distance=.2, height=2)
+        mover.pass_through = mover.auto_terrain = True
+        mover.next_station = XYZ(3, 4, 5)
+        mover.held = {87}
+        mover.flight_w_since = 1.
+        self.assertIs(mover.reach_spawn(high),high)
+        self.assertIs(self.d._crossing_flight,mover)
+        nxt = travel.Travel(self.d,Mock(),transit=True)
+        nxt.auto_terrain = True
+        nxt.inherit_flight(high,Mock())
+        self.assertEqual(nxt.flight_w_since,1.)
+        with patch.object(nxt,"cancel_auto_flight") as brake, patch.object(nxt,"keys"):
+            nxt.replay_speed(high,set(),0.,5.)
+            brake.assert_called_once()
+
+    def test_streamed_spawn_takes_swept_prefix_before_distant_graph(self):
+        import airpath
+        import safe_route
+        mover, raw = self.arrival(distance=80., height=35.)
+        start = XYZ(*raw.mount_feet)
+        route = safe_route.Flight([start, mover.ground_destination], False)
+        mover.plan_chord = Mock(side_effect=AssertionError("unnecessary graph"))
+        def query(f, pts, kind):
+            if kind == "AHEAD":
+                return f, (1, start)
+            self.assertEqual(kind, "SWEEP")
+            return f, airpath.Inspection("HIT" if pts[-1].flat(start) > 75 else "CLEAR", 1)
+        mover.passage_query = Mock(side_effect=query)
+        _, leg = mover.plan_departure(raw, route)
+        self.assertEqual([c.args[2] for c in mover.passage_query.call_args_list],
+                         ["SWEEP", "AHEAD", "SWEEP"])
+        self.assertTrue(leg.pending_terrain)
+        self.assertEqual(leg.points, mover.passage_query.call_args.args[1])
+        self.assertLess(leg.points[-1].flat(mover.ground_destination), 75)
+        mover.passage_query = Mock(return_value=(raw, airpath.Inspection("CLEAR", 1)))
+        _, leg = mover.plan_departure(raw, route)
+        self.assertFalse(leg.pending_terrain)
+        self.assertEqual(leg.points[-1].flat(mover.ground_destination), 0)
+        self.assertEqual(mover.passage_query.call_count, 1)
+
+    def test_stale_terrain_search_releases_query_on_new_position(self):
+        import airpath
+        mover, raw = self.arrival(distance=80., height=35.)
+        start = XYZ(*raw.mount_feet)
+        moved = replace(raw, mount_feet=(start.x+1, start.y, start.z))
+        mover.next = Mock(return_value=moved)
+        mover.travel_clear = Mock(return_value=True)
+        mover.keys = Mock()
+        with patch.object(airpath, "Passage") as probe, patch.object(travel.time, "monotonic", side_effect=[1., 1.4]):
+            probe.return_value.check.return_value = None
+            with self.assertRaises(airpath.QueryError) as caught:
+                mover.passage_query(raw, [start, mover.ground_destination], "MEND")
+            self.assertEqual(caught.exception.code, "moved")
+            self.assertIs(caught.exception.frame, moved)
+            probe.return_value.close.assert_called_once()
+
+    def test_distant_spawn_contact_is_not_a_landing_decision(self):
+        import safe_route
+        import airpath
+        mover, high = self.arrival(distance=143.,height=35.)
+        start = XYZ(*high.mount_feet)
+        join = XYZ(start.x-60,start.y,start.z)
+        mover.plan_chord = Mock(side_effect=airpath.QueryError("contact"))
+        mover.plan_section = Mock(return_value=(high,airpath.PassagePlan((start,join),source="prefix")))
+        route = safe_route.Flight([start,mover.ground_destination],True)
+        _,part = mover.plan_departure(high,route)
+        self.assertTrue(part.pending_terrain)
+        self.assertEqual(part.points,[start,join])
+
+    def test_air_arrival_special_capture_route_ignores_forced_landing(self):
+        mover, high = self.arrival(distance=.2, height=2)
+        mover.keep_for_capture = False
+        mover.route_test = self.d.capture_only = True
+        self.assertIs(mover.reach_spawn(high), high)
+        self.d.key.assert_not_called()
+
+    def test_air_arrival_mixed_pack_does_not_enable_mounted_capture(self):
+        self.c.options.pop(SHINY.key)
+        mover, near = self.arrival(distance=1., height=3.)
+        self.assertIs(mover.reach_spawn(near), near)
+        self.d.key.assert_not_called()
+        self.c.monitor = False
+        self.c.sample = Mock(return_value=(near, replace(scan(FIRST, SHINY), active=False)))
+        self.c.run = Mock()
+        with patch.object(mover, "settle_capture", return_value=near):
+            _, pending, mounted = tracker.prepare_station_capture(mover, near, PAIR, self.c, rotation.DEFAULT, False)
+        self.assertTrue(pending)
+        self.assertFalse(mounted)
+        self.c.run.assert_not_called()
+
+    def test_air_arrival_without_capture_still_lands_only_inside_clear_column(self):
+        for dx, dy, clear in [(3.001, 1, True), (0, 100.001, True), (0, 2, False)]:
+            mover, high = self.arrival(distance=dx, height=dy, clear=clear)
+            mover.keep_for_capture = False
+            self.assertIsNone(mover.reach_spawn(high))
+        self.d.key.assert_not_called()
+        mover, high = self.arrival()
+        mover.keep_for_capture = False
+        self.assertFalse(mover.reach_spawn(high).mounted)
+        self.d.key.assert_called_once_with(ord("T"))
+
     def test_boss_stays_on_damage_path(self):
         boss = replace(BOSS, catch_limit=1500, bar_count=1, bar_index=0, bar_hp=4000, bar_max=10000, rage=0)
         self.c.encounter = BOSS_SITE

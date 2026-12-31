@@ -27,52 +27,31 @@ class SettingsTests(TestCase):
         self.path = self.tmp / "avoid-boss.json"
         self.settings = Settings(self.path)
 
-    def test_include_is_local_avoid_is_global(self):
-        self.assertEqual(self.settings.get(*TARGET), Policy(True, False))
+    def test_default_avoids_all_and_only_included_family_is_exempt(self):
+        self.assertTrue(self.settings.avoid)
+        self.assertEqual(self.settings.get(*TARGET), Policy(False, True))
         self.assertFalse(self.path.exists())
-        self.settings.set(*TARGET, Policy(False, False))
-        self.settings.set(*OTHERS[1], Policy(False, True))
-        restored = Settings(self.path)
-        self.assertTrue(restored.avoid)
-        self.assertEqual(restored.get(*TARGET), Policy(False, True))
-        self.assertEqual(restored.get(*OTHERS[0]), Policy(True, True))
-        self.assertEqual(restored.get(*OTHERS[1]), Policy(False, True))
-        self.assertEqual(restored.get(*OTHERS[2]), Policy(True, True))
-        restored.set_avoidance(False)
-        self.assertFalse(restored.avoid)
-        self.assertEqual(restored.get(*TARGET), Policy(False, False))
-        self.assertEqual(restored.get(*OTHERS[0]), Policy())
-        restored.set(*TARGET, Policy())
-        saved = json.loads(self.path.read_text("utf8"))
-        self.assertEqual(saved["items"], {"100/0/500023": False})
-        self.assertEqual(Settings(self.path).get(*OTHERS[1]), Policy(False, False))
-
-    def test_preview_does_not_write_or_modify_existing_choices(self):
-        self.settings.set(*TARGET, Policy(False, False))
-        before = self.path.read_bytes()
-        preview = self.settings.with_avoidance(True)
-        self.assertEqual(preview.get(*TARGET), Policy(False, True))
-        self.assertEqual(self.settings.get(*TARGET), Policy(False, False))
-        self.assertEqual(self.path.read_bytes(), before)
-        self.settings.set(*TARGET, Policy())
-        self.assertEqual(preview.get(*TARGET), Policy(False, True))
-
-    def test_legacy_global_false_keeps_sweeping_without_avoidance(self):
-        self.path.write_text("false", encoding="utf8")
-        self.assertEqual(Settings(self.path).get(*TARGET), Policy(True, False))
-
-    def test_legacy_global_true_survives_local_changes(self):
-        self.path.write_text("true", encoding="utf8")
-        settings = Settings(self.path)
-        self.assertEqual(settings.get(*TARGET), Policy(False, True))
-        self.assertEqual(self.path.read_text("utf8"), "true")
-        settings.set(*TARGET, Policy(True, True))
+        self.settings.set(*TARGET, Policy(True, False))
         restored = Settings(self.path)
         self.assertEqual(restored.get(*TARGET), Policy(True, True))
         for key in OTHERS:
             self.assertEqual(restored.get(*key), Policy(False, True))
-        restored.set_avoidance(False)
-        self.assertEqual(Settings(self.path).get(*OTHERS[0]), Policy(False, False))
+        self.assertNotIn("avoid", json.loads(self.path.read_text("utf8")))
+        self.assertFalse(hasattr(restored, "set_avoidance"))
+
+    def test_legacy_disabled_avoidance_never_disables_protection(self):
+        for value in (True, False):
+            self.path.write_text(json.dumps(value), "utf8")
+            self.assertEqual(Settings(self.path).get(*TARGET), Policy(False, True))
+        old = dict(schema=1, default_include=False, avoid=False, items={"100/0/500024":True})
+        self.path.write_text(json.dumps(old), "utf8")
+        settings = Settings(self.path)
+        self.assertEqual(settings.get(*TARGET), Policy(True, True))
+        self.assertEqual(settings.get(*OTHERS[0]), Policy(False, True))
+        self.assertEqual(json.loads(self.path.read_text("utf8")), old)
+        settings.set(*OTHERS[0], Policy(True, False))
+        self.assertEqual(Settings(self.path).get(*TARGET), Policy(True, True))
+        self.assertEqual(json.loads(self.path.read_text("utf8"))["schema"], 2)
 
     def test_corrupt_file_not_overwritten_by_later_changes(self):
         self.settings.set(*TARGET, Policy(False, False))
@@ -81,7 +60,7 @@ class SettingsTests(TestCase):
             "{",
             "1",
             '{"schema":1,"schema":1}',
-            json.dumps(dict(data, schema=2)),
+            json.dumps(dict(data, schema=3)),
             json.dumps(dict(data, default_include=1)),
             json.dumps(dict(data, avoid="false")),
             json.dumps(dict(data, items={"100/0/500024": 0})),
@@ -91,17 +70,15 @@ class SettingsTests(TestCase):
             with self.subTest(file=damaged):
                 self.path.write_text(damaged, "utf8")
                 self.assertRaises(ValueError, Settings, self.path)
-                self.assertRaises(ValueError, self.settings.set_avoidance, True)
                 self.assertRaises(ValueError, self.settings.set, *TARGET, Policy())
                 self.assertEqual(self.path.read_text("utf8"), damaged)
-                self.assertEqual(self.settings.get(*TARGET), Policy(False, False))
+                self.assertEqual(self.settings.get(*TARGET), Policy(False, True))
 
     def test_failed_replace_preserves_previous_state_and_cleans_pending_file(self):
-        self.settings.set_avoidance(True)
+        self.settings.set(*TARGET, Policy(True, True))
         before = self.path.read_bytes()
         with patch.object(Path, "replace", side_effect=PermissionError):
             self.assertRaises(PermissionError, self.settings.set, *TARGET, Policy(False, False))
-            self.assertRaises(PermissionError, self.settings.set_avoidance, False)
         self.assertEqual(list(self.tmp.iterdir()), [self.path])
         self.assertEqual(self.path.read_bytes(), before)
         self.assertEqual(self.settings.get(*TARGET), Policy(True, True))
@@ -111,7 +88,6 @@ class SettingsTests(TestCase):
         with self.assertRaises(FrozenInstanceError):
             policy.include = False
         self.assertRaises(ValueError, Policy, 1, True)
-        self.assertRaises(ValueError, self.settings.set_avoidance, 0)
         self.assertRaises(ValueError, self.settings.set, *TARGET, None)
         for key in ((999, 0, 1), (100, 2, 1), (101, 3, 0), (100, 0, False)):
             self.assertRaises(ValueError, self.settings.set, *key, policy)
@@ -201,23 +177,18 @@ class PlanningTests(TestCase):
         self.assertEqual(detour, legacy)
 
     def test_prepare_preserves_independent_world_and_mode_entries(self):
+        self.settings.set(*TARGET, Policy(True, True))
         old, _ = book.prepare(self.catalog, None, settings=self.settings)
         self.settings.set(*TARGET, Policy(False, False))
         local, _ = book.prepare(self.catalog, None, existing=old, settings=self.settings)
-        self.assertEqual(len(old[100, book.NAME][500024].legs), 3)
-        self.assertEqual(len(local[100, book.NAME][500024].legs), 2)
+        self.assertEqual(len(old[100, book.NAME][500024].legs), 2)
+        self.assertEqual(len(local[100, book.NAME][500024].legs), 0)
         self.assertIs(local[100, book.FAMILY][500024], old[100, book.FAMILY][500024])
         self.assertIs(local[101, book.NAME][500082], old[101, book.NAME][500082])
-        preview = self.settings.with_avoidance(True)
-        global_book, _ = book.prepare(self.catalog, None, existing=local, settings=preview)
-        self.assertEqual(len(global_book[100, book.NAME][500024].legs), 0)
-        self.assertEqual(len(global_book[100, book.FAMILY][500024].legs), 2)
-        self.assertEqual(global_book[101, book.NAME][500082].policy, Policy(True, True))
-        self.assertFalse(self.settings.avoid)
-        self.settings.set_avoidance(True)
+        self.assertTrue(self.settings.avoid)
         with patch.object(sweep, "system_path", side_effect=AssertionError("cache miss")):
             warm, _ = book.prepare(self.catalog, None, settings=self.settings)
-            self.assertEqual(global_book, warm)
+            self.assertEqual(local, warm)
 
     def test_signature_uses_the_actual_exempt_family_and_zone_geometry(self):
         nodes = self.nodes
@@ -241,5 +212,5 @@ class PlanningTests(TestCase):
             current, _ = book.prepare(
                 catalog, None, worlds=[100], existing=old, settings=self.settings
             )
-        self.assertEqual(current[100, book.NAME][500024].policy, Policy(False, False))
-        self.assertEqual(old[100, book.NAME][500024].policy, Policy())
+        self.assertEqual(current[100, book.NAME][500024].policy, Policy(False, True))
+        self.assertIs(old[100, book.NAME][500024], current[100, book.NAME][500024])

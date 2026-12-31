@@ -440,7 +440,9 @@ class Battle:
         self.sweep_station = self.spot
         self.dodge_anchor = self.spot
         self.station_scan = None
+        self.station_scan_seq = None
         self.station_scan_until = 0.0
+        self.close_enemy = None
         self.fallback_pair = None
         self.world = self.spot.world if self.spot is not None else driver.test_world
         self.log = log
@@ -459,6 +461,10 @@ class Battle:
         self.strike_sent = False
         self.defer_lock = False
         self.avoid_relock = 0
+        self.wrong_lock_seen = 0
+        self.wrong_lock_since = None
+        self.relock_after = 0.
+        self.mislocked = False
         self.knockup = None
         self.opening_pass = False
         self.lock_failed = False
@@ -618,6 +624,14 @@ class Battle:
         elif self.entered and f.in_battle is False:
             raise NoTarget("Lua 已确认脱战")
         if self.spot is not None:
+            if self.close_enemy is not None:
+                self.check_timeout(f)
+                if not self.unlocked or self.enemy != self.close_enemy.entity:
+                    self.log(f"近距离交战 #{self.close_enemy.entity} · 按当前方案继续出招")
+                self.enemy = self.close_enemy.entity
+                self.unlocked = True
+                self.need_approach = self.relock_pending = False
+                return
             if f.locked and not matches(self.spot, f):
                 raise WrongLock()
             self.check_timeout(f)
@@ -642,8 +656,29 @@ class Battle:
                 raise NoTarget("补锁超时，复核本站目标")
 
     def free_aim(self):
-        # Chest mimics lack a station identity and still need a confirmed lock.
-        return self.sweep_station is not None and not (self.boss_station or self.capture_target or self.report)
+        return self.spot is not None and not (self.capture_target or self.report)
+
+    def nearby_combatant(self, f, now):
+        """Use a recent actor scan independently of camera lock changes."""
+        scan = self.station_scan
+        if (not self.free_aim() or f.in_battle is None or f.capture_active
+                or scan is None or now >= self.station_scan_until or scan.in_battle != f.in_battle
+                or not f.in_battle and (self.attacker or not f.locked)
+                or (f.locked and matches(self.spot, f) and lock_in_reach(f))):
+            return None
+        choices = []
+        for entity, seen in scan.monsters.items():
+            if (not seen or not belongs_to(self.spot, scan, entity)
+                    or (self.attacker and entity != self.attacker)
+                    or f.target_hp == (entity, 0) or f.enemy_hp.get(entity) == 0
+                    or scan.enemy_hp.get(entity) == 0 or scan.target_hp == (entity, 0)
+                    or (entity in f.foes and f.foes[entity] != scan.foes.get(entity))):
+                continue
+            mob = f.monsters.get(entity) or seen
+            distance = math.hypot(mob.x-f.x, mob.z-f.z)
+            if distance <= (CHASE_STOP if f.in_battle else OPENING_RANGE) and self.in_range(f, mob):
+                choices.append((entity != self.enemy, distance, entity, mob))
+        return min(choices)[-1] if choices else None
 
     def update_lock(self, f):
         # Keep the middle click independent of attack holds and switch delays.
@@ -651,11 +686,32 @@ class Battle:
         if self.middle_release_at is not None and now >= self.middle_release_at:
             self.inputs.release("middle")
             self.middle_release_at = None
+        if self.close_enemy is not None:
+            # A wrong camera lock is not a reason to interrupt the rotation.
+            # Leave held skills untouched. Release each stale lock only once.
+            if f.locked:
+                self.mislocked = True
+                self.next_relock_at = None
+                if self.strike_sent and self.wrong_lock_since is None:
+                    self.wrong_lock_since = now
+                if (self.strike_sent and now - self.wrong_lock_since >= 1.2 and self.wrong_lock_seen != f.locked
+                        and self.middle_release_at is None and now >= self.relock_after
+                        and not self.confirming_role and not self.inputs.held):
+                    self.inputs.press("middle")
+                    self.middle_release_at = now + LOCK_TAP
+                    self.relock_after = now + 1.2
+                    self.wrong_lock_seen = f.locked
+                    self.log("近距离误锁 · 解除错误锁定，继续当前战斗方案")
+                return
+            if now < self.relock_after:
+                return
+        self.wrong_lock_seen = 0
+        self.wrong_lock_since = None
         if self.aiming and not f.locked:
             # face_target owns camera feedback for this frame. A second
             # pan in poll() can consume every new sample before it sees it.
             return
-        optional = self.free_aim() and self.unlocked
+        optional = self.unlocked and self.free_aim()
         if optional and (self.enemy == self.avoid_relock or self.defer_lock or f.grounded is False):
             return
         if f.locked or (f.in_battle is not True and not (optional and self.strike_sent and not self.entered)):
@@ -955,13 +1011,25 @@ class Battle:
             raise NoTarget("本站目标已清空")
         if not self.enemy and (self.progress.engage_since is not None or self.progress.last_damage_at is not None):
             self.check_timeout(f)
-        self.prioritize_combatant(f)
+        # A lock-only update cannot replace or extend the full actor scan.
+        now = time.monotonic()
+        if f.scanned and (self.station_scan is None or self.station_scan_seq != f.seq):
+            self.station_scan = f
+            self.station_scan_seq = f.seq
+            self.station_scan_until = now + .55
+        self.close_enemy = self.nearby_combatant(f, now) if self.enemy and f.locked else None
+        if self.close_enemy is None:
+            self.prioritize_combatant(f)
+            self.close_enemy = self.nearby_combatant(f, now)
         if self.attacker:
             if f.in_battle is not True:
                 raise NoTarget("已脱战或战斗状态未知，停止追击")
+            if f.enemy_hp.get(self.attacker) == 0 or f.target_hp == (self.attacker, 0):
+                raise NoTarget("交战目标生命值已归零，重新核对")
             if f.scanned and self.attacker not in f.monsters:
                 raise NoTarget("交战敌人已离场，重新核对")
             if f.scanned and self.attacker_choice and not (
+                (self.close_enemy and self.attacker in f.attackers) or
                 f.locked == self.attacker and lock_in_reach(f)
             ):
                 selected = self.attacker_choice(f)
@@ -984,13 +1052,13 @@ class Battle:
         eligible(f, self.spot)
         if reason := rot.blocker(f, self.plan):
             raise RuntimeError(reason)
-        now = time.monotonic()
-        # Intermediate updates may only contain the locked entity. Never
-        # extend the lifetime of a full scan by polling the same frame twice.
-        if f.scanned and (self.station_scan is None or self.station_scan.seq != f.seq):
-            self.station_scan = f
-            self.station_scan_until = now + 0.55
-        self.track_enemy(f, now)
+        if self.close_enemy is not None:
+            self.pursuit_target = self.close_enemy
+            self.pursuit_until = self.station_scan_until
+            self.pursuit_verified = True
+            self.pursuit_seq = None
+        else:
+            self.track_enemy(f, now)
         if self.enemy:
             self.check_battle(f)
         if (
@@ -1715,6 +1783,8 @@ class Battle:
 
     def drop_wrong_lock(self, f, *, transfer=False):
         old = f.locked
+        if not matches(self.spot, f):
+            self.mislocked = True
         self.need_approach = not transfer
         self.aim.reset()
         if transfer:
@@ -1864,6 +1934,11 @@ class Battle:
 
     def prepare_strike(self, f, *, opening=False):
         """The camera follows a lock, but movement turns the active character."""
+        if self.close_enemy is not None:
+            if (opening and not f.locked and f.forward and
+                    abs(yaw_error(f,self.close_enemy)) > YAW_TOLERANCE):
+                self.aim.align_point(f, self.close_enemy, self.inputs.turn, self.log)
+            return f
         if self.spot is None or not self.enemy:
             return self.pursue(f, opening=opening)
         if self.unlocked:
@@ -1918,6 +1993,8 @@ class Battle:
         # Follow the selected enemy first. A nearby pack member is a fallback
         # only if pursuing the original actor could not get us into range.
         f = self.pursue(f, opening=opening)
+        if self.close_enemy is not None:
+            return f
         # Only a sudden rise of the same grounded enemy is a knock-up.
         # A hovering enemy or a station with a different Y needs no delay.
         if self.knockup and self.knockup[0] == f.locked:
@@ -1959,6 +2036,8 @@ class Battle:
             actor = f.current, f.locked
             self.hold_key(ord("W"), FACE_TAP, defense=False)
             f = self.poll(False)
+            if self.close_enemy is not None:
+                return f
             if actor != (f.current, f.locked) or not (
                 self.within_reach(f, opening) or self.nearby_strike(f, opening)
             ):
@@ -1975,6 +2054,8 @@ class Battle:
         return distance <= OPENING_RANGE and self.in_range(f, mob)
 
     def within_unlocked_reach(self, f, opening):
+        if self.close_enemy is not None:
+            return self.close_enemy.entity == self.enemy and time.monotonic() < self.station_scan_until
         mob = self.live_target(f)
         return (
             not f.locked
@@ -2066,6 +2147,12 @@ class Battle:
         if self.progress.engage_since is None and self.progress.last_damage_at is None:
             self.progress.engage_since = time.monotonic()
         f = self.poll(False)
+        if not f.scanned and not self.close_enemy and (not f.locked or not matches(self.spot, f)):
+            f = self.wait(.35, defense=False, until=lambda v: v.scanned)
+        if self.close_enemy is not None:
+            self.defer_lock = not self.strike_sent
+            self.check_battle(f)
+            return f
         if self.avoid_relock and f.locked and not matches(self.spot, f):
             f = self.verify_new_lock(f)
             if f.locked and not matches(self.spot, f):

@@ -3,7 +3,6 @@
 import json
 from copy import deepcopy
 from pathlib import Path
-from uuid import uuid4
 from datetime import date
 from math import ceil
 from time import monotonic, strftime, time
@@ -20,6 +19,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -43,9 +43,7 @@ from boss_settings import Policy
 from dialog_style import dialog_parent
 from game_connection import game_window
 from launch import CANCEL, LOG, finished, last_message, reset_log, start
-from model import DATA, WORLDS, located, nearest, same_site, target
-from path_library import Library
-from region_bosses import boss_for
+from model import DATA, WORLDS, located, same_site, target
 from catalogue_ui import rare_icon
 from task_cards import TaskCards
 from task_widgets import Queue, SavedTask, TargetGrid, avatar
@@ -53,13 +51,18 @@ from theme import STYLE, ComboBox, icon
 from tracker import EMPTY_SWEEP, SweepGroups, scan_nodes, scanned_nodes
 
 
+import boss_sweep
+import eggs
+
+BOSS = "boss_sweep"
 CHESTS = "chests"
+EGGS = "eggs"
 SPECIAL = "special"
 SCAN = "scan_maps"
 IDLE = "idle"
 FREQUENCY = {"follow": "跟随任务类型", "daily": "每日一次"}
-TITLES = {CHESTS: "野生宝箱扫荡", SPECIAL: "特殊奇波捕捉", SCAN: "一键扫图", IDLE: "挂机"}
-STEP_ICONS = {CHESTS: "chest", SPECIAL: "star", SCAN: "map", IDLE: "clock"}
+TITLES = {BOSS: "BOSS 扫荡", CHESTS: "宝箱扫荡", EGGS: "奇波蛋扫荡", SPECIAL: "特殊奇波捕捉", SCAN: "一键扫图", IDLE: "挂机"}
+STEP_ICONS = {BOSS: "monster", CHESTS: "chest", EGGS: "egg", SPECIAL: "star", SCAN: "map", IDLE: "clock"}
 
 
 def idle_text(seconds):
@@ -78,6 +81,14 @@ def valid_step(item):
         return world == pet == 0 and type(arg) is int and 0 <= arg <= 2147483647
     if mode == SCAN:
         return world == pet == 0 and isinstance(arg, str) and arg in FREQUENCY
+    if mode == BOSS:
+        try:
+            return world == pet == 0 and isinstance(arg, list) and bool(boss_sweep.validate(arg))
+        except ValueError:
+            return False
+    if mode == EGGS:
+        return (world == pet == 0 and isinstance(arg, list) and bool(arg)
+                and all(isinstance(k, str) and k in eggs.TYPES for k in arg) and len(set(arg)) == len(arg))
     if mode == CHESTS:
         return item == [0, CHESTS, 0, None]
     if mode == SPECIAL:
@@ -89,20 +100,13 @@ def family_of(pet):
     return book.FORMS[pet]["chain"][-1] if pet in book.FORMS else pet
 
 
-def validate_precision(task):
-    if "precision" in task:
-        options = task["precision"]
-        if not isinstance(options, list) or len(options) != len(task["items"]) or any(type(v) is not bool for v in options):
-            raise ValueError("精密导航设置无效")
-
-
 def step_key(item):
     world, mode, pet, _ = item
     return mode if mode in TITLES else (world, family_of(pet))
 
 
 def normalize_steps(items):
-    """Migrate the picker without changing the original recording libraries."""
+    """Preserve scheduled actions and discard legacy route selectors."""
     seen, result = set(), []
     for item in items:
         key = step_key(item)
@@ -111,8 +115,7 @@ def normalize_steps(items):
         seen.add(key)
         if item[1] == SPECIAL:
             item = [0, SPECIAL, 0, item[3]]
-        elif item[1] == book.NAME:
-            # Form-specific recordings belong to a separate route library.
+        elif item[1] not in TITLES:
             item = [item[0], book.FAMILY, family_of(item[2]), None]
         result.append(item)
     return result
@@ -131,42 +134,24 @@ def card_summary(config):
     return f"全局用卡 · {catch_rules.NAMES[config['card']]}   /   {len(families)} 个种族单独设置{extra}"
 
 
-def library(world, mode, pet):
-    file = sweep.drawing(world, pet, mode)
-    legacy = file.with_name(f"sweep-{world}-{pet}-0.json") if mode == book.NAME else None
-    return Library(file, legacy)
+def automatic_task(task):
+    result = deepcopy(task)
+    result.pop("path_edits", None)
+    result.pop("pins", None)
+    result.pop("precision", None)
+    for item in result["items"]:
+        if item[1] not in TITLES:
+            item[3] = None
+    return result
 
 
 def task_document(host, task):
-    """Bundle named routes and the directed edits, never absolute paths or local settings."""
-    from system_path import Shape
-
-    records = {}
-    for i, item in enumerate(task["items"]):
-        world, mode, pet, key = item
-        if mode in TITLES:
-            continue
-        if key is not None:
-            records[str(i)] = library(world, mode, pet).records[key]
-            continue
-        entry = host.book[world, mode][pet]
-        if not entry.legs:
-            continue
-        legs = entry.legs
-        spots = [leg.spot for leg in legs]
-        ids = [leg.node for leg in legs]
-        origins = {s.line: host.pools[world][n] for s, n in zip(spots, ids) if n}
-        shape = Shape(world, pet, mode, spots, origins)
-        lines = [s.line for s in spots]
-        records[str(i)] = {"name": task["name"] + " · 默认路径", "data": {
-            "schema": 3, "lines": lines, "transfers": ids, "automatic": True,
-            "stations": sweep.coordinates(lines, spots), "edits": shape.edits(current_only=True),
-        }}
-    return {"format": "kibo.schedule", "version": 1, "task": deepcopy(task), "routes": records}
+    """Export the schedule without personal paths or map-specific geometry."""
+    return {"format": "kibo.schedule", "version": 1, "task": automatic_task(task), "routes": {}}
 
 
 def unpack_task(host, doc, names):
-    """Validate the entire document before staging new records under independent IDs."""
+    """Older exports may include recordings. Import the scheduled actions only."""
     if doc["format"] != "kibo.schedule" or doc["version"] != 1:
         raise ValueError("请选择助手导出的定时任务文件")
     task = deepcopy(doc["task"])
@@ -178,110 +163,48 @@ def unpack_task(host, doc, names):
             or type(task.get("radius", 30)) is not int or not 1 <= task.get("radius", 30) <= 100
             or not isinstance(task["items"], list) or not task["items"]
             or not all(valid_step(item) for item in task["items"])
-            or normalize_steps(task["items"]) != task["items"]):
+            or len(normalize_steps(task["items"])) != len(task["items"])):
         raise ValueError("任务设置或列表无效")
-    validate_precision(task)
-    task_paths.validate_edits(task.get("path_edits", {}))
-    task_paths.validate_pins(task.get("pins", {}))
+    task = automatic_task(task)
+    task["items"] = normalize_steps(task["items"])
     task["name"] = sharing.unique_name(task["name"], names, 50)
-    additions = []
-    for i, item in enumerate(task["items"]):
-        world, mode, pet, key = item
-        if mode in TITLES:
-            continue
-        entry = host.book[world, mode][pet]
-        record = doc["routes"].get(str(i))
-        if record is None and key is None:
-            continue
-        data = record["data"]
-        path, _, transfers = sweep.decode_user(data, entry.spots, set())
-        if not path or any(n is not None and (type(n) is not int or n not in host.pools[world]) for n in transfers):
-            raise ValueError("任务路径包含失效传送点")
-        lib = library(world, mode, pet)
-        existing = next((k for k, r in lib.records.items() if r["data"] == data), None)
-        if existing:
-            item[3] = existing
-        else:
-            item[3] = uuid4().hex
-            name = sharing.unique_name(record["name"], (r["name"] for r in lib.records.values()), 40)
-            additions.append((lib, item[3], {"name": name, "data": data}))
-    return task, additions
-
-
-def active_paths(host, items, edits, pins):
-    """Exclude ignored stations without deleting geometry needed after recovery."""
-    if not edits and not pins:
-        return edits, pins
-    hidden, visible = set(), set()
-    for world, mode, pet, _ in items:
-        if mode in TITLES:
-            continue
-        entry = host.book[world, mode][pet]
-        form = None if mode == book.FAMILY else pet
-        excluded = sweep.excluded_lines(entry.spots, form, entry.ignored)
-        for spot in entry.spots:
-            (hidden if spot.line in excluded else visible).add(f"{world}:k{spot.line}")
-    hidden -= visible
-    if not hidden:
-        return edits, pins
-
-    def affected(key):
-        world, primary, ends = key.split(":")
-        return any(f"{world}:{tag}" in hidden for tag in (primary, *ends.split(">")))
-
-    lost = {key for key in edits if affected(key)}
-    for key, value in edits.items():
-        source = task_paths.source_of(value)
-        if isinstance(source, str) and affected(source):
-            lost.add(key)
-    lost = task_paths.related(edits, lost)
-    current = {key: value for key, value in edits.items() if key not in lost}
-    kept = {base: batches for base, batches in pins.items() if base not in hidden
-            and not any(base[:4] + tag in hidden for _, tags in batches for tag in tags)}
-    return current, kept
+    for world, mode, pet, _ in task["items"]:
+        if mode not in TITLES and pet not in host.book.get((world, mode), {}):
+            raise ValueError("任务包含无效的地图或奇波")
+    return task, []
 
 
 def all_ignored(app, item):
-    w, mode, pet, key = item
+    w, mode, pet, _ = item
     entry = app.book[w, mode][pet]
     if not entry.ignored:
         return False
     form = None if mode == book.FAMILY else pet
     excluded = sweep.excluded_lines(entry.spots, form, entry.ignored)
-    if key is not None and excluded:
-        record = library(w, mode, pet).records.get(key)
-        if record:
-            data = record["data"]
-            if isinstance(data, list) or "path" in data:
-                lines = [x for x in (data if isinstance(data, list) else data["path"]) if type(x) is int]
-            elif data.get("schema") == 2:
-                lines = [line for section in data["sections"] for line in section["lines"]]
-            else:
-                lines = data.get("lines", [])
-            return bool(lines) and set(lines) <= excluded
     return bool(entry.spots) and all(s.line in excluded for s in entry.spots)
 
 
-def resolve_task(app, item, *, mixed=False):
-    w, m, p, key = item
+def resolve_task(app, item, *, mixed=False, items=()):
+    w, m, p, _ = item
     entry = app.book[w, m][p]
     policy = entry.policy
-    # Use the same source in preview and in the worker. Only the mixed
-    # planner knows whether an actual cross-task insertion exists.
-    if key is None:
-        legs = entry.legs
-        path = [leg.spot.line for leg in legs]
-        transfers = [leg.node for leg in legs]
-        tracks = {}
-    else:
-        excluded = sweep.excluded_lines(entry.spots, None if m == book.FAMILY else p, entry.ignored)
-        lib = library(w, m, p)
-        if key not in lib.records:
-            raise ValueError("用户路径已删除，请在该项重新选择路径")
-        path, tracks, transfers = sweep.decode_user(
-            lib.records[key]["data"], entry.spots, excluded
-        )
-    if not path:
+    legs = entry.legs
+    types = next((i[3] for i in items if i[1] == BOSS), ())
+    reserved = {l.spot.line for l in legs if boss_sweep.owns(l.spot, types)}
+    if reserved:
+        # Removing a boss may remove the departure for a whole run.
+        # Replan without changing the user's standalone catalogue policy.
+        remaining = [l.spot for l in legs if l.spot.line not in reserved]
+        # A normal family spawn can lie inside its own boss arena (猪古力).
+        # Never drop that spawn when transferring combat ownership.
+        restricted = Policy(include=False, avoid=policy.avoid)
+        if not any(restricted.blocked(s) for s in remaining):
+            policy = restricted
+        legs = sweep.system_path(remaining, app.pools[w], avoid_boss=policy.avoid,
+                                 include_boss=policy.include)
+    path = [leg.spot.line for leg in legs]
+    transfers = [leg.node for leg in legs]
+    if not path and not reserved:
         if any(policy.blocked(s) for s in entry.spots):
             raise ValueError("当前 BOSS 设置下没有可用站点，请检查该奇波的扫荡设置")
         raise ValueError("没有可用站点")
@@ -291,14 +214,6 @@ def resolve_task(app, item, *, mixed=False):
         spot = lookup[line]
         if not policy.blocked(spot):
             continue
-        if key is not None:
-            if not policy.include and boss_for(spot):
-                raise ValueError(
-                    "用户路径包含已禁用的 BOSS 站点，请勾选「扫荡 BOSS」或改用默认路径"
-                )
-            raise ValueError(
-                "用户路径有站点位于 BOSS 范围内，请关闭「绕开其他 BOSS」或改用默认路径"
-            )
         raise ValueError("默认路径包含被 BOSS 设置禁用的站点，请重新规划")
     nodes = app.pools[w]
     if transfers:
@@ -306,7 +221,7 @@ def resolve_task(app, item, *, mixed=False):
             raise ValueError("传送点已失效")
         origin = transfers[0]
     else:
-        origin = nearest(lookup[ids[0]], nodes).id
+        origin = None
     return {
         "pet": p,
         "sweep": ids,
@@ -314,10 +229,9 @@ def resolve_task(app, item, *, mixed=False):
         "origin": origin,
         "transfers": transfers or None,
         "family": m == book.FAMILY,
-        "system": key is None,
+        "system": True,
         "avoid_boss": policy.avoid,
         "include_boss": policy.include,
-        "recorded": key if tracks else None,
     }
 
 
@@ -362,13 +276,6 @@ def capture_routes(host, world, items, *, mixed=False):
         for pet, entry in host.book[world, mode].items():
             if not entry.legs:
                 continue
-            selected = library(world, mode, pet).selected
-            if selected:
-                try:
-                    add([world, mode, pet, selected])
-                except (ValueError, KeyError, IndexError):
-                    # A saved recording may reference an obsolete composition.
-                    pass
             add([world, mode, pet, None])
     if not routes:
         raise ValueError(f"{WORLDS[world]}没有可用的图鉴路径")
@@ -397,7 +304,7 @@ def scheduled_stops(host, items, *, world=None, skip=None):
         if i == skip or (world is not None and item[0] != world) or item[1] in TITLES:
             continue
         try:
-            planned = resolve_task(host, item)
+            planned = resolve_task(host, item, items=items)
         except (ValueError, KeyError, IndexError, TypeError, AttributeError, OSError):
             # Invalid paths never expand the lock set. Report them at their own turn.
             continue
@@ -538,32 +445,6 @@ def target_label(pet, mode):
     return book.title(pet, mode) if pet in book.FORMS else "未知奇波"
 
 
-def route_choices(obj, target, key):
-    w, m, p = target
-    warning = ""
-    with QSignalBlocker(obj):
-        obj.clear()
-        obj.addItem(icon("route"), "默认路径", None)
-        try:
-            records = library(w, m, p).records
-            for uid, r in records.items():
-                obj.addItem(icon("record"), "用户路径 · " + r["name"], uid)
-                obj.setItemData(obj.count() - 1, r["name"], Qt.ToolTipRole)
-        except (OSError, ValueError, AttributeError, TypeError, KeyError):
-            warning = "用户路径文件无法读取"
-        i = obj.findData(key) if key is not None else 0
-        if i < 0:
-            obj.addItem(warning or "原路径已删除", key)
-            i = obj.count() - 1
-            obj.model().item(i).setEnabled(False)
-            obj.setProperty("missing", True)
-        else:
-            obj.setProperty("missing", False)
-        obj.setCurrentIndex(i)
-        obj.setToolTip(warning or obj.currentText())
-    return warning
-
-
 class Tasks(QWidget):
     idle_home_seconds = 60
     home_interval = Signal(str)
@@ -578,8 +459,6 @@ class Tasks(QWidget):
         self.host = host
         self.file = file
         self.active = False
-        self.path_edits = {}
-        self.pins = {}
         self.dispatching = False
         self.launching = False
         self.worker = None
@@ -588,8 +467,6 @@ class Tasks(QWidget):
         self.index = -1
         self.items = []
         self.editing = None
-        self.selected_routes = {}
-        self.route_error = ""
         self.setStyleSheet(STYLES if host.styleSheet() else STYLE + STYLES)
         outer = column(self, gap=0)
         body = row(outer, 12)
@@ -657,11 +534,7 @@ class Tasks(QWidget):
                     for t in data
                 ):
                     raise ValueError("格式错误")
-                for task in data:
-                    validate_precision(task)
-                    task_paths.validate_edits(task.get("path_edits", {}))
-                    task_paths.validate_pins(task.get("pins", {}))
-                self.data = data
+                self.data = [automatic_task(t) for t in data]
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 self.reload(-1)
                 self.status.setText(f"无法读取任务文件 · {exc}")
@@ -845,6 +718,23 @@ class Tasks(QWidget):
         for widget in (self.other_title, self.other_note):
             widget.setAlignment(Qt.AlignCenter)
             info.addWidget(widget)
+        self.boss_checks = {}
+        for key, name in boss_sweep.TYPES.items():
+            check = self.boss_checks[key] = QCheckBox(name)
+            check.setChecked(True)
+            check.clicked.connect(self.describe)
+            info.addWidget(check, 0, Qt.AlignCenter)
+        from egg_page import egg_check
+        self.egg_filters = QWidget()
+        grid = QGridLayout(self.egg_filters)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(20)
+        self.egg_checks = {}
+        for i, key in enumerate(eggs.TYPES):
+            check = self.egg_checks[key] = egg_check(key)
+            check.clicked.connect(self.describe)
+            grid.addWidget(check, i // 2, i % 2)
+        info.addWidget(self.egg_filters, 0, Qt.AlignCenter)
         self.frequency = Choice()
         self.frequency.setAccessibleName("扫图频率")
         for value, title in FREQUENCY.items():
@@ -890,12 +780,6 @@ class Tasks(QWidget):
         details.addWidget(self.chosen)
         self.chain = label("")
         details.addWidget(self.chain)
-        selected.addWidget(label("扫荡路径"))
-        self.route = Choice()
-        self.route.setAccessibleName("扫荡路径")
-        self.route.setMinimumWidth(180)
-        self.route.setMaximumWidth(340)
-        selected.addWidget(self.route, 1)
         actions = row(layout)
         self.notice = label("")
         self.notice.setWordWrap(True)
@@ -910,7 +794,6 @@ class Tasks(QWidget):
         self.world.currentIndexChanged.connect(self.change_step)
         self.pet.currentRowChanged.connect(self.routes)
         self.pet.itemActivated.connect(lambda item: self.append())
-        self.route.currentIndexChanged.connect(self.describe)
 
     def change_step(self, *, preferred=None):
         kind = self.step_type.currentData()
@@ -919,8 +802,11 @@ class Tasks(QWidget):
             widget.setVisible(sweep_step)
         self.find_target.setEnabled(sweep_step)
         self.world.setVisible(sweep_step)
-        self.other.setVisible(kind in (CHESTS, SCAN, IDLE))
+        self.other.setVisible(kind in (BOSS, CHESTS, EGGS, SCAN, IDLE))
         self.idle_controls.setVisible(kind == IDLE)
+        for check in self.boss_checks.values():
+            check.setVisible(kind == BOSS)
+        self.egg_filters.setVisible(kind == EGGS)
         self.frequency.setVisible(kind == SCAN)
         self.cards_area.setVisible(kind == SPECIAL)
         if sweep_step:
@@ -938,11 +824,19 @@ class Tasks(QWidget):
             self.other_note.setText(
                 "从当前地图开始，依次传送到两张地图的星脉节点、简易节点和 BOSS 传送点。\n每站刷新图鉴后立即前往下一站。"
             )
+        elif kind == BOSS:
+            self.other_icon.setPixmap(icon(STEP_ICONS[BOSS], "#2462ce", 32).pixmap(32, 32))
+            self.other_title.setText(TITLES[kind])
+            self.other_note.setText("依次扫荡两张地图，再从首站循环。精英和普通每点每日 5 次，日常 1 次。")
+        elif kind == EGGS:
+            self.other_icon.setPixmap(icon("egg", "#2462ce", 32).pixmap(32, 32))
+            self.other_title.setText(TITLES[kind])
+            self.other_note.setText("飞往两张地图上勾选的奇波蛋，到达附近下坐骑拾取。")
         elif kind == CHESTS:
             self.other_icon.setPixmap(icon("chest", "#2462ce", 32).pixmap(32, 32))
             self.other_title.setText(TITLES[kind])
             self.other_note.setText(
-                "从角色所在地图开始，依次扫荡两张地图的野生宝箱。\n沿用宝箱页的路径设置，跳过当天已领取的宝箱。"
+                "从角色所在地图开始，依次扫荡两张地图的日常宝箱和宝箱怪。\n沿用宝箱扫荡页的路径设置，跳过当天已领取的宝箱。"
             )
         else:
             self.show_cards()
@@ -974,7 +868,6 @@ class Tasks(QWidget):
     def dirty(self):
         if not hasattr(self, "original") or getattr(self, "loading", False):
             return
-        self.prune_edits()
         if hasattr(self.host, "overview"):
             self.host.overview.queue()
         changed = self.draft() != self.original
@@ -1001,10 +894,7 @@ class Tasks(QWidget):
             "interval": self.interval.value(),
             **({"rounds": self.rounds.value()} if self.rounds.value() else {}),
             **({"mixed": True} if self.mixed.isChecked() else {}),
-            **({"precision": [self.precise(item) for item in self.items]} if self.precision else {}),
             **({"radius": self.radius.value()} if self.radius.value() != 30 else {}),
-            **({"path_edits": self.path_edits} if self.path_edits else {}),
-            **({"pins": self.pins} if self.pins else {}),
             "items": self.items,
         }
 
@@ -1078,15 +968,12 @@ class Tasks(QWidget):
         self.list_status.setText("双击任务可编辑，右侧显示所选任务路线。" if i >= 0 else "新建任务或导入任务文件。")
         t = self.data[i] if i >= 0 else {"name": "", "repeat": False, "interval": 60, "items": []}
         self.items = normalize_steps(t["items"])
-        self.path_edits = dict(t.get("path_edits", {}))
-        self.pins = dict(t.get("pins", {}))
         self.name.setText(t["name"])
         self.kind.setCurrentIndex(int(t["repeat"]))
         self.interval.setValue(t["interval"])
         self.rounds.setValue(t.get("rounds", 0))
         self.mixed.setChecked(t.get("mixed", False))
         self.radius.setValue(t.get("radius", 30))
-        self.precision = {step_key(item): enabled for item, enabled in zip(t["items"], t.get("precision", []))}
         self.original = {k: v for k, v in t.items() if k != "single"}
         if not self.original.get("rounds"):
             self.original.pop("rounds", None)
@@ -1163,33 +1050,21 @@ class Tasks(QWidget):
         titlebox.addWidget(caption)
         line = row(titlebox, 4)
         line.addWidget(mark("pin", size=14))
-        line.addWidget(label("当前位置" if m == IDLE else "全部地图" if m == SPECIAL else "两张地图" if m in (CHESTS, SCAN) else WORLDS.get(w, "未知区域")))
+        line.addWidget(label("当前位置" if m == IDLE else "全部地图" if m == SPECIAL else "两张地图" if m in (BOSS, CHESTS, EGGS, SCAN) else WORLDS.get(w, "未知区域")))
         line.addStretch()
         layout.addLayout(titlebox, 4)
         if m in TITLES:
             detail = label(
+                "、".join(boss_sweep.TYPES[k] for k in key) if m == BOSS else
+                "、".join(eggs.TYPES[k][0] for k in key) if m == EGGS else
                 idle_text(key) if m == IDLE else
                 FREQUENCY[key] if m == SCAN else
-                card_summary(key) if m == SPECIAL else "全局路径 · 只领取今日宝箱"
+                card_summary(key) if m == SPECIAL else "自动选路 · 只领取今日宝箱"
             )
             detail.setWordWrap(True)
             layout.addWidget(detail, 5)
         else:
-            choice = Choice()
-            choice.setObjectName("rowRoute")
-            choice.setAccessibleName(f"第 {i + 1} 项的扫荡路径")
-            route_choices(choice, item[:3], key)
-            choice.setMinimumWidth(110)
-            choice.setMaximumWidth(316)
-            choice.activated.connect(lambda: self.set_route(i, choice))
-            layout.addWidget(choice, 5)
-        precise = QCheckBox("精密导航")
-        precise.setChecked(self.precise(item))
-        precise.setAccessibleName(f"第 {i + 1} 项精密导航")
-        precise.setToolTip("只对本项生效，不改变全局导航设置")
-        precise.toggled.connect(lambda enabled: self.set_precise(item, enabled))
-        layout.addWidget(precise)
-        precise.setVisible(m != IDLE)
+            layout.addWidget(label("自动规划"), 5)
         button(layout, "编辑", lambda: self.edit(i), None, "taskCompact")
         up = button(layout, "", lambda: self.reorder(i, i - 1), "up", "taskIcon", "上移")
         down = button(layout, "", lambda: self.reorder(i, i + 1), "down", "taskIcon", "下移")
@@ -1197,20 +1072,6 @@ class Tasks(QWidget):
         down.setEnabled(i < len(self.items) - 1)
         button(layout, "", lambda: self.remove(i), "trash", "taskDelete", "移除")
         self.steps.setItemWidget(entry, widget)
-
-    def set_route(self, i, choice):
-        item = [*self.items[i][:3], choice.currentData()]
-        if item == self.items[i]:
-            return
-        try:
-            resolve_task(self.host, item)
-        except (OSError, ValueError, TypeError, IndexError, AttributeError, KeyError) as exc:
-            self.status.setText(f"未更改路径 · {exc}")
-            route_choices(choice, item[:3], self.items[i][3])
-            return
-        self.items[i] = item
-        self.render(i)
-        self.dirty()
 
     def show_add(self):
         self.open_picker(None)
@@ -1245,6 +1106,10 @@ class Tasks(QWidget):
         self.apply_button.setText("完成编辑" if editing else "添加任务")
         with QSignalBlocker(self.frequency):
             self.frequency.setCurrentIndex(self.frequency.findData(key if mode == SCAN else "follow"))
+        for k, box in self.boss_checks.items():
+            box.setChecked(mode != BOSS or k in key)
+        for k, box in self.egg_checks.items():
+            box.setChecked(mode != EGGS or k in key)
         seconds = key if mode == IDLE else 300
         with QSignalBlocker(self.idle_mode):
             self.idle_mode.setCurrentIndex(int(seconds == 0))
@@ -1259,7 +1124,6 @@ class Tasks(QWidget):
         with QSignalBlocker(self.world), QSignalBlocker(self.search):
             self.world.setCurrentIndex(max(0, self.world.findData(world)))
             self.search.clear()
-        self.selected_routes = {} if mode in TITLES else {(world, mode, pet): key}
         self.change_step(preferred=pet)
         if mode not in TITLES:
             self.search.setFocus()
@@ -1327,14 +1191,12 @@ class Tasks(QWidget):
             self.preview.clear()
             self.chosen.setText("未选择奇波")
             self.chain.clear()
-            self.route.clear()
             self.describe()
             return
         _, m, p = target
         self.preview.setPixmap(avatar(p, m))
         self.chosen.setText(book.title(p, m))
         self.chain.setText(chain_names(p))
-        self.route_error = route_choices(self.route, target, self.selected_routes.get(target))
         self.describe()
 
     def idle_seconds(self):
@@ -1367,6 +1229,17 @@ class Tasks(QWidget):
             if kind == SCAN:
                 note = ("跳过今天已扫过的传送点和 BOSS 点，包含跟随任务类型的扫图记录。午夜重置。"
                         if self.frequency.currentData() == "daily" else "每轮执行一次扫图")
+            elif kind in (BOSS, EGGS):
+                checks = self.egg_checks if kind == EGGS else self.boss_checks
+                valid = any(box.isChecked() for box in checks.values())
+                if kind == EGGS:
+                    self.notice.setText("仅拾取所选类型，已拾取的点位自动跳过" if valid else "请至少选择一种奇波蛋")
+                else:
+                    self.notice.setText("按游戏剩余次数循环扫荡" if valid else "请至少选择一种 BOSS")
+                self.notice.setStyleSheet("color:#58728e" if valid else "color:#b04c38")
+                self.apply_button.setEnabled(valid)
+                self.more.setEnabled(valid)
+                return
             elif kind == CHESTS:
                 note = "两图宝箱今日已领完时自动跳过"
             else:
@@ -1381,18 +1254,15 @@ class Tasks(QWidget):
             self.apply_button.setEnabled(True)
             self.more.setEnabled(True)
             return
-        item = [self.world.currentData(), book.FAMILY, self.pet.currentData(), self.route.currentData()]
+        item = [self.world.currentData(), book.FAMILY, self.pet.currentData(), None]
         valid = False
         if item[2] is None:
             note = ""
         else:
-            self.selected_routes[tuple(item[:3])] = item[3]
-            self.route.setToolTip(self.route.currentText())
             try:
-                plan = resolve_task(self.host, item)
-                note = f"共 {len(plan['sweep'])} 处 · {WORLDS[item[0]]}"
-                if self.route_error:
-                    note = self.route_error
+                plan = resolve_task(self.host, item, items=self.items)
+                note = (f"共 {len(plan['sweep'])} 处 · {WORLDS[item[0]]}" if plan["sweep"]
+                        else "该点位已由 BOSS 扫荡负责")
                 valid = True
             except (ValueError, KeyError, IndexError, AttributeError, TypeError, OSError) as exc:
                 note = f"路径不可用 · {exc}"
@@ -1410,12 +1280,18 @@ class Tasks(QWidget):
             item = [0, IDLE, 0, self.idle_seconds()]
         elif kind == SCAN:
             item = [0, SCAN, 0, self.frequency.currentData()]
+        elif kind == BOSS:
+            item = [0, BOSS, 0, [k for k, box in self.boss_checks.items() if box.isChecked()]]
+        elif kind == EGGS:
+            item = [0, EGGS, 0, [k for k, box in self.egg_checks.items() if box.isChecked()]]
+            if not item[3]:
+                return
         elif kind == CHESTS:
             item = [0, kind, 0, None]
         elif kind == SPECIAL:
             item = [0, kind, 0, self.card_config]
         else:
-            item = [self.world.currentData(), book.FAMILY, self.pet.currentData(), self.route.currentData()]
+            item = [self.world.currentData(), book.FAMILY, self.pet.currentData(), None]
         if kind != IDLE and any(step_key(old) == step_key(item) for i, old in enumerate(self.items) if i != self.editing):
             self.notice.setText("本任务已添加该项，请在列表中编辑。")
             return
@@ -1424,9 +1300,6 @@ class Tasks(QWidget):
             self.items.append(item)
         else:
             i = self.editing
-            old = step_key(self.items[i])
-            if old in self.precision:
-                self.precision[step_key(item)] = self.precision.pop(old)
             self.items[i] = item
         self.render(i)
         self.dirty()
@@ -1453,110 +1326,9 @@ class Tasks(QWidget):
         if i is None:
             i = self.steps.currentRow()
         if 0 <= i < len(self.items):
-            if self.mixed.isChecked() or self.path_edits:
-                before = self.link_keys(self.items, self.radius.value())
-                after = self.link_keys(self.items[:i] + self.items[i+1:], self.radius.value())
-                lost = (before.keys() - after.keys()) | self.orphans(self.items, self.items[:i] + self.items[i+1:])
-                lost = task_paths.related(self.path_edits, lost)
-                affected = sum(before.get(k, True) for k in lost)
-                edited = len(lost & self.path_edits.keys())
-                if affected or edited:
-                    answer = QMessageBox.question(
-                        dialog_parent(self), "移除任务项",
-                        f"移除「{step_name(self.items[i])}」将影响 {affected} 段混合路径，"
-                        f"其中需要删除的路径编辑共 {edited} 段。继续移除吗？",
-                        QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel,
-                    )
-                    if answer != QMessageBox.Yes:
-                        return
-            self.precision.pop(step_key(self.items[i]), None)
             self.items.pop(i)
             self.render(min(i, len(self.items) - 1))
             self.dirty()
-
-    def precise(self, item):
-        from userdata import STRICT_NAVIGATION
-        return self.precision.get(step_key(item), STRICT_NAVIGATION.is_file())
-
-    def set_precise(self, item, enabled):
-        self.precision[step_key(item)] = bool(enabled)
-        self.dirty()
-
-    def link_keys(self, items, radius, snapshot=None, *, auto=False):
-        from route_overview import schedule
-
-        result = {}
-        for world in WORLDS:
-            groups, _ = schedule(self.host, items, world, mixed=True)
-            pins = None if auto else self.pins
-            result.update((link.key, link.mixed) for link in task_paths.layout(groups, radius, pins, snapshot, single=True, nodes=self.host.pools[world], edits=self.path_edits))
-        return result
-
-    def orphans(self, previous, items):
-        """An offline chest or special target may have no current preview."""
-        removed = set(map(step_key, previous)) - set(map(step_key, items))
-        if not removed:
-            return set()
-        missing = set()
-        modes = {"r": SPECIAL, "c": CHESTS, "m": SCAN}
-        for key in self.path_edits:
-            world, primary, endpoints = key.split(":")
-            for tag in [primary, *endpoints.split(">")]:
-                if tag.startswith("p"):
-                    continue
-                if tag.startswith("k"):
-                    try:
-                        owner = int(world), family_of(target(int(tag[1:]), self.host.catalog).pet)
-                    except (KeyError, ValueError):
-                        continue
-                else:
-                    owner = modes[tag[0]]
-                if owner in removed:
-                    missing.add(key)
-                    break
-        return missing
-
-    def radius_decision(self, old, new, count):
-        box = QMessageBox(dialog_parent(self))
-        box.setIcon(QMessageBox.Warning)
-        box.setWindowTitle("调整混合扫荡距离")
-        box.setText(f"从 {old} 米改为 {new} 米将改变 {count} 段已编辑路径。")
-        box.setInformativeText("保留会固定这些路段的连接顺序，其余路段按新距离规划。删除后将按新距离重新规划。")
-        keep = box.addButton("保留编辑", QMessageBox.AcceptRole)
-        remove = box.addButton("删除受影响的编辑", QMessageBox.DestructiveRole)
-        box.addButton("取消", QMessageBox.RejectRole)
-        box.setDefaultButton(keep)
-        box.exec()
-        return "keep" if box.clickedButton() is keep else "delete" if box.clickedButton() is remove else "cancel"
-
-    def prune_edits(self):
-        previous, old_radius = self.previous_layout
-        radius = self.radius.value()
-        if previous == self.items and old_radius == radius:
-            return
-        if self.path_edits:
-            snapshot = {}
-            old = self.link_keys(previous, old_radius, snapshot)
-            new = self.link_keys(self.items, radius, auto=old_radius != radius)
-            missing = (old.keys() - new.keys()) | self.orphans(previous, self.items)
-            lost = task_paths.related(self.path_edits, missing) & self.path_edits.keys()
-            if old_radius != radius and lost:
-                choice = self.radius_decision(old_radius, radius, len(lost))
-                if choice == "cancel":
-                    with QSignalBlocker(self.radius):
-                        self.radius.setValue(old_radius)
-                    return
-                if choice == "keep":
-                    for key in task_paths.related(self.path_edits, lost, backwards=True):
-                        base = task_paths.base_key(key)
-                        if base in snapshot:
-                            self.pins[base] = snapshot[base]
-                    lost.clear()
-            for key in lost:
-                self.path_edits.pop(key, None)
-            owners = set(map(task_paths.base_key, task_paths.related(self.path_edits, self.path_edits, backwards=True)))
-            self.pins = {k: v for k, v in self.pins.items() if k in owners}
-        self.previous_layout = deepcopy(self.items), radius
 
     def export_task(self):
         if self.index < 0:
@@ -1571,7 +1343,7 @@ class Tasks(QWidget):
             if destination == self.file.resolve() or (DATA / "routes").resolve() in destination.parents:
                 raise ValueError("请选择其他文件，避免覆盖本机任务或路径")
             sharing.write_json(destination, task_document(self.host, self.draft()))
-            self.list_status.setText("已导出任务和路径 · " + destination.name)
+            self.list_status.setText("已导出任务 · " + destination.name)
         except (ValueError, OSError, KeyError, TypeError) as exc:
             self.list_status.setText(f"导出失败 · {exc}")
 
@@ -1581,20 +1353,10 @@ class Tasks(QWidget):
             return
         try:
             doc = json.loads(Path(path).read_text("utf-8-sig"))
-            task, additions = unpack_task(self.host, doc, [t["name"] for t in self.data])
-            written = []
-            try:
-                for lib, key, record in additions:
-                    old = (lib, lib.records, lib.selected)
-                    lib.commit({**lib.records, key: record}, lib.selected or key)
-                    written.append(old)
-                if not self.commit([*self.data, task], len(self.data)):
-                    raise OSError(self.status.text())
-            except Exception:
-                for lib, records, selected in reversed(written):
-                    lib.commit(records, selected)
-                raise
-            self.list_status.setText(f"已导入「{task['name']}」及其路径")
+            task, _ = unpack_task(self.host, doc, [t["name"] for t in self.data])
+            if not self.commit([*self.data, task], len(self.data)):
+                raise OSError(self.status.text())
+            self.list_status.setText(f"已导入「{task['name']}」 · 路线将自动规划")
         except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError, RecursionError) as exc:
             self.list_status.setText(f"导入失败 · {exc}")
 
@@ -1613,11 +1375,7 @@ class Tasks(QWidget):
     def remove_task(self):
         if self.index < 0:
             return
-        detail = ""
-        if self.mixed.isChecked() or self.path_edits:
-            count = sum(self.link_keys(self.items, self.radius.value()).values())
-            detail = f"\n该任务的混合路径将一并删除（当前 {count} 段，已编辑 {len(self.path_edits)} 段）。"
-        if QMessageBox.question(dialog_parent(self), "删除任务", f"确认删除「{self.name.text()}」？{detail}",
+        if QMessageBox.question(dialog_parent(self), "删除任务", f"确认删除「{self.name.text()}」？",
                                 QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) != QMessageBox.Yes:
             return
         data = self.data.copy()
@@ -1822,19 +1580,36 @@ class Tasks(QWidget):
             return scan_nodes() <= scanned_nodes(path, date.today().isoformat())
         return False
 
+    def round_paths(self):
+        """Freeze the scheduler's station pairs before dispatching its first worker."""
+        from route_overview import schedule
+        revision = self.task_started, self.round
+        if getattr(self, "_planned_round", None) != revision:
+            mixed = self.mixed.isChecked()
+            radius = self.radius.value() if mixed else None
+            plans = {}
+            for world, nodes in self.host.pools.items():
+                groups, _ = schedule(self.host, self.items, world, mixed=mixed)
+                links = task_paths.layout(groups, radius, single=mixed, nodes=nodes)
+                plans[str(world)] = {
+                    str(link.stop.point.line): [[p.x, p.y, p.z] for p in link.points]
+                    for link in links if link.generated and len(link.points) >= 2
+                }
+            self._round_paths = plans
+            self._planned_round = revision
+        return self._round_paths
+
     def mixed_plan(self, current=()):
         """Only later items in this round may interrupt the current task."""
-        edits, pins = active_paths(self.host, self.items, self.path_edits, self.pins)
         plan = {
-            "precision": {},
             "radius": self.radius.value(),
-            "edits": edits,
-            "pins": dict(pins),
+            "edits": {},
+            "pins": {},
             "round": [self.task_started, self.round],
             "avoid": self.host.boss_settings.avoid,
             "stops": [],
         }
-        if edits or current:
+        if current:
             from route_overview import schedule
 
             plan["approaches"] = {}
@@ -1842,51 +1617,38 @@ class Tasks(QWidget):
                 if current and w != self.items[self.pos][0]:
                     continue
                 groups, _ = schedule(self.host, self.items, w, mixed=True)
-                snapshot = {}
-                links = list(task_paths.layout(groups, plan["radius"], pins, snapshot, single=True, nodes=self.host.pools[w], edits=edits))
-                shape = None
-                for key in edits:
-                    base = task_paths.base_key(key)
-                    if base in snapshot:
-                        plan["pins"].setdefault(base, snapshot[base])
-                if links and any(task_paths.source_of(data) is not None for data in edits.values()):
-                    shape = task_paths.shape_for(w, links, edits, self.host.pools[w], single=True)
-                    plan["approaches"].update(task_paths.approaches(links, shape, edits))
-                if current:
-                    plan["visit_order"] = [
-                        links[i].stop.ident for i in task_paths.visit_order(links, shape)
-                        if links[i].stop.kind == "奇波扫荡" and links[i].stop.ident in current
-                    ]
-                    plan["planned_paths"] = {
-                        l.key: [[p.x, p.y, p.z] for p in l.points] for l in links if l.planned
-                    }
-                    plan["chains"] = task_paths.worker_chains(links, set(current), edits, shape)
+                links = list(task_paths.layout(groups, plan["radius"], single=True, nodes=self.host.pools[w]))
+                plan["visit_order"] = [
+                    links[i].stop.ident for i in task_paths.visit_order(links, None)
+                    if links[i].stop.kind == "奇波扫荡" and links[i].stop.ident in current
+                ]
+                plan["chains"] = task_paths.worker_chains(links, set(current), {}, None)
         for item in self.items[self.pos + 1:]:
             world, mode, pet, config = item
             if self.done_today(item):
                 continue
             if mode == IDLE:
                 break
-            if mode in (SPECIAL,CHESTS,SCAN):
-                kind = {SPECIAL:"特殊奇波捕捉", CHESTS:"野生宝箱", SCAN:"一键扫图"}[mode]
-                plan["precision"][kind] = self.precise(item)
-            if mode == SPECIAL:
+            if mode == BOSS:
+                plan["boss_types"] = list(boss_sweep.validate(config))
+            elif mode == SPECIAL:
                 plan["special"] = {
                     "cards": config,
                     "routes": {str(w): capture_routes(self.host, w, self.items, mixed=self.mixed.isChecked()) for w in WORLDS},
                 }
+            elif mode == EGGS:
+                plan["egg_types"] = list(eggs.validate(config))
             elif mode == CHESTS:
                 plan["chests"] = True
             elif mode == SCAN:
                 plan["scan"] = config
             elif not all_ignored(self.host, item):
-                args = resolve_task(self.host, item, mixed=True)
+                args = resolve_task(self.host, item, mixed=True, items=self.items)
                 form = None if args["family"] else pet
                 ignored = self.host.book[world, mode][pet].ignored
                 for line in args["sweep"]:
                     area = target(line, self.host.catalog)
                     if not sweep.member_ids(area, form) <= ignored:
-                        plan["precision"][f"k{line}"] = self.precise(item)
                         plan["stops"].append([line, form, args["avoid_boss"], args["include_boss"]])
         return plan
 
@@ -2044,7 +1806,10 @@ class Tasks(QWidget):
                     if not self.active or self.worker is not None:
                         return
                     continue
-                args = resolve_task(self.host, item, mixed=self.mixed.isChecked())
+                args = resolve_task(self.host, item, mixed=self.mixed.isChecked(), items=self.items)
+                if not args["sweep"]:
+                    self.next_item(empty=True)
+                    continue
                 args["combat_targets"] = []
                 args["shared"] = shared_targets(
                     self.host, self.items, self.pos, args, combat=args["combat_targets"]
@@ -2085,14 +1850,18 @@ class Tasks(QWidget):
                 }}
             elif mode == SCAN:
                 args = {"scan_maps": True, "daily_scan": config == "daily"}
+            elif mode == BOSS:
+                args = {"boss_types": config}
+            elif mode == EGGS:
+                args = {"egg_route": ("scheduled", eggs.validate(config)), "avoid_boss": True}
             elif mode == CHESTS:
                 args = {"chest_route": "scheduled", "avoid_boss": self.host.boss_settings.avoid}
-            if self.mixed.isChecked():
+            if hasattr(self.host, "kibo") and hasattr(self.host, "catalog"):
+                args["itinerary"] = self.round_paths()
+            if self.mixed.isChecked() and (mode != BOSS or self.pos + 1 < len(self.items)):
                 args["mixed"] = self.mixed_plan(args.get("sweep", ()))
                 if mode in TITLES and args["mixed"]["stops"]:
                     args["combat_targets"] = list(scheduled_stops(self.host, self.items))
-            if self.precision:
-                args["precise"] = self.precise(item)
             first = None if mode in TITLES else args["sweep"][0]
             if (first is not None and self.pos + 1 < len(self.items)
                     and self.items[self.pos + 1][1] not in TITLES):

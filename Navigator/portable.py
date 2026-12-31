@@ -162,6 +162,7 @@ def check():
 
         import app
         import catch_page
+        import boss_page, egg_page
         import chest_page
         import editor
         import model
@@ -177,7 +178,7 @@ def check():
         assert model.ROOT == root / "data/AzurLua"
         assert all(
             Path(m.__file__).resolve().is_relative_to(HOME)
-            for m in (app, tracker, chest_page, tasks, editor, catch_page, model, tricks, trick_run)
+            for m in (app, tracker, boss_page, egg_page, chest_page, tasks, editor, catch_page, model, tricks, trick_run)
         )
         assert q and milp
         assert not any((HOME / "Navigator" / name).exists() for name in (
@@ -195,10 +196,14 @@ def check():
         window = app.ScaledWindow(content)
         window.show()
         assert window.windowTitle() == "蓝色星原·扫荡助手"
-        for page in (1, 2, 3, 4, 5, 6, 7, 0):
+        for page in (8, 4, app.EGG_PAGE, 5, 3, 1, 2, app.TRICK_PAGE, app.LOG_PAGE, 0):
             content.switch_page(page)
             q.processEvents()
             assert content.stack.currentIndex() == page
+            if page == 8:
+                assert content.boss_page is not None and content.pages.button(page).text() == "BOSS扫荡"
+            if page == app.EGG_PAGE:
+                assert content.egg_page is not None and content.pages.button(page).text() == "奇波蛋扫荡"
             if page == app.TRICK_PAGE:
                 from icons import portrait
 

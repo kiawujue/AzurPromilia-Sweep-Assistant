@@ -8,6 +8,7 @@ vec.__sub=function(a,b) return V(a.x-b.x,a.y-b.y,a.z-b.z) end
 vec.__mul=function(a,b) return V(a.x*b,a.y*b,a.z*b) end
 vec.__index=function(a,k)
     if k=='magnitude' then return math.sqrt(V.Dot(a,a)) end
+    if k=='sqrMagnitude' then return V.Dot(a,a) end
     if k=='normalized' then return a*(1/math.max(0.00001,a.magnitude)) end
 end
 function V.Dot(a,b) return a.x*b.x+a.y*b.y+a.z*b.z end
@@ -66,9 +67,13 @@ local modules={
     Azur={AzurWorld={Instance={CurWorldId=100}}}
 }
 CS={UnityEngine=U,Lens={Gameplay={Modules=modules}},PathFinder={GraphType={Air=1}}}
-local file=assert(io.open('airpath.lua','rb'))
-local body=file:read('*a'):gsub('^\239\187\191','')
-file:close()
+local scenario,planner=...
+local body=planner
+if scenario~='benchmark' then
+    local file=assert(io.open('airpath.lua','rb'))
+    body=file:read('*a'):gsub('^\239\187\191','')
+    file:close()
+end
 local compile=loadstring or load
 local run=assert(compile('return function(world,tx,ty,tz,lift,radius,...)\n'..body..'\nend'))()
 local function query(a,b,options)
@@ -427,6 +432,350 @@ do
     physics.CapsuleCastAll=all
     geometry={{3.2,4,-1,4.4,4.8,1}}
     assert(spawn(2.55)=='ERR start','upper wing hits a low beam during ascent')
+end
+do
+    -- A hanging rider whose tracking origin is 2.6 m above the sole.
+    -- Cast upright capsules against expanded planes/boxes for the entire
+    -- displacement, including a thin slab nowhere near a waypoint.
+    player=V(0,2.6,0)
+    mount(true)
+    local function physical(y,r,h,z)
+        local center=V(0,y,z or 0)
+        local scale=V(1,1,1)
+        return {collider={gameObject={activeInHierarchy=true},enabled=true,isTrigger=false,
+            radius=r,height=h,direction=1,center=center,
+            bounds={center=center,min=V(-r,y-h/2,-r),size=V(2*r,h,2*r),extents=V(r,h/2,r)},
+            transform={lossyScale=scale,up=V(0,1,0),TransformPoint=function(_,p) return p end}}}
+    end
+    hero.characterMovement=physical(.9,.4,1.8)
+    local pet=hero.data.mountPetEntity.entity
+    pet.characterMovement=physical(2.9,.8,2.4,.6)
+    local water,oneWay=false,false
+    local ray=physics.Raycast
+    physics.Raycast=function(p,d,n,mask)
+        if mask==16 then return water end
+        return ray(p,d,n)
+    end
+    physics.Linecast=function(a,b) return intersects(a,b,0) end
+    physics.CapsuleCast=function(p,q,r,d,n)
+        if oneWay and d.x<0 then return true end
+        local center=(p+q)*.5
+        return intersects(center,center+d*n,V(r,r+math.abs(p.y-q.y)*.5,r))
+    end
+    local function probe(mode,...)
+        local pts={...}
+        local src,dst=pts[1],pts[#pts]
+        local job=run(100,dst.x,dst.y,dst.z,0,3.5,{base=src,drawn=pts,mountedOnly=true,
+            fromGround=false,toGround=false,sweep=mode,wadeDepth=mode=='WALKTO' and .8 or nil})
+        for i=1,1000 do
+            local answer=job()
+            if answer~='WAIT' then return answer end
+        end
+        error('inspection did not finish')
+    end
+    local l,r=V(0,0,0),V(24,0,0)
+    geometry={}
+    if scenario=='benchmark' then
+        -- The first box can block just the chord from the displaced player.
+        return function(mode,blocked,coords)
+            geometry={{21,0,-22,23,28,1},{30,0,5,38,14,18},
+                      {50,0,-3,56,28,18},{73,0,-15,82,15,30}}
+            if blocked then geometry[#geometry+1]={13,0,-9,15,30,-2.3} end
+            local pts={}
+            for i=1,#coords,3 do pts[#pts+1]=V(coords[i],coords[i+1],coords[i+2]) end
+            local src,dst=pts[1],pts[#pts]
+            player=src
+            hero.characterMovement=physical(src.y+.9,.4,1.8)
+            pet.characterMovement=physical(src.y-1.3,.8,2.4,.4)
+            for _,e in ipairs({hero,pet}) do
+                local c=e.characterMovement.collider
+                c.center=c.center+V(src.x,0,src.z)
+                c.bounds.center=c.center
+            end
+            local job=run(100,dst.x,dst.y,dst.z,0,3.5,{base=src,drawn=pts,mountedOnly=true,
+                fromGround=false,toGround=false,sweep=mode})
+            for i=1,2500 do
+                local answer=job()
+                if answer~='WAIT' then return answer,i end
+            end
+            error('planning did not finish')
+        end
+    end
+    do
+        geometry={{9,0,-1,11,5,1}}
+        assert(probe('PADS',l,V(4,0,0),V(10,0,0),V(17,0,0))=='PADS 101')
+        geometry={}
+    end
+    do
+        local rider=hero.characterMovement
+        hero.characterMovement=physical(1.9,.4,1.8)
+        pet.characterMovement.collider.transform.forward=V(1,0,0)
+        local a,b=V(0,1,0),V(4,1,0)
+        assert(probe('NOSE',a,b):match('^NOSE '),'no straight approach in free space')
+        local high=V(0,10,0)
+        local far=V(18,10,0)
+        assert(probe('ROUTES',high,far,far,high)=='ROUTES|D|D')
+        assert(probe('REJOIN',high,far)=='BUFFERED 1 2.7')
+        geometry={{9,8,2.3,10,14,3}}
+        assert(probe('REJOIN',high,far)=='CLEAR 1','did not reduce the allowed drift near a wall')
+        geometry={{9,8,-1,10,14,1}}
+        assert(probe('REJOIN',high,far):match('^HIT'),'rejoin through a wall')
+        geometry={}
+        assert(probe('NOSE',a,V(-4,1,0))=='ERR blocked','allowed reversing into a chest')
+        assert(probe('NOSE',V(.5,1,0),b)=='ERR moved','used a stale contact pose')
+        geometry={{.99,2.6,.4,1.1,3.2,.8}}
+        assert(probe('NOSE',a,b)=='ERR blocked','the mount alone hit the wall')
+        geometry={}
+        oneWay=true
+        assert(probe('NOSE',a,b)=='ERR blocked','one-sided collision on final approach')
+        oneWay=false
+        hero.characterMovement=rider
+    end
+    assert(probe('SWEEP',l,l,r)=='CLEAR 2','coplanar floor and duplicate vertex')
+    assert(probe('AHEAD',l,r):match('^AHEAD 1 '),'open connector rejected')
+    geometry={{12.13,0,-.1,12.14,.09,.1}}
+    assert(probe('AHEAD',l,r,V(6,0,3)):match('^AHEAD 2 '),'intercepts were not cast from the sole')
+    assert(probe('AHEAD',l,r)=='AHEAD 0','shortcut through obstacle')
+    local diverted=probe('AHEAD',l,r,V(18,0,0))
+    local x,y,z=diverted:match('^AHEAD 1 %S+ %S+ %S+ (%S+) (%S+) (%S+)$')
+    assert(x and tonumber(y)==0 and math.abs(tonumber(z))>=2.399,'missing lateral detour: '..diverted)
+    local via=V(tonumber(x),tonumber(y),tonumber(z))
+    assert(probe('SWEEP',l,via,r)=='CLEAR 2','detour skipped full sweep')
+    assert(probe('SWEEP',l,r)=='HIT 1 LINE','missed a thin obstacle at the sole')
+    -- A seated rider's feet are 2.5 metres above the mount's bottom.
+    -- The displayed line is at the hero, with occupied space on both sides.
+    hero.characterMovement=physical(3.4,.4,1.8)
+    pet.characterMovement=physical(1.87,1.02,3.74)
+    local seat,exit=V(0,2.5,0),V(24,2.5,0)
+    geometry={}
+    assert(probe('AHEAD',seat,exit):match('^AHEAD 1 0.00000 2.50000'),'course not at hero feet')
+    -- City #14, relative to the chest floor at 216.99. The old final
+    -- approach buried the mount even though the upper shaft was clear.
+    local gate,stop=V(0,4,0),V(0,2.82,0)
+    assert(probe('SWEEP',gate,V(0,.5,0))=='HIT 1 END','old chest descent should hit ground')
+    assert(probe('SWEEP',gate,stop)=='CLEAR 1','full seated hover should clear ground')
+    geometry={{-.04,.7,-.04,.04,.8,.04}}
+    assert(probe('SWEEP',gate,stop)=='HIT 1 END','chest hover must still check mount clearance')
+    -- Valley #42 with a solid unopened box. The marker is at its base.
+    do
+        geometry={{-.75,0,-.6,.75,1.05,.6}}
+        local entrance=V(0,5.5,0)
+        assert(probe('SWEEP',entrance,stop)=='HIT 1 END','missed solid chest')
+        local column={entrance}
+        for i=0,17 do column[#column+1]=V(0,4.5-i*.1,0) end
+        local hit=probe('SWEEP',table.unpack(column))
+        local edge=tonumber(hit:match('^HIT (%d+) END$'))
+        assert(edge and edge>=3,hit)
+        local top=column[edge-3]
+        assert(top.y>3.8 and top.y<=4.05,top.y)
+        assert(probe('SWEEP',entrance,top)=='CLEAR 1','box-top contact is blocked')
+        geometry[2]={.15,4,-.4,.5,6,.4}
+        assert(probe('SWEEP',entrance,top)~='CLEAR 1','ignored obstacle above chest')
+    end
+    geometry={{11.98,.05,-.1,12.02,.25,.1}}
+    assert(probe('SWEEP',seat,exit)=='HIT 1 LINE','lost the mount below the rider')
+    assert(probe('SWEEP',seat,V(12,2.5,0),exit)=='HIT 1 END','missed seated mount at vertex')
+    geometry={{12,4.15,-.1,12.04,4.22,.1}}
+    assert(probe('SWEEP',seat,exit)=='HIT 1 LINE','missed seated hero head')
+    hero.characterMovement=physical(.9,.4,1.8)
+    pet.characterMovement=physical(2.9,.8,2.4,.6)
+    geometry={{12,3.7,1.03,12.02,4.2,1.3}}
+    assert(probe('SWEEP',l,r)=='HIT 1 LINE','missed the rotated upper mount')
+    assert(probe('SWEEP',l,V(12,0,0),r)=='HIT 1 END','missed overlap at a turn')
+    assert(probe('SWEEP',V(12,0,0),r)=='HIT 1 START','missed initial overlap')
+    geometry={}
+    oneWay=true
+    assert(probe('SWEEP',l,r)=='HIT 1 LINE','one-sided face')
+    oneWay=false
+    local summitA,summitB=V(0,225,0),V(24,225,0)
+    assert(probe('SWEEP',summitA,summitB)=='CLEAR 1','loaded deep valley rejected')
+    geometry={{12,225,-.1,12.1,229,.1}}
+    assert(probe('SWEEP',summitA,summitB)=='HIT 1 LINE','high crossing ignored a solid obstacle')
+    geometry={}
+    terrain=false
+    assert(probe('SWEEP',summitA,summitB)=='UNKNOWN 1','missing deep terrain counted as loaded')
+    assert(probe('SWEEP',l,r)=='UNKNOWN 1','unloaded tile counted as checked')
+    assert(probe('SHORTCUT',l,via,r)=='ERR unloaded','missing terrain allowed a shortcut')
+    assert(probe('AHEAD',l,r)=='AHEAD 0','shortcut into unloaded tile')
+    terrain=true
+    local highA,highB=V(0,10,0),V(24,10,0)
+    geometry={}
+    -- Include the numeric session envelope used by the worker (not just
+    -- the geometry solver). Valley #6 relative to its transfer origin.
+    do
+        local sessionFile=assert(io.open('airpath_session.lua','rb'))
+        local session=sessionFile:read('*a'):gsub('__PROFILE__',"''"):gsub('%-%- AIR_QUERY',function() return body end)
+        sessionFile:close()
+        local packet=string.rep('e',32)..' 100 SHORTCUT 0 25 0 -33.996 7.366 18.284 3.5 4 0'
+        local S={IO={File={Exists=function(n) return n=='airpath.sweep' end,ReadAllText=function() return packet end}}}
+        local poll=assert(compile('return function(S,U,emit,player) local world,mode=100,"play"\n'..session..'\nend'))()
+        local reply
+        for i=1,40 do
+            poll(S,U,function(tag,v) if tag=='AIRPATH' then reply=v end end,player)
+            if not reply:find('WAIT',1,true) then break end
+        end
+        assert(reply:find(' OK 2 0|',1,true),reply)
+        KiboAirPath=nil
+        packet=string.rep('d',32)..' 100 PREFIX 0 10 0 96 2 0 3.5 4 0'
+        for i=1,40 do
+            poll(S,U,function(tag,v) if tag=='AIRPATH' then reply=v end end,player)
+            if not reply:find('WAIT',1,true) then break end
+        end
+        assert(reply:find(string.rep('d',32),1,true) and reply:find(' OK 2 0|',1,true),reply)
+        KiboAirPath=nil
+    end
+    geometry={{-19,0,-5,-16,18,24}}
+    local ramp=probe('SHORTCUT',V(0,25,0),V(-33.996,7.366,18.284))
+    assert(ramp:match('^OK 3 '),ramp)
+    geometry={}
+    do
+        local goal=V(96,2,0)
+        local function section()
+            local reply=probe('PREFIX',highA,goal)
+            local pts={}
+            for x,y,z in reply:gmatch('\n([%d.%-]+) ([%d.%-]+) ([%d.%-]+) %u+') do
+                pts[#pts+1]=V(tonumber(x),tonumber(y),tonumber(z))
+            end
+            assert(#pts>=2 and (pts[1]-highA).magnitude<.01,reply)
+            assert(probe('SWEEP',table.unpack(pts))=='CLEAR '..(#pts-1),reply)
+            local last=pts[#pts]
+            assert(probe('SWEEP',last,last+V(6,0,0))=='CLEAR 1',reply)
+            return last,#pts
+        end
+        local last,n=section()
+        assert((last-goal).magnitude<.01 and n==2,'open section added unnecessary bends')
+        geometry={{31,0,-3,100,65,3}}
+        last=section()
+        assert(math.abs(last.z)>3,'failed to leave the direct line')
+        geometry={{97,0,-40,105,80,40}}
+        assert(section().x<96,'stopped against the next wall')
+        geometry={{5,0,-5,12,100,5}}
+        last,n=section()
+        assert(n>=3 and (last-goal).magnitude<.01,'missing initial turn')
+        geometry={{12,0,-120,16,100,120}}
+        assert(probe('PREFIX',highA,goal)=='ERR blocked','unverified wall crossing')
+        geometry={}
+    end
+    do
+        -- Valley #9. Translate the logged join and chest to a local frame,
+        -- using a synthetic ridge along the chord. Move the world between
+        -- sections so the mocked rider and mount stay at the measured sole.
+        local pos=V(-446.383,158.983,-43.952)
+        local target=V(-729.770,116.760+3.25,33.100)
+        local floor=116.760
+        local a=V(0,pos.y-floor,0)
+        local last=pos
+        local diverted=false
+        for step=1,8 do
+            geometry={{-590-pos.x,0,-50-pos.z,-470-pos.x,100,6-pos.z}}
+            local d=target-pos
+            local run=math.sqrt(d.x^2+d.z^2)
+            local goal=a+d
+            if run>215 then
+                local q=d*(96/run)
+                goal=a+V(q.x,math.max(q.y,-8),q.z)
+            end
+            local reply=probe(run>215 and 'PREFIX' or 'SHORTCUT',a,goal)
+            local pts={}
+            for x,y,z in reply:gmatch('\n([%d.%-]+) ([%d.%-]+) ([%d.%-]+) %u+') do
+                pts[#pts+1]=V(tonumber(x),tonumber(y),tonumber(z))
+            end
+            assert(#pts>=2 and (pts[1]-a).magnitude<.01,reply)
+            -- SWEEP only covers 110 m around the player. Independently
+            -- recheck each edge in local windows, including both ends.
+            for i=2,#pts do
+                local p,q=pts[i-1],pts[i]
+                local n=math.ceil((q-p).magnitude/80)
+                for j=1,n do
+                    local u=p+(q-p)*((j-1)/n)
+                    local shift=V(u.x,0,u.z)
+                    local here=pos+shift
+                    geometry={{-590-here.x,0,-50-here.z,-470-here.x,100,6-here.z}}
+                    assert(probe('SWEEP',u-shift,u-shift+(q-p)*(1/n))=='CLEAR 1',reply)
+                end
+            end
+            for _,v in ipairs(pts) do
+                if math.abs((v.x*d.z-v.z*d.x)/run)>2 then diverted=true end
+            end
+            pos=pos+(pts[#pts]-a)
+            assert((target-pos).magnitude<(target-last).magnitude-5,'no progress')
+            if (target-pos).magnitude<.01 then break end
+            a,last=V(0,pos.y-floor,0),pos
+        end
+        assert(diverted and (target-pos).magnitude<.01,'no connected route around ridge')
+        geometry={}
+    end
+    local far=V(66.651,47.2,-149.238)
+    assert(probe('SHORTCUT',highA,far):match('^OK 2 '),'unobstructed valley route kept a relay')
+    do
+        local detour=V(12,16,18)
+        assert(probe('SHORTCUT',highA,detour,highB):match('^OK 2 '),'unnecessary graph bend')
+        -- Two offset walls require opposite sides. A single plane of
+        -- lateral/vertical bypasses cannot connect the ends here.
+        geometry={{6,0,-100,7,100,1},{17,0,-1,18,100,100}}
+        local left,right=V(7,10,5),V(17,10,-5)
+        local reply=probe('SHORTCUT',highA,V(2,10,4),left,V(12,10,0),right,V(22,10,-3),highB)
+        local pts={}
+        for x,y,z in reply:gmatch('\n([%d.%-]+) ([%d.%-]+) ([%d.%-]+) %u+') do
+            pts[#pts+1]=V(tonumber(x),tonumber(y),tonumber(z))
+        end
+        assert(#pts==4 and (pts[1]-highA).magnitude<.01 and (pts[4]-highB).magnitude<.01,reply)
+        assert(probe('SWEEP',table.unpack(pts))=='CLEAR 3',reply)
+        assert(probe('SWEEP',pts[1],pts[3])~='CLEAR 1' and
+               probe('SWEEP',pts[2],pts[4])~='CLEAR 1', 'redundant bend')
+        geometry={{11,0,-220,12,260,220}}
+        assert(probe('SHORTCUT',highA,left,right,highB)=='ERR blocked','hints skipped wall')
+        geometry={}
+    end
+    -- A four-sample mixed sweep stalled about 20 m into its first chord.
+    -- Use synthetic thin terrain at that distance, then independently sweep
+    -- the full output, including the recomputed connector to the live sole.
+    do
+        local goal=V(91,18.79,0)
+        geometry={{19.91,0,-6,19.94,16,6}}
+        assert(probe('SWEEP',highA,goal)=='HIT 1 LINE')
+        local reply=probe('SHORTCUT',highA,goal)
+        local pts={}
+        for x,y,z in reply:gmatch('\n([%d.%-]+) ([%d.%-]+) ([%d.%-]+) %u+') do
+            pts[#pts+1]=V(tonumber(x),tonumber(y),tonumber(z))
+        end
+        assert(#pts>=3 and (pts[1]-highA).magnitude<.01 and (pts[#pts]-goal).magnitude<.01,reply)
+        assert(probe('SWEEP',table.unpack(pts))=='CLEAR '..(#pts-1),reply)
+        geometry={{19,0,-220,22,260,220}}
+        assert(probe('SHORTCUT',highA,goal)=='ERR blocked','an impassable wall became a baseline')
+    end
+    geometry={{11,0,-50,13,13,50}}
+    local over=probe('SHORTCUT',highA,highB)
+    assert(over:match('^OK [34] '),over)
+    assert(over:match('^OK 3 '),'single obstacle needs just one apex')
+    geometry={{11,10,-.4,13,13,.4}}
+    local side=probe('SHORTCUT',highA,highB)
+    assert(side:match('\n[%d.]+ 10.000 %-?[1-9][%d.]* CLEAR'),side)
+    local routes=probe('OPTIONS',highA,highB)
+    for _,name in ipairs({'LEFT','RIGHT','OVER','UNDER'}) do assert(routes:find(name),name..' '..routes) end
+    geometry={{11,13,-32,13,25,32}}
+    assert(probe('OPTIONS',highA,highB):match('^OPTIONS\nUNDER '),'short underpass not selected')
+    geometry={{11,2.5,-25,13,25,25}}
+    local walk=probe('CROSS',l,r)
+    assert(walk:match('^CROSS 2 2 2'),walk)
+    assert(probe('STRIDE',l,r)=='CLEAR 1','pedestrian could not fit')
+    water=true
+    assert(probe('CROSS',l,r):match('^ERR '),'dismounted into water')
+    water=false
+    geometry[2]={11,0,-25,13,1.8,25}
+    assert(probe('CROSS',l,r):match('^ERR '),'walked through solid wall')
+    assert(probe('CROSS',highA,highB)=='ERR floor','dismounted in mid-air')
+    mount(false)
+    assert(probe('SWEEP',l,r)=='ERR rig','estimated boxes certified a mounted line')
+    player=l
+    geometry={}
+    local tiny=probe('WALKTO',l,V(3.08,0,0))
+    assert(tiny:match('^GLIDE DIRECT 2'),tiny)
+    local side=V(0,0,2.2)
+    local leg=probe('WALKTO',l,side,V(8,0,0))
+    assert(leg:match('^GLIDE DIRECT 3'),leg)
+    geometry={{-1,0,1,1,4,1.1}}
+    assert(probe('WALKTO',l,side,V(8,0,0))=='ERR blocked','walked through a wall during a side step')
 end
 return string.format('ok: lateral %.2f, above %.2f, below %.2f, cave %d, shortest, terrain, curve, unloaded, blocked, chest',
                      lateral,high,low,#tunnel)

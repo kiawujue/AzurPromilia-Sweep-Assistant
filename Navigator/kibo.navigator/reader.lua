@@ -35,6 +35,76 @@ local function sceneMap()
  local scene=sf:GetValue(not sf.IsStatic and W.Instance or nil)
  return get(scene,'map') or get(scene,'<map>k__BackingField')
 end
+-- Same fixed objects as maps/region_bosses.json. Only sample the loaded map.
+local fixedBossIds={
+ [100]={200965,201080,201083,200508,201084,201079,200507,201087,200585,201082,200509,201086,201088,201081,201085},
+ [101]={4800023,200461,200462,200456,200459,200408,200457,200397,200458,200460,200293,200409}
+}
+local function bossCounts(w)
+ local now=U.Time.realtimeSinceStartup
+ local old=rawget(_G,'KiboBossCounts')
+ if old and old.world==w and now>=old.at and now-old.at<0.8 then return old end
+ local m=sceneMap()
+ local rows={}
+ local function sample(id)
+  local state=m:GetServerData(id)
+  if not state or state.mapId~=w or state.objectId~=id then return end
+  local cfg=T.TDWorldmapTable.GetData(id,w)
+  local packs=T.TDWorldEnemyGroupTable.GetData(cfg.expandId):GetEnemyList()
+  if packs.Count~=1 then return end
+  local enemy=T.TDEnemyPackTable.GetData(packs[0]).enemyId
+  if enemy<=0 then return end
+  -- GetBossRefreshCount already filters yesterday's records. The game's
+  -- FormatLimitText(1) is 4/5. AffixBoss shares enemy IDs, never this quota.
+  local used=m:GetBossRefreshCount(w,enemy)
+  if not used or used<0 then return end
+  local active=state.active and not state.complete and m:IsObjectMemberActive(id,0)
+  rows[#rows+1]=table.concat({id,math.max(0,5-used),active and 1 or 0},',')
+ end
+ for _,id in ipairs(fixedBossIds[w]) do pcall(sample,id) end
+ local result={world=w,at=now,rows=table.concat(rows,';')}
+ rawset(_G,'KiboBossCounts',result)
+ return result
+end
+-- The three daily heads share map icon 9800. Dynamic world object IDs and
+-- enemy groups, unlike the icon, distinguish individual spawns after a reset.
+local function dailyHeads(w)
+ local now=U.Time.realtimeSinceStartup
+ local cached=rawget(_G,'KiboDailyHeads')
+ if cached and cached.world==w and now>=cached.at and now-cached.at<2 then return cached.rows end
+ local m=sceneMap()
+ local ids=m:GetDynamicObjects()
+ if not ids or ids.Count==0 then return end
+ local rows={}
+ local function identify(gid)
+  local g=T.TDWorldEnemyGroupTable.GetData(gid)
+  local packs=g:GetEnemyList()
+  if packs.Count~=1 then return 0 end
+  local pack=T.TDEnemyPackTable.GetData(packs[0])
+  local enemy=T.TDEnemyTable.GetData(pack.enemyId)
+  local base=typeof(T.TDEnemy):GetMethod('GetBasePetId',flags)
+  return base:Invoke(enemy,S.Reflection.BindingFlags.Default,nil,nil,nil)
+ end
+ for i=0,ids.Count-1 do
+  local id=ids[i]
+  local data=m:GetDynamicData(id)
+  if data and data.mapId==w and data.worldMapId==id and data.spawnerId>0 then
+   local sp=T.TDWorldSpawnerTable.GetData(data.spawnerId)
+   if sp and S.Object.Equals(sp:GetObjectType(),A.EWorldObjectType.AffixBoss) then
+    local state=m:GetServerData(id)
+    if not state or state.objectId~=id then return end
+    if state.active and not state.complete and m:IsObjectMemberActive(id,0) then
+     local ok,pet=pcall(identify,data.expandId)
+     local p=data.pos
+     rows[#rows+1]=table.concat({id,data.expandId,ok and tonumber(pet) or 0,p.x,p.y,p.z},',')
+    end
+   end
+  end
+ end
+ local text=#rows>0 and table.concat(rows,';') or '-'
+ rawset(_G,'KiboDailyHeads',{world=w,at=now,rows=text})
+ return text
+end
 local function positions(m,w)
  local slots=get(get(W.EnemyGroupMgr,'m_GroupDataMgr'),'m_EnemyGroupSlots')
  local rows={}
@@ -358,7 +428,70 @@ local worldMap=opened(C_UIMgr.GetPage('pageWorldAreaMap'))
 local mode=worldMap and 'busy' or (opened(page) and 'map' or (opened(C_UIMgr.GetPage('pageMainCity')) and 'play' or 'busy'))
 emit('P',world,player.x,player.y,player.z,U.Screen.width,U.Screen.height,mode)
 lines[2]=''
+-- The movement capsule follows the suspended rider's attachment. Use
+-- only the hero rig's toes, never the mount's similarly named bones.
+local function heroSole(hero,fallback)
+    if not hero or not hero.data.OnMount then return fallback end
+    local ok,foot=pcall(function()
+        local root=hero.characterMovement.gameObject
+        local key='KiboRiderFeet'
+        local cache=rawget(_G,key)
+        local now=U.Time.realtimeSinceStartup
+        if not cache or cache.root~=root or
+                (not cache.left and now>=cache.retry) or
+                (cache.left and (not L_CommonUtil.isValid(cache.left) or not L_CommonUtil.isValid(cache.right))) then
+            cache={root=root,retry=now+1}
+            rawset(_G,key,cache)
+            local list=root:GetComponentsInChildren(typeof(U.Transform),true)
+            local left,right
+            for i=0,list.Length-1 do
+                local tr=list[i]
+                local name=tr.name
+                if name=='LeftToeBase' then left=tr
+                elseif name=='RightToeBase' then right=tr end
+                if left and right then
+                    cache.left,cache.right=left,right
+                    break
+                end
+            end
+        end
+        if not cache.left then return end
+        local l,r=cache.left.position,cache.right.position
+        local sole=U.Vector3((l.x+r.x)*.5,math.min(l.y,r.y),(l.z+r.z)*.5)
+        if (sole-fallback).sqrMagnitude<36 then return sole end
+    end)
+    return ok and foot or fallback
+end
 -- ROUTE_PREVIEW
+-- A network dialog is drawn above the map. A visible transfer button
+-- underneath it must never be interpreted as an ignored click.
+if mode=='map' then pcall(function()
+    local groups=S.Enum.GetValues(typeof(CS.Azur.Gameplay.EUIGroup))
+    local dialog=C_UIMgr.GetTopPage(groups[1])
+    if not dialog or (dialog.pageName or dialog.name)~='pageNetCommonTip' or not opened(dialog) then return end
+    emit('NETTIP')
+    local rows=dialog.gameObject:GetComponentsInChildren(typeof(CS.TMPro.TMP_Text))
+    local title,body,ok,cancel
+    for i=0,rows.Length-1 do
+        local r=rows[i]
+        if r.gameObject.activeInHierarchy then
+            local text=(r.text or ''):gsub('%s','')
+            local name=r.gameObject.name
+            if name=='txt_title' and text=='重新连接' then title=true end
+            if name=='txt_content' and text=='当前连接失效，是否重试？' then body=true end
+            if name=='text' and text=='确认' then
+                if ok then return end
+                ok=r
+            end
+            if name=='text' and text=='取消' then cancel=true end
+        end
+    end
+    if title and body and ok and cancel then
+        local canvas=ok:GetComponentInParent(typeof(U.Canvas)).rootCanvas
+        local p=U.RectTransformUtility.WorldToScreenPoint(canvas.worldCamera,ok.transform.position)
+        emit('NETRETRY',math.floor(p.x+.5),math.floor(U.Screen.height-p.y+.5))
+    end
+end) end
 pcall(function()
     local stack=S.Enum.GetValues(typeof(CS.Azur.Gameplay.EUIGroup))[0]
     local top=C_UIMgr.GetTopPage(stack)
@@ -396,6 +529,12 @@ local function node(n,x,y,px,py)
     end
 end
 if (mode=='play' or mode=='map') and (world==100 or world==101) then
+    if mode=='play' then
+        local valid,data=pcall(bossCounts,world)
+        if valid and data.rows~='' then emit('BOSS_COUNTS',data.at,data.rows) end
+    end
+    local ok,heads=pcall(dailyHeads,world)
+    if ok and heads then emit('DAILY_HEADS',heads) end
     local mark=#lines
     if not pcall(combat) then
         while #lines>mark do lines[#lines]=nil end
@@ -409,6 +548,59 @@ if mode=='play' and (world==100 or world==101) and (groupPart>0 or slotPart>0) t
     end) then
         while #lines>mark do lines[#lines]=nil end
     end
+end
+-- This is the player's ride cooldown, independent of the mount's sprint.
+-- OnMount may clear well before the leave animation or cooldown ends.
+local function mountPermission(airborne)
+    local player,manager=W.playerMgr,W.mountMgr
+    local data=player.myPlayerData
+    local cd=data:CheckMyPlayerIsMountCD()
+    if cd==true then return 'cooldown' end
+    if cd~=false then return end
+    local state=get(manager,'curRideState')
+    if not state then return end
+    if state~=CS.Azur.Gameplay.PlayerModule.EMountRideState.Idle
+      or data:GetPlayerIsRidingMount()~=false then return 'transition' end
+    -- CheckCanRideMount can display a game notification. Never run the
+    -- interactive validator as part of ordinary on-foot telemetry.
+    local file=__PROFILE__..'mount.request'
+    if not S.IO.File.Exists(file) then return 'idle' end
+    local req=S.IO.File.ReadAllText(file)
+    local token,map,hero,ms=req:match('^(%x+) (%d+) (%d+) (%d+)$')
+    if not token or #token~=32 or tonumber(map)~=world
+      or tonumber(hero)~=h.entity.data.entityId then return 'idle' end
+    local age=math.floor(readStart*1000)-tonumber(ms)
+    if age<0 or age>3000 then return 'idle' end
+    local last=rawget(_G,'KiboMountCheck')
+    if last and last.token==token then
+        if last.reason=='ready' and airborne and
+          C_MountUtil.CheckSpaceAreaCanMount(last.id,E.ControllingHeroEntity,true)==false then
+            return 'space',token
+        end
+        return last.reason,token
+    end
+    if airborne or h.entity.data.IsInSwitch then return 'idle' end
+    -- Claim before calling any game validators, even if one raises.
+    last={token=token,reason='denied'}
+    rawset(_G,'KiboMountCheck',last)
+    local function answer(reason)
+        last.reason=reason
+        return reason,token
+    end
+    if C_MountUtil.CheckMountSystemOpen()~=true or C_MountUtil.CheckSceneCanMount()~=true then
+        return answer('scene')
+    end
+    local id=manager:GetEquipMountId()
+    if not id or not C_MountUtil.CheckMountCanFly(id) then
+        id=manager:GetRouletteFlyableMountID()
+        if not id or not C_MountUtil.CheckMountCanFly(id) then return answer('unavailable') end
+    end
+    last.id=id
+    if C_MountUtil.CheckSpaceAreaCanMount(id,E.ControllingHeroEntity,airborne)==false then
+        return answer('space')
+    end
+    if manager:CheckCanRideMount(player.myPlayerId,id,airborne)==true then return answer('ready') end
+    return answer('denied')
 end
 if mode=='play' then
     pcall(function()
@@ -441,10 +633,14 @@ if mode=='play' then
                         local mid=bounds.center
                         return U.Vector3(mid.x,bounds.min.y,mid.z)
                     end
-                    local a,b=sole(h.entity),sole(d.mountPetEntity.entity)
-                    if a and b then
-                        local foot=a.y<b.y and a or b
+                    local foot,ride=sole(h.entity),sole(d.mountPetEntity.entity)
+                    if foot and ride then
+                        foot=heroSole(h.entity,foot)
+                        -- The route passes through the player's feet on
+                        -- seated and hanging mounts alike. Report the
+                        -- lower extent independently for floor clearance.
                         emit('MOUNT_FEET',foot.x,foot.y,foot.z)
+                        emit('MOUNT_BELOW',math.max(0,foot.y-ride.y))
                     end
                 end)
                 pcall(function()
@@ -480,6 +676,9 @@ if mode=='play' then
                 local move=h.entity.characterMovement
                 if move.isGrounded~=nil and move.isOnWalkableGround~=nil then
                     emit('GROUND',move.isGrounded and move.isOnWalkableGround and 1 or 0)
+                    local reason,token=mountPermission(not move.isGrounded)
+                    if token then emit('MOUNT_PERMISSION',reason,token)
+                    elseif reason then emit('MOUNT_PERMISSION',reason) end
                 end
             end)
         end
@@ -490,6 +689,18 @@ if mode=='play' then
     -- Optional API. Never infer swimming from loss of ground or movement control.
     pcall(function()
         local hero=h.entity
+        -- A standing hero can be in DeepWater. Only the movement state
+        -- distinguishes wading from a swim. Read the local actor, not the mount.
+        if not hero.data.OnMount then
+            local ok,active=pcall(function()
+                local state=hero.state.currentFsmStateType
+                if not state then return end
+                local types=CS.Lens.Gameplay.Modules.BigWorld.EFsmStateType
+                return state==types.Swim or state==types.StartSwim or state==types.SprintSwim
+                    or state==types.SwimTurnBack or state==types.ForceSwim
+            end)
+            if ok and active~=nil then emit('SWIM',active and 1 or 0); return end
+        end
         local function swimming(obj)
             if not obj then return end
             for _,name in ipairs({'isSwimming','IsSwimming','isSwim','IsSwim'}) do
@@ -563,7 +774,7 @@ if mode=='play' then
                         local ok,active=pcall(attacksTeam,u,d)
                         hostile=ok and active
                     end
-                    if pet<=0 and not hostile then return end
+                    if pet<=0 and not hostile and not (world==100 and d.BelongUnit and d.BelongUnit.ObjID==200509) then return end
                     local v=d:GetPosition()
                     emit('E',id,pet,v.x,v.y,v.z)
                     -- A spawned chest enemy may not belong to any map group.

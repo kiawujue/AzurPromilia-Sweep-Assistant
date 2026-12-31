@@ -51,12 +51,13 @@ class RecoveryTests(TestCase):
         point = [0, 0, 0, [0, 0], [0, 0]]
         edits = {start: [point, point], child: [[*point, start], point], keep: [point, point]}
         pins = {"101:c15": [[0, [f"k{line}"]]]}
-        self.assertEqual(tasks.active_paths(host, [item], edits, pins), ({keep: edits[keep]}, {}))
-        with patch.object(tasks, "library", return_value=Mock(records={"saved": {"data": [line]}})):
-            self.assertTrue(tasks.all_ignored(host, item))
-            entry.ignored.clear()
-            self.assertFalse(tasks.all_ignored(host, item))
-        self.assertEqual(tasks.active_paths(host, [item], edits, pins), (edits, pins))
+        clean = tasks.automatic_task({"items":[item],"path_edits":edits,"pins":pins})
+        self.assertEqual(clean,{"items":[[*item[:3],None]]})
+        self.assertFalse(tasks.all_ignored(host,item))
+        entry.ignored.add(other.line)
+        self.assertTrue(tasks.all_ignored(host,item))
+        entry.ignored.clear()
+        self.assertFalse(tasks.all_ignored(host,item))
 
     def test_unconfirmed(self):
         book.ignore_invalid([self.area])

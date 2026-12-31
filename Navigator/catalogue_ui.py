@@ -14,6 +14,7 @@ from PySide6.QtGui import (
     QPixmap,
 )
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QFrame,
     QHeaderView,
     QLabel,
@@ -162,6 +163,15 @@ class StationDelegate(QStyledItemDelegate):
         text = QStyleOptionViewItem(option)
         text.state &= ~(QStyle.State_Selected | QStyle.State_HasFocus | QStyle.State_MouseOver)
         super().paint(painter, text, index)
+
+
+def style_station_table(table):
+    """Use the same row highlight without replacing status colours or icons."""
+    table.setObjectName("places")
+    table.setItemDelegate(StationDelegate(table))
+    table.setCursor(Qt.PointingHandCursor)
+    table.setMouseTracking(True)
+    table.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
 
 
 def scroll_marker(page, up):

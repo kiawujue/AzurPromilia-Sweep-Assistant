@@ -14,7 +14,7 @@ from model import MAPS
 from system_path import Knot
 
 
-MIXED_COLOR = "#ff98f1"
+MIXED_COLOR = "#ae60ff"
 
 
 def display_legs(edge, transfer, original=None):
@@ -138,15 +138,14 @@ class RouteView:
     @staticmethod
     def paint_leg(p, xy, points, transfer, *, mixed=False, pending=False):
         path = QPolygonF([xy(v) for v in points])
-        if pending:
+        if pending and not mixed:
             p.setPen(QPen(QColor("#f5ad51"), 2.6, Qt.DashLine))
             p.drawPolyline(path)
             return
         style = Qt.DashLine if transfer else Qt.SolidLine
         if mixed:
-            for color, width in (("#412052", 5), (MIXED_COLOR, 2.8)):
-                p.setPen(QPen(QColor(color), width, style))
-                p.drawPolyline(path)
+            p.setPen(QPen(QColor(MIXED_COLOR), 3.5, Qt.DashLine))
+            p.drawPolyline(path)
             return
         p.setPen(QPen(QColor("#173d47"), 4))
         p.drawPolyline(path)
@@ -160,7 +159,7 @@ class RouteView:
         self.segments = []
         pending = getattr(self.shape, "awaiting_terrain", ())
         if self.editing and hasattr(self.shape, "lines"):
-            mixed = self.shape.mixed_knots()
+            mixed, _ = self.shape.mixed_segments()
             for a, b, edge, i in self.shape.lines():
                 part = edge.samples[i] if edge else self.shape.wire_curve(i).samples[0]
                 if (a, b) in getattr(self.shape, "unchecked", ()):
@@ -168,7 +167,7 @@ class RouteView:
                     p.drawPolyline(QPolygonF([xy(v) for _, v in part]))
                 elif edge and edge.knots[-1].line in pending:
                     self.paint_leg(p, xy, [v for _, v in part], False, pending=True)
-                elif a in mixed or b in mixed:
+                elif frozenset((a, b)) in mixed:
                     self.paint_leg(p, xy, [v for _, v in part], a.warp or b.warp, mixed=True)
                 elif edge:
                     points = [v for _, v in part]

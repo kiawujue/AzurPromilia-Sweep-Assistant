@@ -23,6 +23,8 @@ class ScheduledRoutes(TestCase):
         self.driver = Mock()
         self.driver.wait.return_value = self.frame
         self.visits = []
+        self.driver.prepare_opener.return_value = self.frame
+        self.driver.transfer.return_value = self.frame
         self.enterContext(patch("tracker.log"))
         self.enterContext(
             patch(
@@ -62,7 +64,8 @@ class ScheduledRoutes(TestCase):
         self.nodes = [1000004, 1000001, 1000015, None]
         self.spawn(3)
         self.sweep(system=True, scheduled=False)
-        self.assertEqual(self.visits, self.lines[2:])
+        self.assertEqual(self.visits, self.lines[3:])
+        self.assertEqual(self.driver.cleared_launch.object_id, self.spots[3].object_id)
         self.driver.transfer.assert_called_once()
         self.assertEqual(self.driver.transfer.call_args.args[-1], self.nodes[2])
 
@@ -99,42 +102,83 @@ class ScheduledRoutes(TestCase):
         self.travel.dismount.assert_not_called()
         self.driver.prepare_opener.assert_not_called()
 
-    def test_path_test_follows_every_recorded_leg(self):
-        tracks = {line: Mock() for line in self.lines}
-        with patch("tracker.sweep.load_user", return_value=(self.lines, tracks, self.nodes)):
-            self.sweep(test_path=True, scheduled=False, recorded="北边")
+    def test_path_test_uses_fixed_stations_only(self):
+        with patch("tracker.sweep.load_user", side_effect=AssertionError("obsolete route")):
+            self.sweep(test_path=True, scheduled=False, system=True)
         self.assertEqual(self.visits, self.lines)
-        self.assertEqual(
-            [c.args[0] for c in self.travel.run.call_args_list], list(tracks.values())
-        )
+        self.assertTrue(all(not c.args for c in self.travel.run.call_args_list))
         self.fight.assert_not_called()
 
-    def test_only_second_segment_live_includes_empty_leading_stop(self):
+    def test_only_second_segment_live_skips_empty_leading_stop(self):
         self.spawn(3)
         self.sweep(system=True)
         self.assertEqual(self.driver.mount_mode, "repeat")
-        self.assertEqual(self.visits, self.lines[2:])
+        self.assertEqual(self.visits, self.lines[3:])
         self.driver.transfer.assert_called_once()
         self.assertEqual(self.driver.transfer.call_args.args[-1], self.nodes[2])
         self.fight.assert_called_once()
 
-    def test_lock_retry_replays_only_current_transfer_leg_and_its_saved_track(self):
+    def test_lock_retry_restarts_only_failed_stop_from_its_pad(self):
         self.spawn(2)
         self.spawn(3)
-        tracks = {line: Mock() for line in self.lines}
         self.driver.prepare_segment_retry.return_value = self.frame
         self.fight.side_effect = [True, tracker.RetrySegment("3 米未锁到"), True]
-        with patch("tracker.sweep.load_user", return_value=(self.lines, tracks, self.nodes)):
-            self.sweep(recorded="北边")
-        self.assertEqual(self.visits, self.lines[2:] * 2)
-        self.assertEqual(
-            [c.args[0] for c in self.travel.run.call_args_list],
-            [tracks[line] for line in self.visits],
-        )
+        self.sweep(system=True)
+        self.assertEqual(self.visits, self.lines[2:] + self.lines[3:])
+        self.assertTrue(all(not c.args for c in self.travel.run.call_args_list))
         self.assertEqual(self.fight.call_count, 3)
         self.assertEqual([c.args[2] for c in self.driver.transfer.call_args_list], [1000015] * 2)
 
-    def test_navigation_recovery_keeps_all_completed_system_approaches(self):
+    def test_dynamic_block_does_not_revisit_all_earlier_stations(self):
+        self.nodes = [1000004, None, None, None]
+        for index in range(4):
+            self.spawn(index)
+        self.driver.prepare_segment_retry.return_value = replace(self.frame,foot_sweep=True)
+
+        def move(*args):
+            self.visits.append(self.driver.spot.line)
+            if len(self.visits)==4:
+                raise tracker.SectionBlocked("没有已验通的续段")
+
+        self.travel.run.side_effect = move
+        with patch("tracker.recovery_node",return_value=1000015):
+            self.sweep(system=True)
+        self.assertEqual(self.visits,self.lines+self.lines[-1:])
+        self.assertEqual(self.fight.call_count,4)
+        self.assertEqual(self.nodes,[1000004,None,None,None])
+        self.assertEqual([c.args[2] for c in self.driver.transfer.call_args_list],[1000004,1000015])
+
+    def test_route_test_with_blocked_mount_restarts_at_failed_station_only(self):
+        self.nodes = [1000004,None,None,None]
+        self.driver.prepare_segment_retry.return_value = replace(self.frame,foot_sweep=True)
+        def move(*args):
+            self.visits.append(self.driver.spot.line)
+            if len(self.visits)==3:
+                raise tracker.MountUnavailable("起点没有可用的起飞位置")
+        self.travel.run.side_effect = move
+        with patch("tracker.recovery_node",return_value=1000015):
+            self.sweep(system=True,test_path=True)
+        self.assertEqual(self.visits,self.lines[:3]+self.lines[2:])
+        self.fight.assert_not_called()
+        self.assertEqual([c.args[2] for c in self.driver.transfer.call_args_list],[1000004,1000015])
+
+    def test_one_unreachable_automatic_stop_does_not_hide_the_next_three(self):
+        self.nodes = [1000004,None,None,None]
+        for i in range(4):
+            self.spawn(i)
+        self.driver.prepare_segment_retry.return_value = replace(self.frame,foot_sweep=True)
+        def move(*args):
+            self.visits.append(self.driver.spot.line)
+            if self.visits[-1]==self.lines[0]:
+                raise tracker.SectionBlocked("起飞受阻")
+        self.travel.run.side_effect = move
+        with patch("tracker.recovery_node",side_effect=[1000015,1000011,1000013]):
+            self.sweep(system=True)
+        self.assertEqual(self.visits,self.lines[:1]*3+self.lines[1:])
+        self.assertEqual(self.fight.call_count,3)
+        self.assertIn("受阻跳过 1 处",self.driver.finish_summary)
+
+    def test_navigation_recovery_omits_completed_approaches(self):
         self.nodes = [1000004, None, None, None]
         for index in range(4):
             self.spawn(index)
@@ -147,11 +191,11 @@ class ScheduledRoutes(TestCase):
 
         self.travel.run.side_effect = move
         self.sweep(system=True)
-        self.assertEqual(self.visits, self.lines * 2)
+        self.assertEqual(self.visits, self.lines + self.lines[-1:])
         self.assertEqual(self.fight.call_count, 4)
         self.assertEqual(self.driver.transfer.call_count, 2)
 
-    def test_empty_middle_mixed_station_keeps_its_transit_leg(self):
+    def test_empty_middle_mixed_station_is_skipped(self):
         from contextlib import ExitStack
 
         self.nodes = [1000004, None, None, None]
@@ -163,13 +207,13 @@ class ScheduledRoutes(TestCase):
             self.enterContext(ExitStack()),
         )
         self.sweep(system=True)
-        self.assertEqual(self.visits, self.lines)
+        self.assertEqual(self.visits, [self.lines[i] for i in (0, 2, 3)])
         self.assertEqual(self.fight.call_count, 3)
         self.driver.transfer.assert_called_once()
 
     def test_failed_remount_after_cleared_station_replays_mixed_tail_from_planned_pad(self):
         from contextlib import ExitStack
-        from travel import Travel
+        from fixed_sweep import FixedTravel as Travel
 
         first, main, done, pending = self.spots
         self.lines = [first.line, main.line]
@@ -197,26 +241,26 @@ class ScheduledRoutes(TestCase):
         mixed = self.driver.mixed = tracker.MixedSweep(config, self.enterContext(ExitStack()))
         mixed.insert = Mock(return_value=self.frame)
 
-        def navigate(mover, route):
+        def navigate(mover):
             self.visits.append(mover.spot.line)
             if mover.spot.line == pending.line:
                 if self.visits.count(pending.line) == 1:
                     for s in (first, main):
                         self.frame.groups[s.object_id] = (s.group_id, "0" * s.capacity, "L")
                     raise tracker.MountUnavailable("连续两次召唤失败")
-                self.assertFalse(route.transfer)
-                self.assertIn(tracker.XYZ(*bend), route.points)
-                self.assertEqual(route.points[0], tracker.XYZ(*xyz(main)))
+                self.assertEqual(mover.spot.line, pending.line)
+                self.assertIsNotNone(mover.station_state)
+            return self.frame
 
         with (
             patch("tracker.Travel", Travel),
-            patch.object(Travel, "navigate", autospec=True, side_effect=navigate),
+            patch.object(Travel, "run", autospec=True, side_effect=navigate),
             patch.object(Travel, "keys"),
             patch.object(Travel, "restart_leg", side_effect=AssertionError("不能临时选点")),
         ):
             self.sweep(system=True)
         self.assertEqual([c.args[2] for c in self.driver.transfer.call_args_list], [1000011] * 2)
-        self.assertEqual(self.visits, self.lines + [done.line, pending.line] + self.lines + [pending.line])
+        self.assertEqual(self.visits, self.lines + [done.line, pending.line, pending.line])
         self.assertEqual([c.args[2].ident for c in mixed.insert.call_args_list], [done.line, pending.line])
         self.assertEqual(self.fight.call_count, 2)
 
@@ -249,7 +293,7 @@ class ScheduledRoutes(TestCase):
         self.driver.prepare_segment_retry.return_value = self.frame
         self.travel.run.side_effect = tracker.RetrySegment("被墙挡住")
         self.sweep(system=True)
-        self.assertIn("受阻跳过 2 处", self.driver.finish_summary)
+        self.assertIn("受阻跳过 1 处", self.driver.finish_summary)
         self.assertEqual(self.driver.transfer.call_count, 3)
         self.fight.assert_not_called()
         self.driver.prepare_segment_retry.side_effect = RuntimeError("Esc · 用户已停止")
@@ -297,7 +341,7 @@ class ScheduledRoutes(TestCase):
             [c.args[2] for c in self.driver.transfer.call_args_list], [1000004] * 3 + [1000015]
         )
         self.fight.assert_called_once()
-        self.assertIn("已清理 1 处 · 受阻跳过 2 处", self.driver.finish_summary)
+        self.assertIn("已清理 1 处 · 受阻跳过 1 处", self.driver.finish_summary)
 
     def test_blocked_encounter_preserves_later_stations_on_same_route(self):
         self.spawn(0)
@@ -305,7 +349,7 @@ class ScheduledRoutes(TestCase):
         self.driver.prepare_segment_retry.return_value = self.frame
         self.fight.side_effect = [tracker.RetrySegment("接敌受阻")] * 3 + [True]
         self.sweep(system=True)
-        self.assertEqual(self.visits, self.lines[:1] * 4 + self.lines[1:2])
+        self.assertEqual(self.visits, self.lines[:1] * 3 + self.lines[1:2])
         self.assertEqual(self.fight.call_count, 4)
         self.assertIn("已清理 1 处 · 受阻跳过 1 处", self.driver.finish_summary)
 
@@ -314,32 +358,24 @@ class ScheduledRoutes(TestCase):
         self.driver.prepare_segment_retry.return_value = replace(self.frame, in_battle=True)
         self.fight.side_effect = tracker.RetrySegment("交战目标无法接近")
         self.sweep(system=True)
-        self.assertEqual(self.visits, self.lines[2:] * 3)
+        self.assertEqual(self.visits, self.lines[3:] * 3)
         self.assertEqual(self.fight.call_count, 3)
         self.assertEqual([c.args[2] for c in self.driver.transfer.call_args_list], [1000015] * 4)
         self.assertIn("已清理 0 处 · 受阻跳过 1 处", self.driver.finish_summary)
 
-    def test_recording_preserved_and_unknown_segment_not_skipped(self):
+    def test_generated_approach_to_unknown_segment_not_skipped(self):
         del self.frame.groups[self.spots[0].object_id]
-        tracks = {line: Mock() for line in self.lines}
-        with patch("tracker.sweep.load_user", return_value=(self.lines, tracks, self.nodes)):
-            self.sweep(recorded="北边")
-        self.assertEqual(self.visits, self.lines[:2])
-        self.travel.run.assert_called_with(tracks[self.lines[1]])
+        self.sweep(system=True)
+        self.assertEqual(self.visits, self.lines[:1])
+        self.travel.run.assert_called_once_with()
 
-    def test_finished_side_branch_skipped_after_fight_and_remaining_branch_retraced(self):
-        from following import XYZ
-
+    def test_finished_side_branch_skipped_after_fight_without_retrace(self):
         self.nodes = [1000004, None, None, None]
         self.frame = replace(self.frame, world=100, scene=100)
         self.driver.wait.return_value = self.frame
         self.driver.prepare_opener.return_value = self.frame
         for index in range(4):
             self.spawn(index)
-        root, a, b, c = [XYZ(s.x, s.y, s.z) for s in self.spots]
-        via = XYZ(root.x + 3, root.y, root.z)
-        paths = [[via, root], [root, via, a], [a, via, root, b], [b, root, c]]
-        tracks = {line: Mock(points=path) for line, path in zip(self.lines, paths)}
 
         def clear_nearby(*args, **kwargs):
             if self.driver.spot.line == self.lines[1]:
@@ -348,10 +384,9 @@ class ScheduledRoutes(TestCase):
             return True
 
         self.fight.side_effect = clear_nearby
-        with patch("tracker.sweep.load_user", return_value=(self.lines, tracks, self.nodes)):
-            self.sweep(recorded="分支")
+        self.sweep(system=True)
         self.assertEqual(self.visits, [self.lines[i] for i in (0, 1, 3)])
-        self.assertEqual(self.travel.run.call_args.args[0].points, [a, via, root, c])
+        self.assertTrue(all(not c.args for c in self.travel.run.call_args_list))
         self.driver.transfer.assert_called_once()
 
     def test_segment_rechecked_after_previous_battle(self):
@@ -366,7 +401,8 @@ class ScheduledRoutes(TestCase):
 
         self.fight.side_effect = clear
         self.sweep()
-        self.assertEqual(self.visits, self.lines[:2])
+        self.assertEqual(self.visits, self.lines[:1])
+        self.fight.assert_called_once()
         self.driver.transfer.assert_called_once()
 
     def test_remote_world_only_checked_after_landing(self):

@@ -1,4 +1,4 @@
-"""Task editing with a small offline route book and a temporary named path."""
+"""Task editing and automatic routes with a small offline route book."""
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -53,8 +53,6 @@ class TaskEditorTests(TestCase):
                     entries[pet] = book.Entry(
                         [spot], set(), [sweep.Leg(spot, 1, next(iter(host.pools[w])))]
                     )
-        self.lib = tasks.library(100, book.FAMILY, host.pet)
-        self.lib.save("北侧", [500001])
         self.t = tasks.Tasks(host, self.tmp / "tasks.json")
         self.t.new_button.click()
         host.setAttribute(Qt.WA_DontShowOnScreen)
@@ -533,6 +531,110 @@ class TaskEditorTests(TestCase):
         legacy.choices[500518].setCurrentIndex(0)
         self.assertFalse(legacy.config()["overrides"])
 
+    def test_boss_sweep_types_persist_and_launch_as_one_cross_map_step(self):
+        t, host = self.t, self.host
+        host.ready_reason = lambda world, **kwargs: None
+        host.frame.top_page = "pageMainCity"
+        t.name.setText("双图首领")
+        t.show_add()
+        t.step_type.setCurrentIndex(t.step_type.findData(tasks.BOSS))
+        for box in t.boss_checks.values():
+            box.click()
+        self.assertFalse(t.apply_button.isEnabled())
+        t.boss_checks["daily"].click()
+        t.boss_checks["elite"].click()
+        t.append()
+        t.mixed.setChecked(True)
+        self.assertTrue(t.save())
+        self.assertEqual(tasks.Tasks(host, t.file).items, [[0, tasks.BOSS, 0, ["elite", "daily"]]])
+        t.edit(0)
+        self.assertFalse(t.boss_checks["normal"].isChecked())
+        t.cancel_edit()
+        tasks.start.side_effect = None
+        with (patch("tasks.win32api.GetAsyncKeyState", return_value=0),
+              patch("tasks.finished", return_value=True),
+              patch("tasks.win32process.GetExitCodeProcess", return_value=0)):
+            t.run()
+            params = tasks.start.call_args.kwargs
+            self.assertTrue(params["scheduled"])
+            self.assertEqual(params["boss_types"], ["elite", "daily"])
+            self.assertNotIn("mixed", params)
+            t.tick()
+            t.tick()
+            self.assertFalse(t.active)
+
+    def test_egg_types_persist_and_launch_without_opening_egg_page(self):
+        t, host = self.t, self.host
+        host.ready_reason = lambda world, **kwargs: None
+        host.frame.top_page = "pageMainCity"
+        t.name.setText("两图捡蛋")
+        t.show_add()
+        t.step_type.setCurrentIndex(t.step_type.findData(tasks.EGGS))
+        for box in t.egg_checks.values():
+            box.click()
+        self.assertFalse(t.apply_button.isEnabled())
+        t.egg_checks["EggRare"].click()
+        t.egg_checks["EggSpecial"].click()
+        t.append()
+        self.assertTrue(t.save())
+        kinds = ["EggRare", "EggSpecial"]
+        self.assertEqual(tasks.Tasks(host, t.file).items, [[0, tasks.EGGS, 0, kinds]])
+        for invalid in ([], ["ChestEnemies"], [None], ["EggRare", "EggRare"]):
+            self.assertFalse(tasks.valid_step([0, tasks.EGGS, 0, invalid]))
+        t.edit(0)
+        self.assertEqual([k for k,v in t.egg_checks.items() if v.isChecked()], kinds)
+        t.cancel_edit()
+        tasks.start.side_effect = None
+        with (patch("tasks.win32api.GetAsyncKeyState", return_value=0),
+              patch("tasks.finished", return_value=True),
+              patch("tasks.win32process.GetExitCodeProcess", return_value=0)):
+            t.run()
+            params = tasks.start.call_args.kwargs
+            self.assertTrue(params["scheduled"])
+            self.assertEqual(params["egg_route"], ("scheduled",tuple(kinds)))
+            t.tick()
+            t.tick()
+            self.assertFalse(t.active)
+
+    def test_all_orders_mix_boss_chest_and_kibo_without_dropping_stops(self):
+        from itertools import permutations
+        from types import SimpleNamespace
+        import chests, route_overview as overview, sweep_network, route_preview
+        t, host = self.t, self.host
+        host.chest_page = None
+        host.boss_settings = SimpleNamespace(avoid=True)
+        host.kibo = SimpleNamespace(by_world={})
+        host.catalog = {p:e.spots[0] for p,e in host.book[100, book.NAME].items()}
+        boss = [0,tasks.BOSS,0,["elite"]]
+        chest = [0,tasks.CHESTS,0,None]
+        kibo = [100,book.NAME,500001,None]
+        t.mixed.setChecked(True)
+        t.task_started, t.round = 123, 1
+        self.enterContext(patch.object(t,"done_today",return_value=False))
+        self.enterContext(patch("chests.Daily.read",return_value={}))
+        self.enterContext(patch("daily_chests.cached",return_value=({5:chests.Chest(100,5,"ChestEnemies",1,0,1)},{})))
+        import eggs
+        egg = [0,tasks.EGGS,0,["EggSpecial"]]
+        self.enterContext(patch("eggs.cached",return_value={
+            6:eggs.Egg(100,6,"EggSpecial",2,0,2), 7:eggs.Egg(100,7,"EggPlain",3,0,3)}))
+        for items in permutations([boss,chest,kibo,egg]):
+            t.items = list(items)
+            groups, errors = overview.schedule(host,t.items,100,mixed=True)
+            self.assertFalse(errors)
+            chart = SimpleNamespace(world=100,redraw=lambda:None)
+            count = overview.render(chart,groups,30,nodes=host.pools[100],single=True)
+            self.assertGreater(count,0)
+            self.assertCountEqual([l.stop.kind for l in chart.links],["BOSS 扫荡"]*5+["奇波扫荡","野生宝箱","奇波蛋扫荡"])
+            self.assertEqual(len(list(sweep_network.anchors(chart))),8)
+            self.assertEqual(len(route_preview.schedule_geometry(chart)[1]),8)
+            for i,item in enumerate(items):
+                t.pos = i
+                plan = t.mixed_plan([500001] if item==kibo else ())
+                self.assertEqual(bool(plan.get("boss_types")),boss in items[i+1:])
+                self.assertEqual(bool(plan.get("chests")),chest in items[i+1:])
+                self.assertEqual(plan.get("egg_types"), egg[3] if egg in items[i+1:] else None)
+                self.assertEqual(bool(plan["stops"]),kibo in items[i+1:])
+
     def test_mixed_schedule_inline_cards_and_dispatch(self):
         t, host = self.t, self.host
         host.ready_reason = lambda world, **kwargs: None
@@ -586,36 +688,18 @@ class TaskEditorTests(TestCase):
             t.tick()
             self.assertFalse(t.active)
 
-    def test_radius_change_offers_cancel_keep_and_delete(self):
-        from route_overview import Leg
-        from test_mixed_sweep import stop
-        import task_paths
-
+    def test_radius_change_persists_without_an_editor_or_saved_points(self):
         t = self.t
         t.name.setText("距离")
         t.show_add()
         t.apply_button.click()
         t.mixed.click()
-        pad = model.Node(1000004, 0, 0, 0, 0, "起点")
-        a, b = stop(1, 100, 0), stop(2, 50, 20)
-        groups = [[Leg(s, pad, [pad, s.point])] for s in (a, b)]
-        self.enterContext(patch("route_overview.schedule", side_effect=lambda h,i,w,**kw: (groups if w==100 else [], [])))
-        links = list(task_paths.layout(groups, 30))
-        shape = task_paths.shape_for(100, links, {})
-        shape.edges[0].insert(0, .5, 8)
-        t.path_edits = task_paths.save_links(links, shape, {})
-        with patch.object(t, "radius_decision", side_effect=["cancel", "keep", "delete"]) as ask:
-            t.radius.setValue(5)
-            self.assertEqual(t.radius.value(), 30)
-            t.radius.setValue(5)
-            self.assertEqual(t.radius.value(), 5)
-            self.assertTrue(t.save())
-            self.assertIn(links[0].key, t.link_keys(t.items, 5))
-            self.assertIn(links[0].key, t.path_edits)
-            t.radius.setValue(6)
-            self.assertEqual(ask.call_count, 3)
-            self.assertFalse(t.path_edits)
-            self.assertFalse(t.pins)
+        t.radius.setValue(5)
+        self.assertTrue(t.save())
+        self.assertEqual(t.data[0]["radius"], 5)
+        self.assertNotIn("path_edits", t.data[0])
+        self.assertNotIn("pins", t.data[0])
+        self.assertFalse(hasattr(t, "radius_decision"))
 
     def test_mixed_sweep_is_per_task_and_keeps_distance(self):
         t = self.t
@@ -671,21 +755,20 @@ class TaskEditorTests(TestCase):
         t = self.t
         t.name.setText("巡回")
         t.show_add()
-        t.route.setCurrentIndex(1)
         t.apply_button.click()
         self.assertTrue(t.save())
         original = t.file.read_bytes()
         edit = next(b for b in self.row(0).findChildren(QPushButton) if b.text() == "编辑")
         edit.click()
-        self.assertEqual(t.route.currentData(), self.lib.selected)
+        self.assertFalse(hasattr(t, "route"))
         self.assertTrue(t.more.isHidden())
         t.search.setText("驮驮龙")
-        self.assertIsNone(t.route.currentData())
+        self.assertIsNotNone(t.pet.currentItem())
         t.search.setText("迅狼")
-        self.assertEqual(t.route.currentData(), self.lib.selected)
+        self.assertIsNotNone(t.pet.currentItem())
         t.world.setCurrentIndex(1)
         t.cancel_edit()
-        self.assertEqual(t.items, [[100, book.FAMILY, 500001, self.lib.selected]])
+        self.assertEqual(t.items, [[100, book.FAMILY, 500001, None]])
         t.edit(0)
         t.world.setCurrentIndex(1)
         t.apply_button.click()
@@ -722,46 +805,35 @@ class TaskEditorTests(TestCase):
                 self.assertTrue(
                     t.pet.viewport().rect().intersects(t.pet.visualItemRect(t.pet.currentItem()))
                 )
-                self.assertTrue(t.route.isVisible())
+                self.assertFalse(hasattr(t,"route"))
 
-    def test_replace_missing_route_inline_and_reject_invalid_one(self):
-        t = self.t
-        t.show_add()
-        t.route.setCurrentIndex(1)
-        t.apply_button.click()
-        old = self.lib.selected
-        self.lib.delete(old)
-        self.lib.save("错误站点", [123])
-        t.render()
-        t.edit(0)
-        self.assertFalse(t.apply_button.isEnabled())
-        self.assertIn("已删除", t.notice.text())
-        self.assertEqual(t.route.currentData(), old)
-        t.cancel_edit()
-        choice = self.row(0).findChild(QComboBox, "rowRoute")
-        self.assertTrue(choice.property("missing"))
-        choice.setCurrentIndex(1)
-        choice.activated.emit(1)
-        self.assertEqual(t.items[0][3], old)
-        self.assertEqual(choice.currentData(), old)
-        choice.setCurrentIndex(0)
-        choice.activated.emit(0)
-        self.assertIsNone(t.items[0][3])
-        self.assertFalse(self.row(0).findChild(QComboBox, "rowRoute").property("missing"))
+    def test_import_legacy_task_discards_recording_and_points_but_keeps_target(self):
+        old = dict(name="旧任务",repeat=False,interval=1,
+                   items=[[100,book.FAMILY,500001,"北侧"]],pins={"a":2},path_edits={"p":[1]})
+        doc = dict(format="kibo.schedule",version=1,task=old,routes={"北侧":[123]})
+        task, plans = tasks.unpack_task(self.host,doc,[])
+        self.assertEqual(task["items"],[[100,book.FAMILY,500001,None]])
+        self.assertFalse(plans)
+        self.assertNotIn("pins",task)
+        self.assertNotIn("path_edits",task)
+        self.assertEqual(old["items"][0][-1],"北侧")
+        self.assertEqual(tasks.task_document(self.host,old)["task"],task)
 
-    def test_navigation_tracks_steps(self):
+    def test_old_precision_is_ignored_for_all_steps(self):
+        from fixed_sweep import FixedTravel
+        from unittest.mock import Mock
         t = self.t
-        a,b = [100,3,500001,None], [0,tasks.CHESTS,0,None]
-        t.items = [a,b]
-        t.name.setText("精密导航")
-        t.set_precise(a, False)
-        t.set_precise(b, True)
+        t.items = [[100,3,500001,None], [0,tasks.CHESTS,0,None]]
+        t.name.setText("旧任务")
         self.assertTrue(t.save())
+        t.data[0]["precision"] = [False, True]
         t.new()
         t.load(0)
-        self.assertEqual(t.draft()["precision"], [False,True])
-        t.items.reverse()
-        self.assertEqual(t.draft()["precision"], [True,False])
+        self.assertNotIn("precision", t.draft())
+        self.assertNotIn("precision", tasks.automatic_task(t.data[0]))
+        mover = FixedTravel(Mock(), Mock(), transit=True)
+        self.assertTrue(mover.strict)
+        self.assertEqual(mover.strict_height, 3.0)
 
     def test_drag_arrows_and_delete_edit_only_this_draft(self):
         t = self.t

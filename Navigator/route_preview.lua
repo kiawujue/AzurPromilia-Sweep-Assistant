@@ -3,12 +3,13 @@ do
     local folder=__PROFILE__
     local key='KiboRoutePreview'
     local function create()
-        local v={folder=folder,nextCheck=0,version=6}
+        local v={folder=folder,nextCheck=0,version=25}
         local scene,render
         local function alive(obj)
             return obj and L_CommonUtil.isValid(obj)
         end
         local function clear()
+            if v.driver then v.driver.stop('已停止') end
             local old=scene
             scene=nil
             if not old then return end
@@ -17,6 +18,9 @@ do
                 for _,mesh in ipairs(leg.meshes) do
                     pcall(function() U.Object.Destroy(mesh) end)
                 end
+            end
+            for _,mesh in ipairs(old.indicators or {}) do
+                pcall(function() U.Object.Destroy(mesh) end)
             end
             if old.commands then pcall(function() old.commands:Release() end) end
             if old.surface then pcall(function() old.surface:Release() end) end
@@ -47,12 +51,63 @@ do
             local s=scene
             if s.active then caption(s.active,false) end
             s.target=id
-            s.active=s.byId[s.aliases[id] or id]
+            s.station=id:gsub(':[^:]+$',':end')
+            s.active=s.byId[s.station]
+            if s.active and not s.active.kibo then s.active=nil end
             if s.active then caption(s.active,true) end
         end
         -- This game's world pass can omit built-in transparent renderers.
         -- Use the live camera's exact 3D projection for a dedicated mesh pass.
         -- The canvas composites the finished texture, never screen-space lines.
+        -- Signed errors are foot minus route. Clip the edge to the
+        -- permitted Y interval first, then minimise XZ within that interval.
+        -- This also handles sloping segments that enter through an end cap.
+        local function intersects(e,x,y,z)
+            local dx,dy,dz=x-e.x,y-e.y,z-e.z
+            local lo,hi=0,1
+            if e.dy==0 then
+                if dy<FlightLane.low or dy>FlightLane.high then return false end
+            else
+                local a,b=(dy-FlightLane.high)/e.dy,(dy-FlightLane.low)/e.dy
+                lo,hi=math.max(0,math.min(a,b)),math.min(1,math.max(a,b))
+                if lo>hi then return false end
+            end
+            local t=math.max(lo,math.min(hi,(dx*e.dx+dz*e.dz)*e.inv))
+            dx,dz=dx-t*e.dx,dz-t*e.dz
+            return dx*dx+dz*dz<=FlightLane.radius^2+1e-6
+        end
+        local function measure(s)
+            local hero=E.ControllingHeroEntity.entity
+            local collider=hero.characterMovement.collider
+            s.sole,s.landingFoot=nil,nil
+            if not collider or not collider.enabled or collider.isTrigger then return end
+            local bounds=collider.bounds
+            if bounds.size.y<.1 then return end
+            local mid=bounds.center
+            local foot=U.Vector3(mid.x,bounds.min.y,mid.z)
+            if heroSole then foot=heroSole(hero,foot) end
+            if hero.data.OnMount or (s.legs.nearby and not s.legs.fixed) then s.landingFoot=foot end
+            local x,y,z=foot.x,foot.y,foot.z
+            local active=s.legs.fixed or s.legs[(s.target or ''):match('^([^:]+):')]
+            s.inside=false
+            for _,leg in pairs(s.legs) do
+                if (not active or leg==active) and leg.complete and leg.edges then
+                    s.sole=foot
+                    -- Bounds are expanded once when the route changes. Recheck
+                    -- nearby segments every frame at the same pose we draw.
+                    local box=leg.box
+                    if x>=box.x0 and x<=box.x1 and y>=box.y0 and y<=box.y1
+                            and z>=box.z0 and z<=box.z1 then
+                        for _,e in ipairs(leg.edges) do
+                            if intersects(e,x,y,z) then
+                                s.inside=true
+                                return
+                            end
+                        end
+                    end
+                end
+            end
+        end
         local function renderWorld(s,cam,w,h)
             if w<1 or h<1 then return end
             if not s.surface or s.surface.width~=w or s.surface.height~=h then
@@ -72,10 +127,40 @@ do
             -- RawImage samples this texture with bottom-left UVs. Applying
             -- Unity's camera-to-texture flip here would mirror the path in Y.
             cb:SetViewProjectionMatrices(cam.worldToCameraMatrix,U.GL.GetGPUProjectionMatrix(cam.projectionMatrix,false))
+            local zone=s.legs.fixed and s.legs.fixed.zone
+            local nearby=not s.legs.fixed and s.legs.nearby
+            if s.indicators or zone or nearby then measure(s) end
             for _,leg in pairs(s.legs) do
-                for _,mesh in ipairs(leg.meshes) do
-                    cb:DrawMesh(mesh,s.identity,s.solid,0,0)
+                if not leg.nearby then
+                    for _,mesh in ipairs(leg.meshes) do
+                        if not zone or mesh~=zone.inside and mesh~=zone.outside then
+                            cb:DrawMesh(mesh,s.identity,s.solid,0,0)
+                        end
+                    end
                 end
+            end
+            if s.landingFoot and (zone or nearby) then
+                local foot=s.landingFoot
+                local function drawZone(z,preview)
+                    local dx,dy,dz=foot.x-z.pos.x,foot.y-z.pos.y,foot.z-z.pos.z
+                    local flat=dx*dx+dz*dz
+                    local distance2=flat+dy*dy
+                    if preview and distance2>15*15 then return end
+                    local inside
+                    if z.height==0 then
+                        inside=distance2<=z.radius^2
+                    else
+                        inside=flat<=z.radius^2 and dy>=0 and dy<=z.height
+                    end
+                    cb:DrawMesh(inside and z.inside or z.outside,z.matrix or s.identity,s.solid,0,0)
+                end
+                if zone then drawZone(zone,false)
+                elseif nearby.complete then
+                    for _,z in ipairs(nearby.nearby or {}) do drawZone(z,true) end
+                end
+            end
+            if s.indicators and s.sole then
+                cb:DrawMesh(s.indicators[s.inside and 1 or 2],U.Matrix4x4.Translate(s.sole),s.solid,0,0)
             end
             U.Graphics.ExecuteCommandBuffer(cb)
         end
@@ -89,6 +174,7 @@ do
             local frame=U.Time.frameCount
             if s.frame==frame then return end
             s.frame=frame
+            if v.driver then v.driver.frame() end
             local cam=U.Camera.main
             if not alive(cam) then return end
             local size=s.canvasRect.rect.size
@@ -132,13 +218,13 @@ do
         end
         -- Two perpendicular ribbons keep a dash visible from overhead and from
         -- ground level. Batch them by leg rather than creating a renderer per dash.
-        local function line(points,color,width,dashed)
+        local function line(points,color,width,dashed,meshes,breaks)
             if #points<2 then return end
             local vertices,indices={},{}
             local function upload()
                 if #vertices==0 then return end
                 local mesh=U.Mesh()
-                table.insert(scene.leg.meshes,mesh)
+                table.insert(meshes or scene.leg.meshes,mesh)
                 local positions=S.Array.CreateInstance(typeof(U.Vector3),#vertices)
                 local colors=S.Array.CreateInstance(typeof(U.Color),#vertices)
                 local triangles=S.Array.CreateInstance(typeof(S.Int32),#indices)
@@ -165,7 +251,7 @@ do
                 local a,b=points[i-1],points[i]
                 local delta=b-a
                 local distance=delta.magnitude
-                if distance>0.0001 then
+                if distance>0.0001 and not (breaks and breaks[i]) then
                     local dir=delta.normalized
                     local axis=math.abs(dir.y)>0.98 and U.Vector3(1,0,0) or U.Vector3(0,1,0)
                     local side=U.Vector3.Cross(dir,axis).normalized*(width/2)
@@ -188,11 +274,106 @@ do
             end
             upload()
         end
+        -- Shared outline for the moving foot cylinder and arrival zones.
+        local function outline(pos,r,low,high,footRing)
+            local V=U.Vector3
+            local wire,breaks={},{}
+            local function circle(point)
+                breaks[#wire+1]=true
+                for i=0,48 do
+                    local a=i*math.pi/24
+                    wire[#wire+1]=pos+point(r*math.cos(a),r*math.sin(a))
+                end
+            end
+            circle(function(x,z) return V(x,low,z) end)
+            if high>low then
+                circle(function(x,z) return V(x,high,z) end)
+                if footRing then circle(function(x,z) return V(x,0,z) end) end
+                for i=0,3 do
+                    local a=i*math.pi/2
+                    local p=pos+V(r*math.cos(a),low,r*math.sin(a))
+                    breaks[#wire+1]=true
+                    wire[#wire+1]=p
+                    wire[#wire+1]=p+V(0,high-low,0)
+                end
+            else
+                circle(function(x,y) return V(x,y,0) end)
+                circle(function(z,y) return V(0,y,z) end)
+            end
+            return wire,breaks
+        end
+        local function corridor(points)
+            local s,V=scene,U.Vector3
+            local leg,r=s.leg,FlightLane.radius+.000001
+            for i=2,#points do
+                local a,b=points[i-1],points[i]
+                local d=b-a
+                if d.sqrMagnitude>1e-8 then
+                    if not leg.edges then
+                        leg.edges={}
+                        leg.box={x0=a.x-r,y0=a.y+FlightLane.low,z0=a.z-r,x1=a.x+r,y1=a.y+FlightLane.high,z1=a.z+r}
+                    end
+                    local box=leg.box
+                    box.x0,box.x1=math.min(box.x0,a.x-r,b.x-r),math.max(box.x1,a.x+r,b.x+r)
+                    box.y0,box.y1=math.min(box.y0,math.min(a.y,b.y)+FlightLane.low),math.max(box.y1,math.max(a.y,b.y)+FlightLane.high)
+                    box.z0,box.z1=math.min(box.z0,a.z-r,b.z-r),math.max(box.z1,a.z+r,b.z+r)
+                    local flat=d.x*d.x+d.z*d.z
+                    leg.edges[#leg.edges+1]={x=a.x,y=a.y,z=a.z,dx=d.x,dy=d.y,dz=d.z,
+                        inv=flat>0 and 1/flat or 0}
+                end
+            end
+            if s.indicators then return end
+            -- Express the route relative to the feet, reversing the
+            -- foot-minus-route limits. Cache both tints once per scene.
+            local wire,breaks=outline(V(0,0,0),FlightLane.radius,-FlightLane.high,-FlightLane.low,true)
+            s.indicators={}
+            line(wire,U.Color(.17,1,.36,.82),.021,false,s.indicators,breaks)
+            line(wire,U.Color(1,.21,.19,.82),.021,false,s.indicators,breaks)
+        end
+        -- All idle markers of the same shape share two local-space meshes.
+        -- The owning leg releases these meshes on edits and scene changes.
+        local function landing(row)
+            local kind,x,y,z,r,h=row:match('^Z ([SC]) (%S+) (%S+) (%S+) (%S+) (%S+)$')
+            x,y,z,r,h=tonumber(x),tonumber(y),tonumber(z),tonumber(r),tonumber(h)
+            if not (x and y and z and r and r>0 and r<=12 and h and
+                    (kind=='S' and h==0 or kind=='C' and h>0 and h<=12)) then return end
+            local leg,V=scene.leg,U.Vector3
+            local preview=leg==scene.legs.nearby
+            if leg.zone or (not preview and leg~=scene.legs.fixed) then return end
+            local pos=V(x,y,z)
+            local shape=kind..':'..r..':'..h
+            local zone={pos=pos,radius=r,height=h}
+            if preview then
+                leg.nearby=leg.nearby or {}
+                leg.shapes=leg.shapes or {}
+                leg.nearby[#leg.nearby+1]=zone
+                zone.matrix=U.Matrix4x4.Translate(pos)
+                local cached=leg.shapes[shape]
+                if cached then
+                    zone.inside,zone.outside=cached.inside,cached.outside
+                    return
+                end
+                leg.shapes[shape]=zone
+            else leg.zone=zone end
+            local wire,breaks=outline(preview and V(0,0,0) or pos,r,0,h)
+            local function tint(color)
+                line(wire,color,.038,false,leg.meshes,breaks)
+                return leg.meshes[#leg.meshes]
+            end
+            zone.outside=tint(U.Color(1,.72,.16,.75))
+            zone.inside=tint(U.Color(.17,1,.36,.9))
+        end
         local function marker(id,kind,pos,name)
             local s=scene
-            local color=assert(s.colors[kind])
+            local color=s.colors.O
+            if kind=='H' then
+                if name:match('^普通蛋') then color=U.Color(1,1,1,1)
+                elseif name:match('^元素蛋') then color=U.Color(.72,.42,1,1)
+                elseif name:match('^稀有普通蛋') then color=U.Color(.2,.55,1,1)
+                elseif name:match('^特殊蛋') then color=U.Color(1,.2,.2,1) end
+            end
             local top=U.Vector3(pos.x,pos.y+0.85,pos.z)
-            line({pos,top},color,0.38)
+            if kind=='K' then line({pos,top},color,0.38) end
             local obj=U.GameObject('RouteLabel')
             local label=obj:AddComponent(typeof(U.UI.Text))
             label.transform:SetParent(s.hud.transform,false)
@@ -209,11 +390,11 @@ do
             rect.anchorMin=U.Vector2(0,0)
             rect.anchorMax=U.Vector2(0,0)
             rect.sizeDelta=U.Vector2(math.max(210,#name*7+84),26)
-            local m={go=obj,text=label,pos=top,name=name,color=color,rect=rect,show=false}
+            local m={go=obj,text=label,pos=top,name=name,color=color,rect=rect,show=false,kibo=kind=='K'}
             obj:SetActive(false)
             s.byId[id]=m
             table.insert(s.leg.ids,id)
-            local selected=id==(s.aliases[s.target] or s.target)
+            local selected=m.kibo and id==s.station
             if selected then s.active=m end
             caption(m,selected)
         end
@@ -231,9 +412,10 @@ do
             s.solid.renderQueue=3990
             s.solid.color=U.Color(1,1,1,1)
             s.colors={B=U.Color(0.16,0.57,1,1),R=U.Color(1,0.23,0.2,1),O=U.Color(1,0.69,0.10,1)}
-            s.colors.P=U.Color(1,152/255,241/255,1)
+            s.colors.P=U.Color(174/255,96/255,1,1)
             s.colors.D=U.Color(0.68,0.75,0.82,1)
             s.green=U.Color(0.2,1,0.35,1)
+            s.colors.G=s.green
             s.yellow,s.aqua=U.Color(1,228/255,131/255,1),U.Color(134/255,1,241/255,1)
             s.font=U.Font.CreateDynamicFontFromOSFont('Microsoft YaHei',14)
             assert(alive(s.font),'Microsoft YaHei font unavailable')
@@ -260,26 +442,38 @@ do
         local function buildLeg(data)
             local s=scene
             local points,dashed,mixed,unknown={},false,false,false
+            local flightColor
+            local mixedLeg=false
             local function flush()
-                line(points,unknown and s.colors.D or mixed and s.colors.P or dashed and s.aqua or s.yellow,0.24,dashed)
+                local color=flightColor or (unknown and s.colors.D or mixed and s.colors.P or dashed and s.aqua or s.yellow)
+                if flightColor==s.colors.B and #points>=2 then corridor(points) end
+                if mixedLeg or mixed then
+                    line(points,s.colors.P,.105,true)
+                else
+                    line(points,color,flightColor==s.green and .19 or flightColor and .105 or .24,dashed)
+                end
                 points={}
             end
             for row in data:gmatch('[^\r\n]+') do
                 local op=row:sub(1,1)
-                if op=='L' then
+                if row=='Q mixed' then mixedLeg=true
+                elseif op=='L' then
                     flush()
                     unknown=row=='L 4'
-                    dashed=unknown or row=='L 1' or row=='L 3'
+                    flightColor=({['L 5']=s.colors.B,['L 6']=s.green,['L 7']=s.colors.R,['L 8']=s.green})[row]
+                    dashed=unknown or row=='L 1' or row=='L 3' or row=='L 5' or row=='L 7' or row=='L 8'
                     mixed=row=='L 2' or row=='L 3'
                 elseif op=='P' then
                     local x,y,z=row:match('^P (%S+) (%S+) (%S+)$')
                     points[#points+1]=U.Vector3(tonumber(x),tonumber(y),tonumber(z))
+                elseif op=='Z' then
+                    flush()
+                    landing(row)
                 elseif op=='M' then
                     flush()
-                    local id,kind,x,y,z,name=row:match('^M (%S+) ([BRODP]) (%S+) (%S+) (%S+) (.+)$')
-                    marker(id,kind,U.Vector3(tonumber(x),tonumber(y),tonumber(z)),name)
-                    s.batch=s.batch+1
-                    if s.batch%12==0 then coroutine.yield() end
+                    -- Only Kibo and chest endpoints have captions.
+                    local id,kind,x,y,z,name=row:match('^M (%S+:end) ([KH]) (%S+) (%S+) (%S+) (.+)$')
+                    if id then marker(id,kind,U.Vector3(tonumber(x),tonumber(y),tonumber(z)),name) end
                 end
             end
             flush()
@@ -289,18 +483,7 @@ do
         local function refresh(rows)
             local s=scene
             local wanted,order={},{}
-            -- Retain every navigation ID, but draw a shared bend only once.
-            -- Deduplicate before comparing legs so deleting the owner moves
-            -- the marker to the next surviving leg on a partial refresh.
-            local markers={}
-            s.aliases={}
-            local data=('\n'..rows..'\nG '):gsub('\nM (%S+) O (%S+ %S+ %S+) 顶点%f[\n]',function(id,pos)
-                if markers[pos] then
-                    s.aliases[id]=markers[pos]
-                    return ''
-                end
-                markers[pos]=id
-            end)
+            local data='\n'..rows..'\nG '
             target(s.target)
             local cursor=1
             while true do
@@ -332,10 +515,12 @@ do
                     buildLeg(leg.data)
                     leg.complete=true
                     s.leg=nil
+                    s.batch=s.batch+1
+                    if s.batch%8==0 then coroutine.yield() end
                 end
             end
         end
-        local function tick(w,state,now)
+        local function tick(w,state,now,liveRows)
             if state~='play' then clear(); return end
             if now>=v.nextCheck then
                 v.nextCheck=now+(scene and 0.08 or 0.2)
@@ -346,15 +531,28 @@ do
                     v.error=nil
                     return
                 end
-                local rev,id,stamp=file.ReadAllText(path):match('^(%d+) (%S+) (%d+)$')
+                if liveRows==false then clear(); return end
+                local header=liveRows and v.liveHeader
+                if not header then
+                    local ok,data=pcall(function() return file.ReadAllText(path) end)
+                    if not ok then return end
+                    header=data
+                end
+                local rev,id,stamp=header:match('^(%d+) (%S+) (%d+)$')
                 if not stamp then clear(); return end
                 if stamp~=v.stamp then v.stamp=stamp; v.seen=now end
                 if now-v.seen>5 then clear(); return end
+                if liveRows then rev=liveRows end
                 if not scene or scene.rev~=rev or scene.world~=w or not alive(scene.hud) then
                     if rev==v.other and w==v.otherWorld then clear(); return end
-                    local data=file.ReadAllText(folder..'preview.route')
-                    local version,map,rows=data:match('^(%d+)\n(%d+)\n(.*)$')
-                    if version~=rev then return end
+                    local map,rows=w,liveRows
+                    if not rows then
+                        local ok,data=pcall(function() return file.ReadAllText(folder..'preview.route') end)
+                        if not ok then return end
+                        local version
+                        version,map,rows=data:match('^(%d+)\n(%d+)\n(.*)$')
+                        if version~=rev then return end
+                    end
                     v.error=nil
                     if tonumber(map)~=w then
                         clear()
@@ -364,7 +562,7 @@ do
                     v.other=nil
                     if not scene or scene.world~=w or not alive(scene.hud) then
                         clear()
-                        scene={world=w,legs={},byId={},aliases={}}
+                        scene={world=w,legs={},byId={}}
                         setup()
                     end
                     scene.rev=rev
@@ -380,16 +578,18 @@ do
                 if coroutine.status(scene.builder)=='dead' then scene.builder=nil end
             end
         end
-        function v.update(w,state,now)
-            local ok,err=pcall(tick,w,state,now)
+        function v.update(w,state,now,liveRows)
+            local ok,err=pcall(tick,w,state,now,liveRows)
             if not ok then fail(err) end
             return v.error
         end
         return v
     end
     local v=rawget(_G,key)
-    if v and (v.folder~=folder or v.version~=6) then v.dispose(); v=nil end
+    if v and (v.folder~=folder or v.version~=25) then v.dispose(); v=nil end
     if not v then v=create(); rawset(_G,key,v) end
-    local err=v.update(world,mode,U.Time.realtimeSinceStartup)
+    local liveRows
+    -- DYNAMIC_PREVIEW
+    local err=v.update(world,mode,U.Time.realtimeSinceStartup,liveRows)
     if err then emit('PREVIEWERR',err) end
 end

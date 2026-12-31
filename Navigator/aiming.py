@@ -1,6 +1,7 @@
 """Camera steering from the live Lua monster scan and camera forward vector."""
 
 import math
+import time
 from dataclasses import dataclass
 
 import background
@@ -38,17 +39,93 @@ def lock_in_reach(frame):
     )
 
 
+class MimicTargets:
+    """Track all live entities of one opened chest, independent of camera lock."""
+
+    def __init__(self, box):
+        self.world, self.owner = box.world, box.id
+        self.known = set()
+        self.task = None
+        self.participants = {}
+        self.live = set()
+        self.last_scan = None
+        self.empty_scans = 0
+        self.spawn_until = time.monotonic() + 1.5
+        self.cleared = False
+
+    def observe(self, frame):
+        if (frame.world != self.world or frame.mode != "play" or not frame.scanned
+                or frame.seq == self.last_scan or frame.in_battle is not True):
+            return
+        self.last_scan = frame.seq
+        owned = {entity for entity, owner in frame.foes.items()
+                 if entity > 0 and owner[0] == self.owner}
+        self.known.update(owned)
+        # The first spawn can have no group. Only accept a hostile ungrouped
+        # entity without a pet form before any identified mimic was seen.
+        if not self.known:
+            self.known.update(e for e in frame.attackers if e not in frame.foes
+                              and e in frame.monsters and frame.monsters[e].pet == 0)
+        self.live = {e for e in self.known if e in frame.monsters
+                     and (e in owned or e not in frame.foes)
+                     and frame.target_hp != (e, 0) and frame.enemy_hp.get(e) != 0}
+        # A scheduled stop may have joined this fight. Remember its verified
+        # slot between casts, but never infer participation from a lock.
+        if self.task:
+            for e in frame.attackers:
+                mob = frame.monsters.get(e)
+                if mob and e in frame.foes and self.task(frame, e, mob):
+                    self.participants[e] = frame.foes[e]
+            self.live.update(e for e, slot in self.participants.items()
+                             if frame.foes.get(e) == slot and e in frame.monsters
+                             and frame.target_hp != (e, 0) and frame.enemy_hp.get(e) != 0)
+        # Missing one actor scan or losing the lock is not a kill. Check the
+        # entire owner group before using an explicit death as a fast exit.
+        self.empty_scans = 0 if self.live else self.empty_scans + 1
+        dead = self.known and all(frame.enemy_hp.get(e) == 0 or frame.target_hp == (e, 0)
+                                  for e in self.known.union(self.participants))
+        self.cleared = not self.live and bool(dead or (self.empty_scans >= 2 and
+                             (self.known or time.monotonic() >= self.spawn_until)))
+
+    def choose(self, frame):
+        self.observe(frame)
+        return active_attacker(frame, task=lambda f, entity, mob: entity in self.live)
+
+
 def active_attacker(frame, spot=None, *, chest=False, exclude=(), task=None):
     """Keep an eligible lock in reach. Pick the nearest combatant on reacquisition."""
     if not frame.scanned or not frame.in_battle:
         return None
+    # The spawned mimic can have no attacker flag between attacks. Its
+    # live FOE owner is the dynamic chest ID, not a generic species ID.
+    if (chest and spot and spot.kind == "ChestEnemies" and spot.world == frame.world
+            and spot.line > 0 and task is None):
+        matches = []
+        for entity, (obj, group, slot) in frame.foes.items():
+            if (obj != spot.line or entity <= 0 or entity in exclude
+                    or frame.target_hp == (entity, 0) or frame.enemy_hp.get(entity) == 0):
+                continue
+            mob = frame.monsters.get(entity)
+            if not mob or abs(mob.y-frame.y) > AIRBORNE_HEIGHT:
+                continue
+            distance = math.hypot(mob.x-frame.x,mob.z-frame.z)
+            if distance <= 35:
+                matches.append((entity != frame.locked, distance, entity))
+        if matches:
+            entity = min(matches)[-1]
+            mob = frame.monsters[entity]
+            obj, group, slot = frame.foes[entity]
+            return entity, EngagedEnemy(
+                frame.world, mob.pet, "宝箱怪", "w", 0, mob.x, mob.y, mob.z,
+                object_id=obj, group_id=group, slot=slot, capacity=slot+1, entity=entity,
+            )
     choices = []
     keep = frame.locked if lock_in_reach(frame) else 0
     distant_lock = None
     members = {(p.object_id, p.group_id, p.slot): p for p in spot.sites} if spot else {}
     for entity, mob in frame.monsters.items():
         owner = frame.foes.get(entity)
-        if entity in exclude or not mob or entity <= 0 or frame.target_hp == (entity, 0):
+        if entity in exclude or not mob or entity <= 0 or frame.target_hp == (entity, 0) or frame.enemy_hp.get(entity) == 0:
             continue
         engaged = entity in frame.attackers
         if task is not None:

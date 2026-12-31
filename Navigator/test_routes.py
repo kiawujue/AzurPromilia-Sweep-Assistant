@@ -66,7 +66,8 @@ class RouteTests(unittest.TestCase):
             self.assertTrue(all(s.members for s in ui.chart.spots))
             area = ui.spot
             self.assertIn("火灵偶", ui.composition.text())
-            self.assertTrue(ui.system.isChecked())
+            self.assertFalse(hasattr(ui, "system"))
+            self.assertFalse(ui.chart.editing)
             self.assertIn(area, ui.chart.route)
             ui.close()
             q.processEvents()
@@ -84,7 +85,7 @@ class RouteTests(unittest.TestCase):
         with patch.object(t, "replay", return_value=end), patch.object(t, "approach") as move:
             t.run(routes.Route(1000004, []))
             move.assert_not_called()
-            self.assertIn("用户路径终点", log.call_args.args[0])
+            self.assertIn(f"{self.s.title}路径终点", log.call_args.args[0])
 
     def test_record_new_mount_status(self):
         from path_library import Capture
@@ -133,4 +134,6 @@ class RouteTests(unittest.TestCase):
                 [c.args[0] for c in keys.call_args_list if c.args], [{ord("W")}, {ord("W")}]
             )
 
-        self.assertEqual([c.args[0] for c in d.turn.call_args_list], [600, -600])
+        # Camera feedback uses 0.10 degrees per unit and 96% of the
+        # measured angle on a large turn.
+        self.assertEqual([c.args[0] for c in d.turn.call_args_list], [864, -864])

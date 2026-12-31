@@ -10,7 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from model import BASE, BOSSES, FORMS, MAPS
+from model import BASE, BOSS_MAP_PINS, FORMS, MAPS
 
 PAGE = "https://azurpromiliawiki.net/en/map/"
 SOURCE = "https://azurpromiliawiki.net/data/map.json"
@@ -24,7 +24,7 @@ def collect(data):
         for row in json.loads((BASE / "groups.json").read_text("utf8"))
         if row[0] in MAPS and row[3] == 99013
     ]
-    pins = {(b.world, b.wiki): b for b in BOSSES.values()}
+    pins = {(b.world, b.wiki): b for b in BOSS_MAP_PINS.values()}
     result = {}
     for world, (image, cx, cz, size) in MAPS.items():
         region = Path(image).stem

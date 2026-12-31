@@ -331,6 +331,39 @@ class IdleTests(TestCase):
         with self.assertRaises(RuntimeError):
             visit.click(frame(idle.MENU), (1, 2))
 
+    def test_home_page_timeout_returns_to_route_without_resubmitting(self):
+        driver = Mock(deadline=100,auto_resume=True)
+        check = idle.HomeCheck(driver,Mock())
+        check.visit = Mock()
+        pages = [None, "pageProduct", "pageProduct", "pageProduct", "pageProduct",
+                 "PageHomeBuildingManager", "PageHomeBuildingManager", idle.CENTER,
+                 idle.CENTER, idle.MENU, idle.MENU]
+        frames = [frame(page) for page in pages]
+        for seq,f in enumerate(frames,30):
+            f.seq = seq
+        with (patch.object(idle,"HomeLabels"),patch.object(idle,"read",side_effect=[frame(idle.WORLD),*frames]),
+              patch("home_production.produce",side_effect=idle.HomePageTimeout("页面未知")) as produce):
+            self.assertIs(check.execute(None,idle=False), driver.resume_menu.return_value)
+        driver.resume_menu.assert_called_once_with(frames[-1])
+        self.assertEqual([c.args for c in driver.key.call_args_list],[(win32con.VK_ESCAPE,)]*4)
+        driver.click.assert_not_called()
+        produce.assert_called_once()
+        self.assertTrue(driver.auto_resume)
+        self.assertGreater(check.retry_after,0)
+
+    def test_missing_home_labels_reconnect_once_and_use_two_fresh_frames(self):
+        driver = Mock()
+        visit = idle.Visit(driver,Mock(),Mock())
+        clock = iter(i/10 for i in range(80))
+        restart = visit.restart_labels = Mock()
+        visit.labels_now = Mock(side_effect=[None]*10+[("1",idle.CENTER,[]),("2",idle.CENTER,[])])
+        with (patch.object(idle,"read",return_value=frame(idle.CENTER)),
+              patch.object(idle.time,"monotonic",side_effect=clock)):
+            self.assertEqual(visit.observe(lambda t,r: t==idle.CENTER)[0].top_page,idle.CENTER)
+        restart.assert_called_once()
+        driver.key.assert_not_called()
+        driver.click.assert_not_called()
+
     def test_escape_does_not_send_cleanup_keys(self):
         driver = Mock()
         driver.wait.return_value = frame(idle.MENU)

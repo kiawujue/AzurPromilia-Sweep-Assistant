@@ -49,7 +49,8 @@ class MapSweep(TestCase):
             tracker.Driver.run_sweep(
                 d, [first.line, last.line], 500001, [first.line, [1, 2], last.line], 123
             )
-            self.assertEqual(events, [first.line, "bend", last.line, "off"])
+            m.approach.assert_not_called()
+            self.assertEqual(events, [first.line, last.line, "off"])
             self.assertTrue(all(call.kwargs["transit"] for call in mover.call_args_list))
             fight.assert_called_once()
             d.transfer.assert_called_once_with(first, self.f, 123)
@@ -70,7 +71,7 @@ class MapSweep(TestCase):
             mover.assert_not_called()
             fight.assert_not_called()
 
-    def test_replay_by_id(self):
+    def test_legacy_id_readable_but_worker_uses_generated_path(self):
         from dataclasses import asdict
 
         from path_library import Library
@@ -105,12 +106,14 @@ class MapSweep(TestCase):
             self.f.mount = 2
             driver.wait.return_value = self.f
             tracker.Driver.run_sweep(
-                driver, lines, 500001, lines, node.id, [node.id, node.id], recorded=key,
+                driver, lines, 500001, lines, node.id, [node.id, node.id], system=True,
                 test_path=True,
             )
             self.assertEqual(travel.return_value.run.call_count, 2)
             travel.return_value.dismount.assert_not_called()
-            self.assertEqual(travel.return_value.run.call_args.args[0].points[-1].x, last.x)
+            self.assertEqual(driver.spot.line, last.line)
+            if travel.return_value.run.call_args.args:
+                self.assertAlmostEqual(travel.return_value.run.call_args.args[0].points[-1].x, last.x, places=2)
             filtered, tracks, origins = sweep.load_user(lib.file, [first, last], {first.line}, record_id=key)
             self.assertEqual(filtered, [last.line])
             self.assertEqual(list(tracks), [last.line])
@@ -129,7 +132,7 @@ class MapSweep(TestCase):
             with self.assertRaises(ValueError):
                 sweep.resolve(path, self.spots)
 
-    def test_legacy_paths_and_recording_without_drawing_tool(self):
+    def test_catalogue_selection_preserves_automatic_path_without_editor(self):
         q = QApplication.instance() or QApplication([])
         with (
             TemporaryDirectory() as folder,
@@ -143,82 +146,12 @@ class MapSweep(TestCase):
             self.assertFalse(any(b.text() == "绘制路径" for b in u.findChildren(app.QPushButton)))
             u.chart.picked.emit(2)
             self.assertEqual(u.places.currentRow(), 2)
-            self.assertIsNone(u.draft)
-            self.assertEqual(u.path, old)
-            chosen = [u.chart.spots[2].line, [2, 3], u.chart.spots[1].line]
-            u.library.save(
-                "路线 1", {"path": chosen, "stations": sweep.coordinates(chosen, u.chart.spots)}
-            )
-            u.load_user_path(select=True)
-            self.assertEqual(u.path, chosen)
-            self.assertTrue(u.use.isChecked())
-            u.system.click()
-            self.assertEqual(u.path, old)
+            self.assertFalse(any(hasattr(u,k) for k in ("draft","library","record","pen","save_record")))
+            self.assertEqual(u.path,old)
             u.filter()
-            self.assertEqual(u.path, chosen)
-            self.assertEqual(u.places.item(0, 4).text(), "用户路径")
-            saved = u.path_file.read_bytes()
-            first = u.chart.spots[0]
-            u.ignore_boxes[0].click()
-            self.assertTrue(u.use.isChecked())
-            self.assertEqual(u.path, [chosen[-1]])
-            self.assertEqual(u.places.item(u.chart.spots.index(first), 4).text(), "用户忽略")
-            self.assertEqual(u.path_file.read_bytes(), saved)
-            u.ignore_boxes[u.chart.spots.index(first)].click()
-            self.assertTrue(u.use.isEnabled())
-            u.use.click()
-            self.assertEqual(u.path, chosen)
-            second = next(s for s in u.chart.spots if s.line not in chosen and s.y is not None)
-            with self.assertRaisesRegex(ValueError, "已存在"):
-                u.library.save("路线 1", [second.line])
-            u.library.save("等级 6", [second.line])
-            u.load_user_path(select=True)
-            u.preview()
-            self.assertEqual(u.picker.count(), 2)
-            self.assertEqual(u.path, [second.line])
-            u.ignore_boxes[u.chart.spots.index(first)].click()
-            self.assertTrue(u.use.isEnabled())
-            u.switch_record(0)
-            self.assertTrue(u.use.isEnabled())
-            self.assertEqual(u.path, [chosen[-1]])
-            u.switch_record(1)
-            self.assertTrue(u.use.isChecked())
-            with patch("app.QInputDialog.getText", return_value=("高等级", True)):
-                u.rename_path()
-            u.filter()
-            self.assertEqual(u.picker.currentText(), "高等级")
-            self.assertEqual(u.path, [second.line])
-            node = model.nearest(second, u.pools[u.world])
-            f = self.f
-            f.x, f.y, f.z = node.x, node.y, node.z
-            f.mount = 2
-            u.record_button.click()
-            self.assertIsNotNone(u.capture)
-            self.assertFalse(u.save_record.isEnabled())
-            for i in range(1, 501):
-                f.x, f.y, f.z = [
-                    a + (b - a) * i / 500
-                    for a, b in zip((node.x, node.y, node.z), (second.x, second.y, second.z))
-                ]
-                f.motion_ms = 100 * i
-                u.capture.observe(f)
-            u.mark_station()
-            self.assertEqual(u.draft, [second.line])
-            self.assertTrue(u.save_record.isEnabled())
-            u.undo()
-            self.assertFalse(u.save_record.isEnabled())
-            u.mark_station()
-            u.route_name.clear()
-            self.assertFalse(u.save_record.isEnabled())
-            u.route_name.setText("实地录制")
-            self.assertTrue(u.save_record.isEnabled())
-            u.save_path()
-            self.assertFalse(u.save_record.isEnabled())
-            self.assertEqual(u.picker.count(), 3)
-            self.assertEqual(u.transfers, [node.id])
-            self.assertTrue(u.chart.tracks[second.line].points)
-            u.filter()
-            self.assertEqual(u.picker.currentText(), "实地录制")
+            self.assertEqual(u.path,old)
+            self.assertFalse(u.chart.editing)
+            self.assertFalse((Path(folder)/"map.json").exists())
             u.chart.resize(600, 600)
             u.chart.grab()
             center, index = u.chart.numbers[0]
