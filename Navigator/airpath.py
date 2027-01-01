@@ -715,7 +715,7 @@ class Passage:
         if not frame.foot_sweep or frame.mode != "play" or not 2 <= len(self.points) <= (128 if kind=="ROUTES" else 98):
             raise QueryError("query")
         if kind not in ("SWEEP", "CROSS", "FINISH", "STRIDE", "MEND", "OPTIONS", "AHEAD", "GLIDE", "BOARD",
-                        "LAND", "HYBRID", "EXIT", "WALKTO", "SHORTCUT", "PREFIX", "NOSE", "PADS", "REJOIN", "ROUTES"):
+                        "LAND", "HYBRID", "EXIT", "PICKUP", "WALKTO", "SHORTCUT", "PREFIX", "NOSE", "PADS", "REJOIN", "ROUTES"):
             raise QueryError("request")
         if kind == "ROUTES":
             if len(self.points) % 2:
@@ -729,6 +729,13 @@ class Passage:
                 not 3.25 <= p.flat(self.points[0]) <= 9.75 or abs(p.y-self.points[0].y) > .01
                 for p in self.points[1:-1])):
             raise QueryError("request")
+        if kind == "PICKUP":
+            if (not frame.surface_nav or frame.mount != 0 or not frame.grounded or frame.swimming
+                    or not 3 <= len(self.points) <= 18
+                    or self.points[0].distance(self.points[-1]) > 4
+                    or any(not 2.15 <= p.flat(self.points[-1]) <= 3.05 for p in self.points[1:-1])):
+                raise QueryError("request")
+            return
         if kind in ("GLIDE","WALKTO") and (not frame.surface_nav or
                 len(self.points) not in ((2,3) if kind=="WALKTO" else (2,))):
             raise QueryError("request")
@@ -754,7 +761,7 @@ class Passage:
         coords += "".join(f" {z.x:.3f} {z.z:.3f} {z.top:.3f} {z.radius:.3f}" for z in self.zones
                           if pts[0].flat(z) <= (225 if self.kind == "SHORTCUT" else 150)+z.radius)
         route_preview.write(SWEEP, f"{self.token} {self.world} {self.kind} {coords}")
-        self.deadline = time.monotonic() + (4 if self.kind in ("SHORTCUT","SWEEP","PREFIX","ROUTES") else 10)
+        self.deadline = time.monotonic() + (4 if self.kind in ("SHORTCUT","SWEEP","PREFIX","ROUTES","PICKUP") else 10)
 
     def close(self):
         with suppress(OSError):
@@ -796,7 +803,7 @@ class Passage:
                 else:
                     result.append(turns)
             return result
-        if self.kind in ("GLIDE", "BOARD", "WALKTO"):
+        if self.kind in ("GLIDE", "BOARD", "WALKTO", "PICKUP"):
             head, *rows = data.split("|")
             fields = head.split()
             if (len(fields) != 3 or fields[0] != "GLIDE" or fields[1] not in ("UNITY", "WORLD", "DIRECT")
@@ -808,12 +815,20 @@ class Passage:
                 raise QueryError("query") from exc
             a = self.points[0]
             b = min(self.points[1:], key=pts[-1].flat) if self.kind=="BOARD" else self.points[-1]
+            if self.kind == "PICKUP":
+                if (len(pts) != 3 or frame.mount != 0 or a.distance(frame) > .35
+                        or min(p.flat(pts[1]) for p in self.points[1:-1]) > .01
+                        or any(abs(p.y-b.y) > .651 for p in pts[1:])
+                        or not 1.1 <= pts[-1].flat(b) <= 1.71
+                        or pts[1].flat(pts[-1]) + pts[-1].flat(b) > pts[1].flat(b) + .01
+                        or pts[1].distance(a) > 4.51):
+                    raise QueryError("changed")
             if self.kind == "WALKTO" and len(self.points)==3 and (
                     len(pts)!=3 or pts[1].flat(self.points[1])>.01 or abs(pts[1].y-a.y)>.9):
                 raise QueryError("changed")
             limit = 11.01 if self.kind == "BOARD" else 160 if frame.mounted else 42.01
             if (any(not all(abs(t) <= 10000 for t in (p.x, p.y, p.z)) for p in pts)
-                    or pts[0].distance(a) > .01 or pts[-1].flat(b) > (2.901 if self.kind=="WALKTO" else .01)
+                    or pts[0].distance(a) > .01 or pts[-1].flat(b) > (2.901 if self.kind in ("WALKTO","PICKUP") else .01)
                     or abs(pts[-1].y-b.y) > (.01 if frame.mounted else 1.21)
                     or any(p.flat(a) > 115 for p in pts)
                     or sum(p.distance(q) for p, q in pairwise(pts)) > limit

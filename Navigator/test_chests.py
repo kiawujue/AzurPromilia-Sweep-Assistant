@@ -1690,6 +1690,21 @@ class ChestTests(TestCase):
                 self.assertEqual(self.collector.collect.call_count, int(success))
                 self.assertEqual(self.daily.read(), {(101, box.id):box} if success else {})
 
+    def test_mimic_pickup_timeout_replays_from_node_only_once(self):
+        self.box = replace(self.box, kind="ChestEnemies")
+        self.frame = replace(self.frame, z=self.box.z, y=101.1)
+        self.sample = replace(self.sample, active={5:self.box}, ready=0)
+        driver = Mock(mixed=None)
+        self.local_route(driver)
+        driver.prepare_segment_retry.return_value = self.frame
+        self.collector.snapshot = Mock(return_value=(self.frame, self.sample))
+        self.collector.collect = Mock(side_effect=chests.PickupStalled("交互超时"))
+        with patch("chests.ChestTravel"):
+            self.assertEqual(self.collector.run(driver, 101, {5:self.box}), 0)
+        self.assertEqual(driver.transfer.call_count, 1)
+        self.assertEqual(self.collector.collect.call_count, 2)
+        self.assertFalse(self.daily.read())
+
     def test_chest_recovers_while_locked_and_never_marks_a_blocked_pickup(self):
         driver = Mock()
         self.local_route(driver)

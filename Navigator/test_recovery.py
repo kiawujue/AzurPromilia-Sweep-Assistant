@@ -136,13 +136,60 @@ class RecoveryTests(TestCase):
               patch.object(tracker.win32process, "GetWindowThreadProcessId", return_value=(1,34)),
               patch.object(tracker.background, "enabled", False),
               patch.object(tracker, "log"), patch.object(tracker, "wall_time") as wall):
-            wall.monotonic.side_effect = [1, 101]
+            wall.monotonic.side_effect = [1] * (1 + len(frames)) + [101]
             ctx = copy_context()
             result = ctx.run(d.check_network, lost)
             self.assertEqual(ctx.run(recovery.clock._excluded.get), 100)
         self.assertEqual(result.seq, 13)
         self.assertEqual(read.call_count, len(frames))
         self.assertFalse(d.waiting_network)
+        d.release_inputs.assert_called_once()
+
+    def test_network_wait_has_independent_wall_limit(self):
+        d = self.driver()
+        with (patch.object(tracker, "log"), patch.object(tracker, "wall_time") as wall,
+              self.assertRaises(recovery.NoProgress)):
+            wall.monotonic.side_effect = [1, 1 + recovery.NETWORK_LIMIT]
+            d.check_network(replace(opened(), network_wait=True, network_tip=True))
+        d.release_inputs.assert_called_once()
+        self.assertTrue(d.waiting_network)
+
+    def test_repeated_pages_and_fresh_frames_cannot_extend_idle_wait(self):
+        w = recovery.ProgressWatch()
+        f = replace(opened(), mode="play", top_page="pageMainCity")
+        w.check(lambda: f, 1)
+        w.check(opened, 2)
+        w.check(lambda: replace(f, seq=33), 90)
+        with self.assertRaises(recovery.NoProgress):
+            w.check(opened, 2 + recovery.NO_PROGRESS_LIMIT)
+
+    def test_movement_combat_and_confirmations_extend_progress(self):
+        w = recovery.ProgressWatch()
+        f = replace(opened(), mode="play", top_page="pageMainCity", in_battle=True,
+                    target_hp=(9, 100))
+        w.check(lambda: f, 1)
+        w.check(lambda: replace(f, x=f.x + 5), 101)
+        w.check(lambda: replace(f, target_hp=(9, 45)), 201)
+        self.assertEqual(w.since, 201)
+        w.check(lambda: f, 301)
+        self.assertEqual(w.since, 201)
+        with patch.object(recovery.clock, "monotonic", return_value=302):
+            w.mark()
+        w.check(lambda: None, 400)
+        with self.assertRaises(recovery.NoProgress):
+            w.check(lambda: None, 422)
+
+    def test_guard_releases_keys_even_when_local_actions_renew_deadlines(self):
+        d = self.driver()
+        d.check_network = Mock()
+        d.progress_watch = recovery.ProgressWatch()
+        with (patch.object(tracker, "read", return_value=opened()),
+              patch.object(tracker.time, "monotonic", side_effect=[1, 105, 122])):
+            for now in (1, 105):
+                d.deadline = now + 180
+                d.guard(False)
+            with self.assertRaises(recovery.NoProgress):
+                d.guard(False)
         d.release_inputs.assert_called_once()
 
     def test_can_stop_while_waiting(self):

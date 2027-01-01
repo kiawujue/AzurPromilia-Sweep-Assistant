@@ -7,13 +7,19 @@
 
 在《蓝色星原》的新芽山谷和弗利斯城邦，选择奇波、BOSS、宝箱或奇波蛋，预览路线后单独扫荡，也可以把四类目标排进同一个定时任务。
 
-**[下载 v1.5.2 · Windows x64](https://github.com/kiawujue/AzurPromilia-Sweep-Assistant/releases/download/v1.5.2/AzurPromilia-Sweep-Assistant-v1.5.2.exe) · [详细使用手册](Navigator/README.md) · [奇波进化与捕捉索引](Navigator/奇波进化与捕捉.md)**
+**[下载 v1.5.3 · Windows x64](https://github.com/kiawujue/AzurPromilia-Sweep-Assistant/releases/download/v1.5.3/AzurPromilia-Sweep-Assistant-v1.5.3.exe) · [详细使用手册](Navigator/README.md) · [奇波进化与捕捉索引](Navigator/奇波进化与捕捉.md)**
 
 **QQ 群 1121961344**　有什么问题，欢迎进群反馈。
 
 > **必需依赖**
 >
 > 游戏需要已加载 **AzurLua**。可[下载 AzurModToolbox v1.1.0（Windows x64）](https://github.com/kiawujue/AzurModToolbox/releases/download/v1.1.0/AzurModToolbox-v1.1.0-win-x64.zip)，按[管理器说明](https://github.com/kiawujue/AzurModToolbox#首次使用)在「设置 → 游戏与路径」中检查或安装 AzurLua，再启动游戏。管理器无需常驻。
+
+## v1.5.3 更新
+
+- **宝箱怪和奇波蛋**　站在目标上方或贴近后没有交互提示时，助手会在目标周围约 2.55 米处寻找高差不超过 0.65 米的可通行地面，步行离开再从侧面靠近。出现提示即停步，核对目标后再交互。
+- **限次重走**　最多尝试 3 次换位，步行交互等待上限为 12 秒。仍未恢复时复核目标，尝试从传送点重走一次。再次失败会保留未确认状态。奇波蛋按 F 后的结果等待也有独立时限。
+- **任务超时保护**　扫荡执行期间，连续 120 秒没有检测到新位置、页面变化、目标掉血或任务完成等进展时，助手会松键并停止当前任务。网络重连单独限时 180 秒。原有各阶段更短的超时和重试继续生效。
 
 ## v1.5.2 更新
 
@@ -42,7 +48,7 @@
 
 ## 第一次使用
 
-1. 下载 [AzurPromilia-Sweep-Assistant-v1.5.2.exe](https://github.com/kiawujue/AzurPromilia-Sweep-Assistant/releases/download/v1.5.2/AzurPromilia-Sweep-Assistant-v1.5.2.exe)，放进有写入权限的文件夹。程序已包含 Python 运行环境。升级前请退出旧版并备份同目录的 `UserData`，再把新版 EXE 放到原目录。
+1. 下载 [AzurPromilia-Sweep-Assistant-v1.5.3.exe](https://github.com/kiawujue/AzurPromilia-Sweep-Assistant/releases/download/v1.5.3/AzurPromilia-Sweep-Assistant-v1.5.3.exe)，放进有写入权限的文件夹。程序已包含 Python 运行环境。升级前请退出旧版并备份同目录的 `UserData`，再把新版 EXE 放到原目录。
 2. 确认游戏已加载 AzurLua，进入大世界并关闭游戏地图。启动助手，按系统提示允许管理员权限，点击「连接游戏」选择前台或后台模式。
 3. 如果没有自动识别游戏，选择对应窗口。若提示找不到 AzurLua，点击「选择运行目录」，指定 AzurLua、游戏或管理器所在文件夹。
 4. 在「战斗方案」确认编队、动作和召唤坐骑的方式并保存。选择扫荡页面、地图和目标，勾选「游戏内显示路径」检查路线，再点「一键扫荡」。

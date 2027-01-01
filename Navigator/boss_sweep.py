@@ -204,6 +204,7 @@ def execute(driver, types, log):
                         continue
                     visit.pending = False
                     total += 1
+                    driver.mark_progress()
                 active = visit.observe(frame)
                 if not visit.left:
                     continue
@@ -241,6 +242,7 @@ def execute(driver, types, log):
                 confirmed = confirm(driver, visit, before)
                 if confirmed:
                     total += 1
+                    driver.mark_progress()
                     log(f"{boss.name} · 已确认消耗次数 · 剩余 {visit.left} 次")
                 elif visit.pending:
                     log(f"{boss.name} 已消失，下一轮确认次数")

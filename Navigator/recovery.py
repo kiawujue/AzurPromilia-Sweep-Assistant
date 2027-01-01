@@ -1,5 +1,6 @@
 """Recovery outcomes and a per-worker clock that excludes confirmed network waits."""
 
+import math
 import time as _time
 import win32con
 from contextvars import ContextVar
@@ -45,6 +46,53 @@ def wait_data(driver, predicate, timeout, message, log, **options):
         log(f"{message} · 松键后重新读取一次")
         return driver.wait(predicate, timeout=timeout, msg=message,
                            timeout_error=DataTimeout, **options)
+
+
+NETWORK_LIMIT = 180
+NO_PROGRESS_LIMIT = 120
+
+
+class NoProgress(RuntimeError):
+    """Stop the active worker even if a nested action keeps renewing its deadline."""
+
+
+class ProgressWatch:
+    """Independent of input attempts, animation frames, camera motion and log output."""
+
+    def __init__(self):
+        self.next_check = 0
+        self.mark()
+
+    def mark(self):
+        self.since = clock.monotonic()
+        self.pages = set()
+        self.locations = set()
+        self.lowest = {}
+
+    def check(self, read, now):
+        if now < self.next_check:
+            return
+        self.next_check = now + 1
+        try:
+            frame = read()
+        except (OSError, ValueError):
+            frame = None
+        if frame is not None:
+            page = (frame.world, frame.mode, frame.top_page)
+            location = (frame.world, math.floor(frame.x/3), math.floor(frame.y/3), math.floor(frame.z/3))
+            changed = page not in self.pages or (frame.mode == "play" and location not in self.locations)
+            self.pages.add(page)
+            if frame.mode == "play":
+                self.locations.add(location)
+            if frame.in_battle and frame.target_hp:
+                actor, hp = frame.target_hp
+                if hp < self.lowest.get(actor, math.inf):
+                    self.lowest[actor] = hp
+                    changed = True
+            if changed:
+                self.since = now
+        if now-self.since >= NO_PROGRESS_LIMIT:
+            raise NoProgress(f"连续 {NO_PROGRESS_LIMIT} 秒未检测到任务进展 · {describe(frame)}")
 
 
 class PageWaitTimeout(RuntimeError):

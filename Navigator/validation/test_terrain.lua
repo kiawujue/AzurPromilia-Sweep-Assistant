@@ -466,7 +466,7 @@ do
         local pts={...}
         local src,dst=pts[1],pts[#pts]
         local job=run(100,dst.x,dst.y,dst.z,0,3.5,{base=src,drawn=pts,mountedOnly=true,
-            fromGround=false,toGround=false,sweep=mode,wadeDepth=mode=='WALKTO' and .8 or nil})
+            fromGround=false,toGround=false,sweep=mode,wadeDepth=(mode=='WALKTO' or mode=='PICKUP') and .8 or nil})
         for i=1,1000 do
             local answer=job()
             if answer~='WAIT' then return answer end
@@ -769,6 +769,20 @@ do
     assert(probe('SWEEP',l,r)=='ERR rig','estimated boxes certified a mounted line')
     player=l
     geometry={}
+    player=V(0,1.1,0)
+    local away=V(2.55,0,0)
+    local pickup=probe('PICKUP',player,away,l)
+    assert(pickup:match('^GLIDE DIRECT 3') and pickup:find('2.550000 0.000000 0.000000',1,true),pickup)
+    geometry={{1.9,0,-.3,2.2,3,.3}}
+    assert(probe('PICKUP',player,away,l)=='ERR blocked','walked into wall to reach pickup')
+    local alternate=probe('PICKUP',player,away,V(0,0,2.55),l)
+    assert(alternate:find('0.000000 0.000000 2.550000',1,true),alternate)
+    geometry={}
+    assert(probe('PICKUP',player,V(2.55,1,0),V(0,1,0))=='ERR blocked','accepted lower floor')
+    terrain=false
+    assert(probe('PICKUP',player,away,l)=='ERR blocked','stepped into unloaded terrain')
+    terrain=true
+    player=l
     local tiny=probe('WALKTO',l,V(3.08,0,0))
     assert(tiny:match('^GLIDE DIRECT 2'),tiny)
     local side=V(0,0,2.2)

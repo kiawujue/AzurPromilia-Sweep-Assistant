@@ -456,6 +456,7 @@ class Challenge:
                 before = s
                 self.enter(s, team)
                 s = self.confirmed(before, team)
+                self.driver.mark_progress()
                 actual = [s.tasks[t.species] for t in team.values()]
                 self.log(
                     "特技进度 · " + "、".join(f"{t.name} {t.progress}" for t in actual)

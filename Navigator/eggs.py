@@ -1,5 +1,6 @@
 """Dynamic Kibo eggs. The scanner and selection never use chest history."""
 import json
+from contextlib import closing
 import re
 from datetime import date
 from recovery import clock as time, wait_data
@@ -131,10 +132,11 @@ def snapshot(driver, feed):
     return frame, sample
 
 
-def finish_animation(mover, feed, egg, f):
+def finish_animation(mover, feed, egg, f, *, recovery=None):
     """Retry an ignored F only while the same live pickup remains selected."""
     driver, pickup, log = mover.d, mover.pickup, mover.log
     pressed = pickup.last_press
+    aim = Aim()
     retry_since = None
     result_seen = False
     end = time.monotonic() + 24
@@ -142,8 +144,19 @@ def finish_animation(mover, feed, egg, f):
     last_click = 0.
     settled = None
     missing = set()
-    while time.monotonic() < end:
-        f = driver.wait(after=f.seq, timeout=5, msg="捡蛋动画期间未收到角色状态")
+    class ReceiptDeadline(RuntimeError):
+        pass
+
+    s = None
+    while (remaining := end - time.monotonic()) > 0:
+        # A normal frame interval can exceed the final fraction of a second.
+        # Keep the last fresh observation for the route retry in that case.
+        try:
+            f = driver.wait(after=f.seq, timeout=min(5, remaining),
+                            timeout_error=ReceiptDeadline if remaining < .35 else RuntimeError,
+                            msg="捡蛋动画期间未收到角色状态")
+        except ReceiptDeadline:
+            break
         if f.world != egg.world:
             raise RuntimeError("拾取期间地图已变化")
         page = f.top_page
@@ -156,10 +169,23 @@ def finish_animation(mover, feed, egg, f):
             continue
         now = time.monotonic()
         confirmed |= egg.id in s.complete
+        # Reserve the final two seconds for a late receipt. A last-tick F
+        # would leave no fresh sample to tell an ignored input from success.
+        can_retry = not confirmed and not result_seen and not clicked and end - now > 2
+        if recovery:
+            # A vanished prompt can be a successful pickup animation. Wait for
+            # the receipt first and never move after seeing a result screen.
+            if (can_retry and s.ms-pressed >= 3000
+                    and s.active.get(egg.id) == egg and s.ready != egg.id and egg.id not in s.choices
+                    and chests.exploring(f) and pickup.ready_on_foot(f,s) and egg.distance(f) <= 3):
+                recovery.step(mover, f, s, aim)
+                mover.keys()
+                retry_since = None
+                continue
+            recovery.close()
         # The key-up is not a receipt. A successful pickup normally hides
         # the prompt while the character animates. Never use a timer alone.
-        if (not confirmed and not result_seen and not clicked
-                and chests.exploring(f) and pickup.ready_on_foot(f, s)
+        if (can_retry and chests.exploring(f) and pickup.ready_on_foot(f, s)
                 and s.active.get(egg.id) == egg and s.ready == egg.id):
             if retry_since is None:
                 retry_since = s.ms
@@ -167,7 +193,6 @@ def finish_animation(mover, feed, egg, f):
                 pickup.press(mover, s, f)
                 if pickup.last_press != pressed:
                     pressed = pickup.last_press
-                    end = now + 24
                     retry_since = None
         else:
             retry_since = None
@@ -210,19 +235,20 @@ def finish_animation(mover, feed, egg, f):
     if (not result_seen and not confirmed and not clicked and s and s.ms > pressed
             and s.active.get(egg.id) == egg and chests.exploring(f)
             and not f.in_battle and f.top_page == "pageMainCity"):
-        raise RetrySegment(f"{pickup.label} · 拾取未确认，保留待拾取状态")
+        raise chests.PickupStalled(f"{pickup.label} · 拾取未确认，保留待拾取状态")
     raise RuntimeError(f"{pickup.label} · 已发出 F {pickup.presses} 次，"
                        f"拾取或弹窗关闭未确认，已停止 · {f.top_page}")
 
 
 def collect(mover, feed, egg, number, f):
-    with landing_preview(egg, number):
-        result = _collect(mover, feed, egg, number, f)
+    with landing_preview(egg, number), closing(chests.FootRecovery(mover.pickup, mover.zones)) as recovery:
+        result = _collect(mover, feed, egg, number, f, recovery)
+        mover.d.mark_progress()
         remember_station(mover.d, egg.point)
         return result
 
 
-def _collect(mover, feed, egg, number, f):
+def _collect(mover, feed, egg, number, f, recovery):
     pickup = mover.pickup
     driver, log = mover.d, mover.log
     aim = Aim()
@@ -233,15 +259,23 @@ def _collect(mover, feed, egg, number, f):
             # sent F. Take ownership of the receipt before any further input.
             if pickup.last_press is not None:
                 mover.keys()
-                return finish_animation(mover, feed, egg, f)
+                recovery.close()
+                recovery.started = None
+                return finish_animation(mover, feed, egg, f, recovery=recovery)
             if f.world != egg.world or f.mode != "play" or f.top_page != "pageMainCity":
                 raise RuntimeError("拾取前已离开大世界")
             if f.in_battle is True:
                 mover.keys()
+                recovery.close()
+                recovery.started = None
                 f = mover.finish_battle(f)
                 limit = time.monotonic() + 22
                 continue
             sample = feed.sample(f)
+            if not f.mounted and chests.exploring(f) and not (sample and egg.id in sample.complete):
+                if recovery.started is None:
+                    recovery.started = time.monotonic()
+                recovery.check_timeout(time.monotonic())
             if not sample or not chests.exploring(f):
                 mover.keys()
             elif egg.id in sample.complete:
@@ -254,6 +288,7 @@ def _collect(mover, feed, egg, number, f):
             elif not pickup.ready_on_foot(f, sample):
                 mover.keys()
             elif sample.ready == egg.id or egg.id in sample.choices:
+                recovery.close()
                 mover.keys()
                 pickup.press(mover, sample, f)
                 if pickup.last_press is not None:
@@ -261,14 +296,14 @@ def _collect(mover, feed, egg, number, f):
             elif egg.distance(f) > 10:
                 raise RetrySegment("下坐骑后离奇波蛋过远")
             else:
-                resumed = mover.walk_to_interaction(f, egg, aim)
+                resumed = recovery.step(mover, f, sample, aim)
                 if resumed is not None:
                     f = resumed
                     continue
             # Only this loop can send F. The flight observer may stop W
             # on a prompt but must never interact during dismount/animation.
             f = driver.wait(after=f.seq, timeout=.5, msg="捡蛋时角色位置没有更新")
-        raise RetrySegment(f"奇波蛋 #{number} 未出现可拾取提示")
+        raise chests.PickupStalled(f"奇波蛋 #{number} 未出现可拾取提示")
     finally:
         mover.keys()
 
@@ -383,6 +418,8 @@ def run_worlds(driver, feed, types, plan, log):
                     here = not f.swimming and (s.ready == egg.id or egg.id in s.choices or distance(f, goal) <= (8 if f.mounted else 4))
                     at_node = (node in nodes and not f.swimming and nodes[node].y is not None
                                and distance(f, nodes[node]) <= 6)
+                    if force_transfer and s.ready != egg.id and egg.id not in s.choices:
+                        here = False
                     if not here and node and (force_transfer or not at_node and (node != landed or retry or f.swimming)):
                         driver.transfer(goal, f, node)
                         f, s = snapshot(driver, feed)
@@ -401,7 +438,11 @@ def run_worlds(driver, feed, types, plan, log):
                 except (RetrySegment, MountUnavailable, chests.ChestFlightStalled) as exc:
                     mover.keys()
                     f, s = snapshot(driver, feed)
-                    if retry or egg.distance(flight_feet(f)) <= 5:
+                    if egg.id in s.complete or s.active.get(egg.id) != egg:
+                        log(f"奇波蛋 #{number} · 目标状态已变化，取消重走")
+                        skipped += 1
+                        break
+                    if retry or (egg.distance(flight_feet(f)) <= 5 and not isinstance(exc, chests.PickupStalled)):
                         skipped += 1
                         log(f"奇波蛋 #{number} · {exc}，保留未确认状态")
                         break
@@ -411,7 +452,7 @@ def run_worlds(driver, feed, types, plan, log):
                         fallback = node
                     # A confirmed stall has already exhausted local repairs.
                     # The same node is usable even when the mount never left it.
-                    force_transfer = isinstance(exc, chests.ChestFlightStalled) and bool(fallback)
+                    force_transfer = isinstance(exc, (chests.ChestFlightStalled, chests.PickupStalled)) and bool(fallback)
                     if not fallback or (not force_transfer and (fallback == node or isinstance(exc, MountUnavailable))):
                         node = None
                         log(f"奇波蛋 #{number} · {exc}，从当前位置重试")

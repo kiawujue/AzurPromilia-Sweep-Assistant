@@ -116,6 +116,40 @@ class Eggs(TestCase):
             (3500,{},{}),(3650,{},{}),(3800,{},{"ready":0}),(5200,{},{"ready":0})])
         self.assertEqual(events,[(1000,"F"),(3650,"F")])
 
+    def test_repeated_f_does_not_renew_result_deadline(self):
+        mover = Mock(d=self.driver, pickup=eggs.EggInput(self.egg, 1, last_press=1000))
+        feed = Mock()
+        now = [0]
+        def advance(**kwargs):
+            now[0] += 1
+            feed.sample.return_value = replace(self.sample, ms=1000 + now[0] * 1000)
+            self.assertLessEqual(now[0], 24)
+            return self.f
+        self.driver.wait.side_effect = advance
+        with (patch.object(eggs.time, "monotonic", side_effect=lambda: now[0]),
+              self.assertRaises(chests.PickupStalled)):
+            eggs.finish_animation(mover, feed, self.egg, self.f)
+        self.assertEqual(now[0], 24)
+        self.assertGreater(mover.pickup.presses, 1)
+        self.assertLess(mover.pickup.last_press, 23000)
+
+    def test_last_partial_frame_keeps_egg_eligible_for_replay(self):
+        mover = Mock(d=self.driver, pickup=eggs.EggInput(self.egg, 1, last_press=1000))
+        feed = Mock()
+        feed.sample.return_value = replace(self.sample, ms=24990)
+        now = [0]
+        def advance(**kwargs):
+            if now[0]:
+                self.assertLess(kwargs["timeout"], .02)
+                raise kwargs["timeout_error"]("最后一帧")
+            now[0] = 23.99
+            return self.f
+        self.driver.wait.side_effect = advance
+        with (patch.object(eggs.time, "monotonic", side_effect=lambda: now[0]),
+              self.assertRaises(chests.PickupStalled)):
+            eggs.finish_animation(mover, feed, self.egg, self.f)
+        self.driver.key.assert_not_called()
+
     def test_no_f_after_result_panel_even_if_feed_still_shows_egg(self):
         events = self.replay_receipt([(1300,{"top_page":"pageGetPetEgg"},{}),
                                       (2400,{},{}),(2700,{},{})])
@@ -241,6 +275,24 @@ class Eggs(TestCase):
         for fail_twice in (False, True):
             self.driver.reset_mock()
             outcomes = [chests.ChestFlightStalled("起步失败"), eggs.RetrySegment("不可达") if fail_twice else f]
+            with (patch("model.read",return_value=f),
+                  patch("eggs.route",return_value=([eggs.sweep.Leg(self.egg.point,0,77)],{77:node})),
+                  patch("eggs.snapshot",return_value=(f,sample)),
+                  patch("eggs.chests.recovery_node",return_value=77),
+                  patch("home_idle.checkpoint",return_value=None) as check,
+                  patch("eggs.approach",side_effect=outcomes) as approach):
+                self.assertEqual(eggs.run_worlds(self.driver,Mock(),("EggRare",),Mock(),Mock()),int(not fail_twice))
+                self.driver.transfer.assert_called_once_with(self.egg.point,f,77)
+                self.assertEqual(approach.call_count,2)
+                self.assertEqual(check.call_count,int(not fail_twice))
+
+    def test_stalled_on_top_retransfers_once_and_continues(self):
+        f = replace(self.f,z=1,y=101.1,foot_sweep=True)
+        sample = replace(self.sample,ready=0,remote={})
+        node = replace(self.egg.point,z=-30)
+        for fail_twice in (False, True):
+            self.driver.reset_mock()
+            outcomes = [chests.PickupStalled("交互超时"), eggs.RetrySegment("不可达") if fail_twice else f]
             with (patch("model.read",return_value=f),
                   patch("eggs.route",return_value=([eggs.sweep.Leg(self.egg.point,0,77)],{77:node})),
                   patch("eggs.snapshot",return_value=(f,sample)),

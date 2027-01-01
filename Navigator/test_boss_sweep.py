@@ -17,12 +17,16 @@ class FakeDriver:
     """Simulated clock and authoritative game state, never a real input driver."""
     def __init__(self, remaining, world=100, *, stale=False):
         self.clock = 0
+        self.confirmations = 0
         self.stale = stale
         self.remaining = remaining.copy()
         self.frame = model.Frame(1, world, 0, 0, 0, 100, 100, "play",
                                  groups_ready=True, team=(1,), mount=0, daily_known=True,
                                  in_battle=False, top_page="pageMainCity")
         self.calls, self.transfers, self.delays = [], [], []
+
+    def mark_progress(self):
+        self.confirmations += 1
 
     def focus_game(self):
         pass
@@ -114,6 +118,7 @@ class BossTests(TestCase):
     def test_remaining_is_total_not_extra_and_world_order_is_stable(self):
         d = FakeDriver({200585: 5, 200408: 2, 201080: 3})
         self.assertEqual(self.run_fake(d, ["elite"]), 7)
+        self.assertEqual(d.confirmations, 7)
         self.assertEqual(d.calls, [(100,200585), (101,200408)] * 2 + [(100,200585)] * 3)
         self.assertEqual(d.transfers, [101,100,101,100])
         self.assertEqual(d.delays, [60]*4)

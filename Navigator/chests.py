@@ -1,6 +1,7 @@
 """Dynamic overworld chest data and standalone system route."""
 
 import json
+from contextlib import closing
 import math
 from recovery import clock as time, wait_data
 from dataclasses import dataclass, replace
@@ -531,6 +532,123 @@ class PickupInput:
     @property
     def label(self):
         return f"宝箱 #{self.number}"
+
+
+class PickupStalled(RetrySegment):
+    """Local on-foot repairs failed. Re-enter the leg once from a transfer."""
+
+
+class FootRecovery:
+    """Find a walkable side of a mimic or egg, then approach its prompt from there."""
+
+    def __init__(self, pickup, zones):
+        self.pickup = pickup
+        self.zones = zones
+        self.probe = self.path = None
+        self.attempts = 0
+        self.used = []
+        self.started = self.still = self.previous = None
+
+    def close(self):
+        if self.probe is not None:
+            self.probe.close()
+            self.probe = None
+        self.path = None
+        self.previous = self.still = None
+
+    def check_timeout(self, now):
+        if self.started is not None and now - self.started >= 12:
+            self.close()
+            raise PickupStalled(f"{self.pickup.label} · 步行交互超过 12 秒，未确认领取")
+
+    def candidates(self, f):
+        target = self.pickup.box
+        centre = XYZ(target.x, target.y, target.z)
+        # Prefer the near side. On the very top use the camera's bearing.
+        angle = (math.atan2(f.x-target.x, f.z-target.z) if target.distance(f) > .35
+                 else math.atan2(f.forward[0], f.forward[2]))
+        points = [XYZ(f.x, f.y, f.z)]
+        for i in (0,1,-1,2,-2,3,-3,4,-4,5,-5,6):
+            a = angle + math.pi*i/6
+            p = XYZ(target.x + 2.55*math.sin(a), target.y, target.z + 2.55*math.cos(a))
+            if (p.flat(f) >= .95 and all(p.flat(old) >= 1.5 for old in self.used)
+                    and not any(crosses(points[0], p, z) or crosses(p, centre, z) for z in self.zones)):
+                points.append(p)
+        return (*points, centre)
+
+    def step(self, mover, f, sample, aim):
+        box = self.pickup.box
+        now = time.monotonic()
+        self.check_timeout(now)
+        if (not exploring(f) or f.world != box.world or not f.forward or f.walk_enabled is False
+                or f.network_tip or f.network_wait or not self.pickup.ready_on_foot(f, sample)
+                or sample.active.get(box.id) != box or box.id in sample.complete
+                or sample.ready == box.id or box.id in sample.choices):
+            mover.keys()
+            self.close()
+            return
+        if self.started is None:
+            self.started = now
+        if self.probe is not None:
+            mover.keys()
+            try:
+                result = self.probe.check(f)
+            except airpath.QueryError as exc:
+                self.close()
+                if exc.code == "moved" and self.attempts < 3:
+                    return
+                raise PickupStalled(f"{self.pickup.label} · 未找到可通行的同层步行点 · {exc}") from exc
+            if result is None:
+                return
+            self.close()
+            _, (_, via, inner) = result
+            self.used.append(via)
+            self.path = (via, inner)
+            self.still = now
+            self.previous = XYZ(f.x, f.y, f.z)
+            mover.log(f"{self.pickup.label} · 临时步行点 {self.attempts}/3 · "
+                      f"距目标 {via.flat(box):.1f} 米，高差 {via.y-box.y:+.2f} 米")
+        here = XYZ(f.x, f.y, f.z)
+        if self.previous is None or self.previous.flat(f) >= .28:
+            self.still, self.previous = now, here
+        if self.path:
+            goal = self.path[0]
+            if goal.flat(f) <= .42 and abs(f.y-goal.y) <= .55:
+                mover.keys()
+                self.path = self.path[1:]
+                self.still, self.previous = now, here
+                if self.path:
+                    mover.log(f"{self.pickup.label} · 已到同层步行点，从侧面重新靠近")
+                return
+            if now-self.still < 1.05 and box.distance(f) < 3.6:
+                try:
+                    mover.keys(toward(f, goal))
+                    mover.d.pause(.09 if goal.flat(f) > 1 else .05)
+                finally:
+                    mover.keys()
+                return
+            self.close()
+        gap = box.distance(f)
+        if gap > 3 or abs(f.y-box.y) > 2.1:
+            return mover.walk_to_interaction(f, box, aim)
+        on_top = gap <= .4 or (gap <= 1.2 and f.y-box.y >= .35)
+        if self.still is not None and now-self.still < (.55 if on_top else 1.1):
+            if not on_top and not self.attempts:
+                return mover.walk_to_interaction(f, box, aim)
+            mover.keys()
+            return
+        mover.keys()
+        if self.attempts >= 3:
+            raise PickupStalled(f"{self.pickup.label} · 三次步行换位仍没有交互提示")
+        self.attempts += 1
+        aim.reset()
+        mover.log(f"{self.pickup.label} · 未出现交互提示，检查附近地面 · 水平 {gap:.2f} 米，高差 {f.y-box.y:+.2f} 米")
+        try:
+            self.probe = airpath.Passage(f, self.candidates(f), self.zones, kind="PICKUP")
+            self.probe.begin()
+        except airpath.QueryError as exc:
+            self.close()
+            raise PickupStalled(f"{self.pickup.label} · 无法核实步行点 · {exc}") from exc
 
 
 class PickupReached(Exception):
@@ -1653,7 +1771,7 @@ class Collector:
                     local_pickup = (f.mounted and f.foot_sweep and f.mount_feet and not f.swimming
                                     and box.distance(flight_feet(f)) <= 5.5
                                     and -2 <= flight_feet(f).y-box.y <= 6.5)
-                    if ((f.mounted or box.kind == "ChestEnemies" and f.mount == 0 and not f.swimming)
+                    if (not (recovery and pickup.on_foot) and (f.mounted or box.kind == "ChestEnemies" and f.mount == 0 and not f.swimming)
                             and exploring(f) and (local_pickup or sample.ready == ident or ident in sample.choices)):
                         fresh = self.feed.sample(f)
                         if (fresh and fresh.active.get(ident) == box
@@ -1805,7 +1923,8 @@ class Collector:
                         break
                     if isinstance(exc, RetrySegment) or stall:
                         f = driver.prepare_segment_retry()
-                    else:
+                    if (not isinstance(exc, RetrySegment) and not stall) or (
+                            isinstance(exc, PickupStalled) and exploring(f)):
                         f, sample = self.snapshot(driver)
                         if sample.active.get(ident) != box:
                             if ident in sample.complete and (world, ident) not in self.daily.read():
@@ -1868,13 +1987,14 @@ class Collector:
     def collect(self, mover, f, box, zones, pickup=None):
         number = pickup.number if pickup else self.number_for(box)
         pickup = pickup or PickupInput(box, number)
-        with landing_preview(box, number):
-            collected = self._collect(mover, f, box, zones, pickup, number)
+        with landing_preview(box, number), closing(FootRecovery(pickup, zones)) as foot_recovery:
+            collected = self._collect(mover, f, box, zones, pickup, number, foot_recovery)
             if collected:
+                mover.d.mark_progress()
                 remember_station(mover.d, box.point)
             return collected
 
-    def _collect(self, mover, f, box, zones, pickup, number):
+    def _collect(self, mover, f, box, zones, pickup, number, foot_recovery):
         mover.pickup, mover.pickup_feed = pickup, self.feed
         end = time.monotonic() + 45
         approach = PickupApproach(box, zones)
@@ -1917,6 +2037,8 @@ class Collector:
                 retry_since = None
                 nearby_since = None
                 started = time.monotonic()
+                foot_recovery.close()
+                foot_recovery.started = None
                 f = mover.finish_battle(f)
                 end += time.monotonic() - started
                 missing = 0
@@ -1945,7 +2067,15 @@ class Collector:
                 if now >= receipt_deadline and not (sample and box.id in sample.complete):
                     self.log(f"宝箱 #{number} · 目标已清空，领取未确认，保留待复查")
                     return False
+            if pickup.on_foot and not cleared and exploring(f) and not f.mounted:
+                if foot_recovery.started is None:
+                    foot_recovery.started = now
+                awaiting_result = (sample and pickup.last_press is not None
+                                   and 0 <= sample.ms - pickup.last_press < 1800)
+                if not receipt_only and not awaiting_result:
+                    foot_recovery.check_timeout(now)
             if not sample or not (receipt_only or (not cleared and exploring(f))):
+                foot_recovery.close()
                 mover.keys()
                 retry_since = None
                 f = mover.next(f)
@@ -1987,15 +2117,18 @@ class Collector:
                 if not f.mounted and (dist <= 8 or prompt or pickup.dismount_ms is not None or pending):
                     # The mounted menu can persist through the T animation.
                     # Wait for actual ground contact and reselect the live object.
-                    if pending or not pickup.ready_on_foot(f, sample):
+                    if (pending or not pickup.ready_on_foot(f, sample)
+                            or (not prompt and pickup.last_press is not None
+                                and sample.ms-pickup.last_press < 1800)):
                         mover.keys()
                     elif prompt:
+                        foot_recovery.close()
                         mover.keys()
                         if pickup.presses >= PICKUP_ATTEMPTS:
-                            break
+                            raise PickupStalled(f"{pickup.label} · 多次确认交互未生效")
                         pickup.press(mover, sample, f)
                     elif dist <= 8:
-                        resumed = mover.walk_to_interaction(f, box, aim)
+                        resumed = foot_recovery.step(mover, f, sample, aim)
                         if resumed is not None:
                             f = resumed
                             continue
@@ -2190,7 +2323,7 @@ class Collector:
             approach.apply(mover, keys, f)
             f = mover.next(f)
         mover.keys()
-        if (getattr(mover,"fixed_pickup",False) is True and f.world == box.world
+        if (not pickup.on_foot and getattr(mover,"fixed_pickup",False) is True and f.world == box.world
                 and box.distance(flight_feet(f)) <= 5.5 and -2 <= flight_feet(f).y-box.y <= 6.5):
             fresh = self.feed.sample(f)
             if fresh and box.id in fresh.complete:
@@ -2214,6 +2347,8 @@ class Collector:
                             and fresh.active.get(box.id) == box):
                         pickup.press(mover, fresh, f)
             raise RuntimeError(f"宝箱 #{number} 仍在附近但未确认领取，停在原地，不传送到下一站")
+        if pickup.on_foot and exploring(f) and f.world == box.world:
+            raise PickupStalled(f"{pickup.label} · 步行交互超时")
         self.log(f"未确认宝箱 #{number} 领取，已按 F {pickup.presses} 次，保留未确认状态")
         return False
 

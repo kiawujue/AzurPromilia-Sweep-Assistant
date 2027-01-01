@@ -30,7 +30,8 @@ import win32gui as gui
 import win32process
 
 from recovery import (clock as time, DeferredStep, DEFERRED_SWEEP, MapPositionError,
-                      wait_data, escape_page, describe, DataTimeout, stop_message)
+                      wait_data, escape_page, describe, DataTimeout, stop_message,
+                      ProgressWatch, NoProgress, NETWORK_LIMIT)
 import background
 import home_idle
 import catch_rules
@@ -1531,6 +1532,7 @@ class Driver:
         if not self.h or win32process.GetWindowThreadProcessId(self.h)[1] != self.pid:
             raise RuntimeError("游戏窗口和 Lua 会话不匹配")
         self.deadline = time.monotonic() + 95
+        self.progress_watch = ProgressWatch()
         if any(flag in sys.argv for flag in ("--sweep", "--boss-sweep", "--chests", "--eggs", "--resume", "--special-task", "--scan-maps")):
             now = datetime.now()
             started = (datetime.fromtimestamp(float(sys.argv[sys.argv.index("--task-started") + 1]))
@@ -1791,6 +1793,8 @@ class Driver:
         next_click = 0.
         while True:
             self.check_stop()
+            if wall_time.monotonic() - started >= NETWORK_LIMIT:
+                raise NoProgress(f"等待网络恢复超过 {NETWORK_LIMIT} 秒，已停止重连并保持松键")
             if win32process.GetWindowThreadProcessId(self.h)[1] != self.pid:
                 raise RuntimeError("等待网络恢复时游戏窗口已变化")
             if background.enabled:
@@ -1844,6 +1848,11 @@ class Driver:
             raise RuntimeError("网络恢复后角色所在地图发生变化，停止输入")
         return current
 
+    def mark_progress(self):
+        watch = getattr(self, "progress_watch", None)
+        if watch is not None:
+            watch.mark()
+
     def guard(self, focus=True):
         self.check_stop()
         if self.waiting_network:
@@ -1855,7 +1864,15 @@ class Driver:
                 raise RuntimeError("游戏失去焦点，取消重连点击")
             return
         self.check_network()
-        if time.monotonic() > self.deadline:
+        now = time.monotonic()
+        watch = getattr(self, "progress_watch", None)
+        if watch is not None and not self.pausing:
+            try:
+                watch.check(read, now)
+            except NoProgress:
+                self.release_inputs()
+                raise
+        if now > self.deadline:
             raise RuntimeError("操作超时")
         if not focus:
             return
@@ -3015,6 +3032,7 @@ class Driver:
                 return
             if not test_path and index not in reported and "_crossing_flight" not in vars(self):
                 reported.add(index)
+                self.mark_progress()
                 if f.in_battle is True:
                     return
                 updated = home_idle.checkpoint(self, f"奇波扫荡第 {index + 1} 站结束")
