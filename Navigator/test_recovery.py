@@ -92,6 +92,27 @@ class MapRecoveryTests(TestCase):
 
 
 class RecoveryTests(TestCase):
+    def test_manual_stop_has_no_retry_advice_and_uncertain_reward_requires_review(self):
+        self.assertEqual(recovery.stop_message(RuntimeError("用户已停止")), "用户已停止")
+        self.assertIn("核对背包", recovery.stop_message(RuntimeError("宝箱领取未确认")))
+        self.assertIn("写入权限", recovery.stop_message(PermissionError()))
+
+    def test_changed_detail_does_not_send_escape_to_a_different_node(self):
+        d = self.driver()
+        d.key, d.pause = Mock(), Mock()
+        source = replace(opened(), top_page=wm.BIG, selected=123, detail=True, in_battle=False)
+        samples = iter([[replace(source,seq=11)],
+                        [replace(source,seq=12,selected=555),replace(source,seq=13,selected=555)]])
+        def wait(predicate, **options):
+            for f in next(samples):
+                if predicate(f):
+                    return f
+            raise options["timeout_error"]()
+        d.wait = wait
+        with patch.object(tracker,"log"), self.assertRaises(recovery.MapPositionError):
+            d.close_map_detail(source)
+        d.key.assert_called_once_with(27)
+
     def test_network_protocol_all_modes(self):
         for mode in ("map", "play", "busy"):
             data = f"1\nP\t100\t0\t0\t0\t1280\t720\t{mode}\nNETTIP\nNETWAIT\nNETCHECK\nEND\t100"

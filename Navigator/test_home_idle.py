@@ -17,7 +17,7 @@ from home_page import defaults
 
 def frame(page, battle=False):
     return SimpleNamespace(
-        top_page=page,
+        top_page=page, world=101, network_wait=False, network_tip=False,
         in_battle=battle,
         width=1920,
         height=1080,
@@ -142,6 +142,97 @@ class IdleTests(TestCase):
             idle.Visit(driver, labels, Mock()).enter()
         driver.click.assert_called_once()
         self.assertEqual(driver.click.call_args.args[1], (102, 301))
+
+    def menu_sequence(self, *batches):
+        driver = Mock(deadline=100, auto_resume=True)
+        pending = iter(batches)
+        def wait(predicate, *, after, timeout_error, msg, **options):
+            batch = next(pending)
+            if isinstance(batch, Exception):
+                raise batch
+            for f in batch:
+                if f.seq != after and predicate(f):
+                    return f
+            raise timeout_error(msg)
+        driver.wait.side_effect = wait
+        return driver
+
+    def snap(self, page, seq, **fields):
+        f = frame(page)
+        f.seq = seq
+        vars(f).update(fields)
+        return f
+
+    def test_missed_escape_then_stable_world_retries_and_enters_once(self):
+        w, m = idle.WORLD, idle.MENU
+        driver = self.menu_sequence([self.snap(w,13)], [self.snap(w,14),self.snap(w,15)],
+                                    [self.snap(m,16)])
+        check = idle.HomeCheck(driver, Mock())
+        check.visit = Mock()
+        with (patch.object(idle, "read", side_effect=[frame(w),frame(m)]),
+              patch.object(idle, "HomeLabels"), patch("home_production.produce") as produce):
+            check.execute(None, idle=False)
+        self.assertEqual(driver.key.call_count, 2)
+        driver.pause.assert_called_once_with(.25)
+        check.visit.enter.assert_called_once()
+        produce.assert_called_once()
+        self.assertTrue(driver.auto_resume)
+
+    def test_late_menu_is_not_toggled_closed(self):
+        driver = self.menu_sequence([self.snap(idle.WORLD,13)], [self.snap(idle.MENU,14)])
+        current = idle.escape_page(driver,frame(idle.WORLD),idle.menu_ready,"家园", Mock())
+        self.assertEqual(current.top_page,idle.MENU)
+        driver.key.assert_called_once_with(win32con.VK_ESCAPE)
+
+    def test_wrong_page_stale_battle_network_or_capture_never_retries(self):
+        for change in (dict(top_page="pageOther"),dict(seq=14),dict(in_battle=True),
+                       dict(network_tip=True),dict(capture_active=True),dict(mode="busy")):
+            with self.subTest(change=change):
+                later = self.snap(idle.WORLD,15)
+                vars(later).update(change)
+                driver = self.menu_sequence([self.snap(idle.WORLD,13)], [self.snap(idle.WORLD,14),later])
+                with self.assertRaisesRegex(idle.HomePageTimeout,"页面"):
+                    idle.escape_page(driver,frame(idle.WORLD),idle.menu_ready,"家园", Mock(),
+                                     timeout_error=idle.HomePageTimeout)
+                driver.key.assert_called_once_with(win32con.VK_ESCAPE)
+
+    def test_two_missed_escapes_skip_production_and_continue_route(self):
+        w = idle.WORLD
+        driver = self.menu_sequence([self.snap(w,13)],[self.snap(w,14),self.snap(w,15)],[self.snap(w,16)])
+        check = idle.HomeCheck(driver, Mock())
+        current = self.snap(w,18)
+        with (patch.object(idle,"read",side_effect=[frame(w),self.snap(w,17),current]),
+              patch.object(idle,"HomeLabels") as labels, patch("home_production.produce") as produce):
+            self.assertIs(check.execute(None,idle=False),current)
+        labels.assert_not_called()
+        produce.assert_not_called()
+        self.assertEqual(driver.key.call_count,2)
+        self.assertTrue(driver.auto_resume)
+        self.assertGreater(check.retry_after,0)
+        self.assertIn("打开暂停菜单超时", str(check.log.call_args_list))
+
+    def test_stop_and_world_changes_never_trigger_another_escape(self):
+        for outcome in (RuntimeError("用户已停止"),[self.snap(idle.WORLD,14,world=100)]):
+            driver = self.menu_sequence([self.snap(idle.WORLD,13)],outcome)
+            check = idle.HomeCheck(driver, Mock())
+            with (patch.object(idle,"read",return_value=frame(idle.WORLD)),
+                  self.assertRaisesRegex(RuntimeError,"用户已停止|地图已变化")):
+                check.execute(None,idle=False)
+            driver.key.assert_called_once_with(win32con.VK_ESCAPE)
+            self.assertTrue(driver.auto_resume)
+
+    def test_inventory_reconnect_does_not_replay_claim(self):
+        driver = Mock()
+        visit = idle.Visit(driver, None, Mock())
+        old = visit.reader = Mock()
+        old.read.return_value = None
+        with (patch.object(idle.time,"monotonic",side_effect=[0,1,4.1,4.2]),
+              patch.object(idle,"SnapshotReader") as fresh):
+            self.assertIs(visit.stock(confirming=True),fresh.return_value.read.return_value)
+        old.close.assert_called_once()
+        fresh.assert_called_once()
+        driver.click.assert_not_called()
+        driver.key.assert_not_called()
 
     def test_pause_once_after_combat(self):
         driver = Mock()

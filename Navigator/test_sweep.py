@@ -312,6 +312,7 @@ class SweepTests(TestCase):
 
     def test_blocked_departure_pauses_once_and_aborts_sweep(self):
         d = Mock()
+        d.current_page.return_value = ""  # No primary frame, use the independent page reader.
         with (
             patch.object(tracker, "log"),
             patch("world_map.MapLabels") as labels,

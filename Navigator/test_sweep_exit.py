@@ -100,6 +100,32 @@ class SweepExitTests(TestCase):
         self.assertEqual(mover.held, set(map(ord, "AS")))
         mover.held.clear()
 
+    def test_generic_wait_reviews_fresh_data_once_without_resending_input(self):
+        self.stalled_game()
+        self.d.spot = replace(SPOT, world=self.f.world)
+        def read():
+            return replace(self.f, seq=10+int(self.now*10), top_page="pageMainCity",
+                           mode="play", groups_ready=self.now>=2.3)
+        with patch.object(tracker, "read", side_effect=read):
+            result = tracker.Driver.wait(self.d, lambda f:f.groups_ready, timeout=2)
+        self.assertTrue(result.groups_ready)
+        self.assertEqual(self.d.interrupted,1)
+        self.d.key.assert_not_called()
+
+    def test_generic_wait_only_defers_known_safe_world(self):
+        self.stalled_game()
+        self.d.spot = replace(SPOT, world=self.f.world)
+        for page,expected in (("pageMainCity",tracker.DataTimeout),("unknown",RuntimeError)):
+            before = self.now
+            def read():
+                return replace(self.f,seq=10+int(self.now*10),mode="play",top_page=page)
+            with (patch.object(tracker, "read", side_effect=read),
+                  self.assertRaisesRegex(expected, page) as error):
+                tracker.Driver.wait(self.d,lambda _:False,timeout=2)
+            self.assertIs(type(error.exception),expected)
+            self.assertLess(self.now-before,4.3)
+        self.d.key.assert_not_called()
+
     def test_frozen_position_recovers_after_original_timeout(self):
         self.stalled_game()
         self.d.spot = replace(SPOT, world=self.f.world)
@@ -638,7 +664,13 @@ class SweepExitTests(TestCase):
             pass
         self.d.key.assert_called_once_with(vk.VK_ESCAPE)
 
+    def test_foreground_pause_retries_only_after_distinct_ready_world_frames(self):
+        self.check_pause_recovery(False)
+
     def test_background_pause_retries_only_after_distinct_ready_world_frames(self):
+        self.check_pause_recovery(True)
+
+    def check_pause_recovery(self, background):
         for mode in ("accepted", "ignored", "stale", "battle", "other"):
             now = [0.0]
             self.d.key.reset_mock()
@@ -655,7 +687,7 @@ class SweepExitTests(TestCase):
                                capture_active=False, top_page="pageMainCity")
 
             self.d.current_page = page
-            with (patch.object(tracker.background,"enabled",True),
+            with (patch.object(tracker.background,"enabled",background),
                   patch.object(tracker, "read", side_effect=snapshot),
                   patch.object(tracker.time, "monotonic", side_effect=lambda: now[0])):
                 self.assertEqual(self.d.confirm_pause(), mode in ("accepted", "ignored"))

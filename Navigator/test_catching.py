@@ -61,6 +61,8 @@ class CaptureTests(TestCase):
         )
         self.rule = r.Rule(tuple((DRAGON, k) for k in range(6)), rainbow=True, enabled=True)
         self.driver = Mock(spot=PAIR)
+        # Exercise the fallback label reader when the main page is unavailable.
+        self.driver.current_page.return_value = ""
         self.options = r.active([self.rule])
         self.runner = c.Catcher(self.driver, self.options, Mock())
         self.runner.inputs = Mock()

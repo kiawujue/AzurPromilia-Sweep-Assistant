@@ -237,6 +237,13 @@ class WorkerTests(TestCase):
         skills = self.s.skills | {slot: replace(self.s.skills[slot], **kwargs)}
         return replace(self.s, active=slot, skills=skills)
 
+    def test_delayed_page_rechecks_without_repeating_commands(self):
+        self.stream([None] * 34 + [self.s])
+        self.assertIs(self.job.wait(lambda s: s.page == HUD, "等待", 3), self.s)
+        self.assertGreater(self.now, 3)
+        self.driver.key.assert_not_called()
+        self.driver.click.assert_not_called()
+
     def test_delayed_command_and_long_switch_wait_for_each_real_cast(self):
         self.stream(
             [

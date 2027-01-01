@@ -1,7 +1,7 @@
 """Shared home checkpoints for route workers and scheduled pauses."""
 
 import json
-from recovery import clock as time
+from recovery import clock as time, escape_page, describe
 from contextlib import closing
 from copy import copy
 
@@ -37,14 +37,12 @@ def pause_game(driver):
         msg="未确认脱战或暂停菜单，未开始挂机",
     )
     if frame.top_page == WORLD:
-        driver.key(win32con.VK_ESCAPE)
-        driver.wait(
-            lambda f: f.in_battle is False and f.top_page == MENU,
-            timeout=8,
-            after=frame.seq,
-            any_world=True,
-            msg="未确认暂停，未开始挂机",
-        )
+        escape_page(driver, frame, menu_ready, "挂机 · 打开暂停菜单", driver.log)
+
+
+def menu_ready(frame):
+    return (frame.top_page == MENU and frame.in_battle is False and not frame.capture_active
+            and not frame.network_tip and not frame.network_wait)
 
 
 def button(rows, key):
@@ -221,12 +219,18 @@ class Visit:
             # Discard any snapshot published before this action finished.
             self.reader.read()
         deadline = time.monotonic() + 7
+        restarted = False
         while time.monotonic() < deadline:
             self.driver.pause(0.02 if confirming else 0.07)
             inv = self.reader.read()
             if inv is not None:
                 return inv
-        raise TimeoutError("家园库存或空位尚未稳定，停止操作")
+            if not restarted and time.monotonic() >= deadline - 3:
+                self.log("家园 · 库存更新延迟，重新订阅并复核，未重复收获或生产")
+                self.reader.close()
+                self.reader = SnapshotReader(ROOT, worker=True)
+                restarted = True
+        raise HomePageTimeout("家园库存或空位尚未稳定，停止本轮生产")
 
     def close(self):
         if self.reader is not None:
@@ -275,13 +279,9 @@ class Visit:
 
     def leave(self):
         before, _ = self.hub()
-        self.driver.key(win32con.VK_ESCAPE)
-        frame = self.driver.wait(
-            lambda f: f.in_battle is False and f.top_page in (WORLD, MENU),
-            any_world=True,
-            after=before.seq,
-            timeout=6,
-            msg="离开家园后未确认游戏页面",
+        frame = escape_page(
+            self.driver, before, lambda f: f.in_battle is False and f.top_page in (WORLD, MENU),
+            "家园 · 离开中枢", self.log, timeout_error=HomePageTimeout,
         )
         if frame.top_page == WORLD:
             pause_game(self.driver)
@@ -355,6 +355,7 @@ class HomeCheck:
             return (
                 frame.in_battle is False
                 and frame.top_page == expected
+                and not frame.network_tip and not frame.network_wait
                 and frame.mode == "play"
                 and not frame.capture_active
             )
@@ -383,11 +384,11 @@ class HomeCheck:
         self.log(f"家园 · {reason} · {work}")
         return self.execute(cycle, idle=idle)
 
-    def recover(self, idle):
+    def recover(self, idle, origin=None):
         """Use the independent page reader. Never confirm, click or submit here."""
         driver = self.driver
         driver.release_inputs()
-        last = None
+        last = observed = None
         escaped = set()
         end = time.monotonic()+14.
         while time.monotonic() < end:
@@ -397,9 +398,12 @@ class HomeCheck:
             except (OSError, ValueError):
                 last = None
                 continue
+            observed = current
             page = current.top_page
+            if origin is not None and current.world != origin:
+                raise RuntimeError("家园 · 恢复时地图已变化，停止输入")
             if (current.in_battle is not False or current.mode != "play"
-                    or current.capture_active or not page):
+                    or current.capture_active or current.network_wait or current.network_tip or not page):
                 last = None
                 continue
             if last is None or page != last.top_page or current.seq == last.seq:
@@ -409,6 +413,7 @@ class HomeCheck:
                 if idle:
                     pause_game(driver)
                     return
+                self.log("家园 · 已确认返回大世界，继续原扫荡路线")
                 return current
             if page == MENU:
                 return None if idle else driver.resume_menu(current)
@@ -418,7 +423,7 @@ class HomeCheck:
                 driver.key(win32con.VK_ESCAPE)
                 driver.pause(.5)
                 last = None
-        raise RuntimeError(f"家园退出时仍未确认大世界或菜单 · 最近页面 {last.top_page if last else '未知'}")
+        raise RuntimeError(f"家园退出时仍未确认大世界或菜单 · {describe(observed)}")
 
     def execute(self, cycle, *, idle):
         driver = self.driver
@@ -427,23 +432,20 @@ class HomeCheck:
         started = time.monotonic()
         driver.auto_resume = False
         driver.deadline = started + 95
+        origin = None
         try:
             if not idle:
                 frame = read()
                 if (
                     frame.in_battle is not False
-                    or frame.top_page != WORLD
+                    or frame.top_page != WORLD or frame.network_tip or frame.network_wait
                     or frame.mode != "play"
                     or frame.capture_active
                 ):
                     return
-                driver.key(win32con.VK_ESCAPE)
-                driver.wait(
-                    lambda f: f.top_page == MENU and f.in_battle is False,
-                    after=frame.seq,
-                    timeout=8,
-                    any_world=True,
-                )
+                origin = frame.world
+                escape_page(driver, frame, menu_ready, "家园 · 打开暂停菜单",
+                            self.log, timeout_error=HomePageTimeout)
             with closing(HomeLabels()) as labels:
                 labels.start()
                 self.visit.file = labels.file
@@ -462,7 +464,7 @@ class HomeCheck:
         except HomePageTimeout as exc:
             self.retry_after = time.monotonic()+120.
             self.log(f"家园 · {exc}，跳过本轮生产，稍后重新读取库存")
-            return self.recover(idle)
+            return self.recover(idle, origin)
         finally:
             self.visit.restart_labels = None
             driver.release_inputs()

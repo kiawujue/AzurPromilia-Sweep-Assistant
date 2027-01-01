@@ -29,7 +29,8 @@ import win32con as wc
 import win32gui as gui
 import win32process
 
-from recovery import clock as time, DeferredStep, DEFERRED_SWEEP, MapPositionError, wait_data
+from recovery import (clock as time, DeferredStep, DEFERRED_SWEEP, MapPositionError,
+                      wait_data, escape_page, describe, DataTimeout, stop_message)
 import background
 import home_idle
 import catch_rules
@@ -1365,7 +1366,7 @@ def sweep_session(driver, from_menu=False, *, pause_only=False, scheduled=False,
             # The main reader can be between scenes during begin_pause,
             # then come back while the page helper is waiting. Use the same
             # guarded confirmation as the fast path if it is available.
-            if before == "pageMainCity" and after == "pageMainMenu" and background.enabled:
+            if before == "pageMainCity" and after == "pageMainMenu":
                 page = driver.current_page()
                 if page == after:
                     return True
@@ -1464,8 +1465,7 @@ def sweep_session(driver, from_menu=False, *, pause_only=False, scheduled=False,
             driver.scheduled_stops = ()
             driver.auto_resume = False
     except Exception as exc:
-        # Never send another Escape if the first one opened the menu but
-        # confirmation timed out, even on a supervised run from the menu.
+        # Re-read the actual page before any final pause. Never toggle an open menu.
         if getattr(driver, "waiting_network", False) is True:
             raise RuntimeError(f"{exc}，等待网络期间结束，未操作网络弹窗") from exc
         if background.enabled and background.channel.failed:
@@ -1620,9 +1620,8 @@ class Driver:
             if current.top_page == "pageMainMenu":
                 # One Esc may have closed an overlay instead of toggling pause.
                 log("检测到仍在暂停菜单，恢复游戏")
-                self.key(wc.VK_ESCAPE)
-                self.wait(lambda v: v.mode == "play" and v.top_page == "pageMainCity",
-                          timeout=8, after=current.seq, any_world=True, msg="月卡处理后未能解除暂停")
+                escape_page(self, current, lambda v: v.mode == "play" and v.top_page == "pageMainCity",
+                            "月卡处理后解除暂停", log)
             self.reset_marker.parent.mkdir(parents=True, exist_ok=True)
             self.reset_marker.write_text(str(now.date()), encoding="utf8")
             self.reset_at = now.replace(hour=4, minute=0, second=3, microsecond=0) + timedelta(days=1)
@@ -1644,26 +1643,25 @@ class Driver:
             return ""
 
     def resume_menu(self, frame, *, focus=False):
-        """Confirm the menu on a second frame and send at most one Escape."""
+        """Confirm the menu before acting and recheck on a missed Escape."""
         self.resuming = True
         try:
             self.release_inputs()
             if focus:
                 self.focus_game()
             current = self.wait(after=frame.seq, any_world=True, msg="未确认暂停菜单状态")
+            def playing(f):
+                return f.mode == "play" and f.top_page == "pageMainCity"
+
             if current.top_page == "pageMainMenu":
                 log("检测到游戏暂停，按 Esc 返回大世界")
-                self.key(wc.VK_ESCAPE)
-            elif current.mode == "play" and current.top_page == "pageMainCity":
+                ready = escape_page(self, current, playing, "从暂停菜单返回大世界", log)
+            elif playing(current):
                 return current
             else:
-                # A transition may already be in progress. Never toggle an overlay.
                 log("暂停菜单已切换，等待大世界恢复")
-            ready = self.wait(
-                lambda v: v.mode == "play" and v.top_page == "pageMainCity",
-                timeout=8, after=current.seq, any_world=True,
-                msg="未确认从暂停菜单返回大世界，停止输入",
-            )
+                ready = self.wait(playing, timeout=8, after=current.seq, any_world=True,
+                                  msg="未确认从暂停菜单返回大世界，停止输入")
             log("游戏已恢复，继续执行任务")
             self.resumed_menu = True
             return ready
@@ -1706,7 +1704,7 @@ class Driver:
             self.deadline = max(self.deadline, end + .5)
         city_since = None
         first_seq = None
-        retry = background.enabled
+        retry = True
         while time.monotonic() < end:
             self.pause(0.06)
             page = self.current_page()
@@ -1724,13 +1722,15 @@ class Driver:
                 city_since = None
                 continue
             if (frame.top_page != page or frame.mode != "play" or frame.capture_active
-                    or frame.in_battle is not False or frame.mount < 0):
+                    or frame.in_battle is not False or frame.mount < 0
+                    or frame.network_wait or frame.network_tip):
                 city_since = None
                 continue
             if city_since is None:
                 city_since, first_seq = time.monotonic(), frame.seq
             elif time.monotonic() - city_since >= 2.5 and frame.seq > first_seq + 2:
                 if self.current_page() == "pageMainCity":
+                    log("暂停未响应 · 确认仍在大世界，补按一次 Esc")
                     self.key(wc.VK_ESCAPE)
                 retry = False
         return False
@@ -1946,7 +1946,7 @@ class Driver:
         self,
         predicate=lambda f: True,
         timeout=4,
-        msg="没有收到有效地图数据",
+        msg="等待游戏状态就绪超时",
         after=-1,
         focus=True,
         timeout_error=RuntimeError,
@@ -1959,6 +1959,10 @@ class Driver:
         stalled = False
         stopped = False
         reconnected = False
+        last_frame = None
+        # Short movement pulses and typed waits have their own retry budgets.
+        review = timeout_error is RuntimeError and timeout >= 2 and on_idle_frame is None
+        reviewed = False
         while True:
             before = time.monotonic()
             try:
@@ -2002,6 +2006,7 @@ class Driver:
             ):
                 raise RuntimeError("角色所在地图发生变化，已停止输入")
             if f is not None and f.seq != after:
+                last_frame = f
                 if self.sweep_progress:
                     self.sweep_progress.observe(f)
                 water.observe(self, f)
@@ -2024,12 +2029,29 @@ class Driver:
                     log(f"{reason}，已松键，等待恢复（最多 {RECOVERY_SECONDS} 秒）")
                     stalled = True
                 if now - start >= RECOVERY_SECONDS:
-                    raise timeout_error(msg)
+                    raise timeout_error(f"{msg} · 已松键等待 {RECOVERY_SECONDS} 秒，仍未收到新帧")
             if not stalled and now >= end:
+                if (review and not reviewed and not self.pausing and last_frame is not None
+                        and not self.resuming and not self.dismissing_reset):
+                    self.release_inputs()
+                    reviewed = True
+                    after = last_frame.seq
+                    extension = min(timeout, 5)
+                    end = now + extension
+                    self.deadline += extension
+                    log(f"{msg} · {describe(last_frame)} · 松键后再等 {extension:g} 秒，只复核新数据")
+                    continue
                 break
             # A movement caller needs the next frame, not a fixed extra
             # half-frame of input after the new position is available.
             time.sleep(0.015 if after >= 0 and not stalled else 0.06)
+        if reviewed:
+            msg = f"{msg} · 复核后仍未满足条件 · {describe(last_frame)}"
+            if (f is last_frame and last_frame.seq != after
+                    and last_frame.mode == "play" and last_frame.top_page == "pageMainCity"
+                    and last_frame.in_battle is False and not last_frame.capture_active
+                    and not last_frame.network_tip and not last_frame.network_wait):
+                raise DataTimeout(msg)
         raise timeout_error(msg)
 
     def prepare_opener(self, plan, frame, *, confirmed_idle=False, departure=False):
@@ -2300,6 +2322,16 @@ class Driver:
             raise RuntimeError(reason)
         return finish_combat(self, plan, [], set(), frame, chest=True, mimic=mimic)
 
+    def close_map_detail(self, frame):
+        return escape_page(
+            self, frame,
+            lambda f: f.mode == "map" and f.top_page == "pageBigMap"
+                      and f.scene == frame.scene and not f.detail and not f.network_tip,
+            "收起传送详情", log, timeout_error=MapPositionError,
+            retry_source=lambda f: f.mode == "map" and f.scene == frame.scene
+                                   and f.detail and f.selected == frame.selected,
+        )
+
     def open_map(self):
         def known_page(f):
             return not f.network_tip and (f.top_page == "pageWorldAreaMap"
@@ -2343,8 +2375,7 @@ class Driver:
             from world_map import select_world
 
             if page.detail:
-                self.key(wc.VK_ESCAPE)
-                page = self.wait(lambda g: g.mode == "map" and not g.detail, after=page.seq)
+                page = self.close_map_detail(page)
             log(f"从地图 {page.scene} 切换至 {self.spot.world}")
             page = select_world(self, page, self.spot.world, log)
         return page
@@ -3414,7 +3445,8 @@ class Driver:
         )
         if stable_icon and repeated:
             raise MapIconUnresponsive(message, previous, node)
-        if previous.selected == node.id and not previous.network_tip and previous.top_page == "pageBigMap":
+        if (previous.selected in (0, node.id) and not previous.network_tip
+                and previous.top_page == "pageBigMap" and previous.mode == "map"):
             raise MapPositionError(message)
         raise RuntimeError(message)
 
@@ -3435,10 +3467,7 @@ class Driver:
                     log("大地图已延迟打开 · 保留当前页面，重新读取节点")
                     continue
                 if f.detail and f.mode == "map":
-                    self.key(wc.VK_ESCAPE)
-                    f = self.wait(lambda v: not v.network_tip and v.mode == "map"
-                                  and v.top_page == "pageBigMap" and not v.detail,
-                                  after=f.seq, timeout_error=MapPositionError, msg="未能收起传送详情")
+                    f = self.close_map_detail(f)
                 if f.mode == "map":
                     self.key(ord("M"))
                     self.wait(lambda v: not v.network_tip and v.mode == "play"
@@ -3516,8 +3545,7 @@ class Driver:
                 previous = self.drag(f, *plan)
             f = self.settled(f, s, recorded)
             if f.detail and f.selected != n.id:
-                self.key(wc.VK_ESCAPE)
-                f = self.wait(lambda r: r.mode == "map" and not r.detail, after=f.seq)
+                f = self.close_map_detail(f)
                 f = self.settled(f, s, recorded)
             nxt = candidates(f, s, recorded)
             after = nxt.screen or nxt.projected
@@ -3630,7 +3658,7 @@ class Driver:
                     unchanged += 1
                     if unchanged >= 3 and time.monotonic() - clicked_at >= 2:
                         if attempts == 2:
-                            raise RuntimeError(f"已点击传送两次，仍停在 {n.name} 的传送详情，已停止")
+                            raise DeferredStep(f"已点击传送两次，仍停在 {n.name} 的传送详情，已停止")
                         # A stuck virtual pointer can acknowledge both clicks
                         # without changing the panel. Only retire an idle one.
                         # click() checks the selection again after hovering.
@@ -3728,7 +3756,7 @@ class Driver:
             raise RuntimeError(
                 f"未确认到达 {n.name} · 距实际落点 {last_distance:.1f} m{marker} · 判定范围 {radius} m · 点击 {attempts} 次"
             )
-        raise RuntimeError(f"传送点击 {attempts} 次，未收到有效落地数据 · 最后界面 {last_page}")
+        raise DeferredStep(f"传送点击 {attempts} 次，未收到有效落地数据 · 最后界面 {last_page}")
 
 
 def special_stations(world, routes, catalog, frame, visited, hints=None):
@@ -4939,8 +4967,8 @@ if __name__ == "__main__":
         log(f"保留待处理 · {exc}")
         sys.exit(DEFERRED_SWEEP)
     except (OSError, ValueError, RuntimeError, LookupError, pywintypes.error) as exc:
-        log(f"停止 · {exc}")
+        log(f"停止 · {stop_message(exc)}")
         sys.exit(1)
     except (ImportError, ArithmeticError, TypeError) as exc:
-        log(f"停止 · {type(exc).__name__}  {exc}")
+        log(f"停止 · {type(exc).__name__}  {stop_message(exc)}")
         sys.exit(1)

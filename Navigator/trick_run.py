@@ -47,7 +47,16 @@ class Challenge:
         self.driver.deadline = end + 5
         previous = None
         last = ""
-        while time.monotonic() < end:
+        reviewed = False
+        while True:
+            if time.monotonic() >= end:
+                if reviewed or timeout < 3:
+                    break
+                reviewed = True
+                previous = None
+                self.log(f"{message} · 再等 3 秒复核界面，不重复操作")
+                end = time.monotonic() + 3
+                self.driver.deadline = end + 5
             self.guard()
             s = self.reader.read()
             if s is None:
