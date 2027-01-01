@@ -1,10 +1,9 @@
 """Dynamic overworld chest data and standalone system route."""
 
 import json
-from contextlib import closing
 import math
 from recovery import clock as time, wait_data
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
 
@@ -22,7 +21,7 @@ from aiming import Aim, MimicTargets, yaw_error
 from boss_avoid import contains, crosses, zones_for
 from bridge import Endpoint
 from chest_navigation import ChestNavigation
-from fixed_sweep import FixedController, FixedTravel, landing_radius, LAND_HEIGHT, landing_preview, remember_station
+from fixed_sweep import FixedController, FixedTravel, landing_radius, LAND_HEIGHT, MIMIC_INNER_RADIUS, landing_preview, remember_station
 from following import PLUNGE_HEIGHT, XYZ
 from model import BOSSES, DATA, WORLDS, Spot, transfer_nodes
 from travel import (
@@ -413,7 +412,12 @@ class PickupInput:
     brake_ms: int | None = None
     settle_until: int = 0
     corrections: int = 0
+    hover: tuple | None = None
     mimic: MimicTargets | None = None
+    tried_angles: set = field(default_factory=set)
+    slid: bool = False
+    landing_until: float | None = None
+    surveys: int = 0
 
     def observe(self, sample):
         if (self.last_press is not None and sample.ms > self.last_press
@@ -434,21 +438,90 @@ class PickupInput:
                 or self.box.id in sample.complete or sample.active.get(self.box.id) != self.box):
             return False
         foot = flight_feet(frame)
-        return self.box.distance(foot) <= self.radius and 0 <= foot.y - self.box.y <= self.height
+        gap = self.box.distance(foot)
+        return (gap <= self.radius and 0 <= foot.y - self.box.y <= self.height
+                and not self.inside_mimic_core(gap))
 
-    def approach_landing(self, mover, frame, sample):
+    def inside_mimic_core(self, gap):
+        return self.box.kind == "ChestEnemies" and gap <= MIMIC_INNER_RADIUS + 1e-9
+
+    def settled_for_landing(self, frame, sample):
+        # Braking can carry the rider across the whole annulus before T takes effect.
+        foot = flight_feet(frame)
+        stamp = frame.motion_ms if frame.motion_ms is not None else sample.ms
+        if (frame.mount_speed or 0) > .5:
+            self.hover = None
+            return False
+        if self.hover is not None:
+            since, x, z = self.hover
+            if 0 <= stamp - since <= 600 and math.hypot(foot.x-x, foot.z-z) <= .15:
+                return stamp - since >= 180
+        self.hover = stamp, foot.x, foot.z
+        return False
+
+    def land(self, mover, frame, sample):
+        if not frame.foot_sweep and self.landing_until is None:
+            return self.approach_landing(mover, frame, sample)
+        mover.stop_motion(frame)
+        if self.landing_until is None:
+            self.landing_until = time.monotonic() + 20
+
+        def watch(f):
+            if time.monotonic() >= self.landing_until:
+                raise RetrySegment(f"{self.label} · 寻找安全落点超时")
+            if (not f.foot_sweep or not f.mounted or not f.mount_feet or f.world != self.box.world or not exploring(f)
+                    or f.swimming or f.in_battle):
+                raise RetrySegment(f"{self.label} · 接近落点时骑乘或场景状态变化")
+
+        watch(frame)
+        if not self.settled_for_landing(frame, sample):
+            return mover.d.wait(after=frame.seq, timeout=.5, msg="等待坐骑停稳时位置没有更新")
+        self.surveys += 1
+        if self.surveys > 5:
+            raise RetrySegment(f"{self.label} · 多次复查仍无法安全降落")
+        mover.pickup_motion = None
+        previous, capture = mover.retry_watch, mover.capture_check
+        mover.retry_watch, mover.capture_check = watch, None
+        try:
+            frame, verified = mover.pickup_perch(frame, self, self.can_land(frame, sample))
+        except airpath.QueryError as exc:
+            if exc.code in ("unloaded", "moved", "timeout") and self.surveys < 3:
+                self.hover = None
+                return getattr(exc, "frame", frame)
+            raise RetrySegment(f"{self.label} · 降落地形查询失败 · {exc.code}") from exc
+        finally:
+            mover.retry_watch, mover.capture_check = previous, capture
+            mover.keys()
+        watch(frame)
+        if verified is None:
+            self.hover = None
+            return frame
+        fresh = mover.pickup_feed.sample(frame)
+        if not fresh or not self.can_land(frame, fresh) or (frame.mount_speed or 0) > .5:
+            return frame
+        return self.approach_landing(mover, frame, fresh, verified=verified)
+
+    def approach_landing(self, mover, frame, sample, *, verified=None):
         """Only correct outside the landing cylinder. Recheck on each new frame."""
         mover.stop_motion(frame)
         foot = flight_feet(frame)
         gap = self.box.distance(foot)
         height = foot.y - self.box.y
+        mimic = self.box.kind == "ChestEnemies"
         if self.can_land(frame, sample):
+            if verified is None and mimic and (sample.ms < self.settle_until or not self.settled_for_landing(frame, sample)):
+                return mover.d.wait(after=frame.seq, timeout=.5, msg="等待宝箱怪上方坐骑停稳时位置没有更新")
             mover.log(f"{self.label} · 下坐骑 · 水平 {gap:.2f} 米，高差 {height:+.2f} 米")
             self.dismount_ms = sample.ms
-            f = mover.dismount(arrival=frame, only_if=lambda a: exploring(a) and self.can_land(a, sample))
+            f = mover.dismount(arrival=frame, only_if=lambda a: (
+                exploring(a) and self.can_land(a, sample)
+                and (not mimic or (a.mount_speed or 0) <= .5)
+                and (verified is None or (a.mount_feet and (a.mount_speed or 0) <= .5
+                     and verified.distance(XYZ(*a.mount_feet)) <= .12))))
             if f.motion_ms is not None:
                 self.dismount_ms = max(self.dismount_ms, f.motion_ms-1)
             return f
+        self.hover = None
         if self.brake_ms is None:
             self.brake_ms = sample.ms
         if (frame.mount_speed or 0) > 2 and sample.ms - self.brake_ms < 650:
@@ -459,10 +532,16 @@ class PickupInput:
             self.corrections += 1
             if height < 0:
                 keys, duration = {vk.VK_SPACE}, .115
+            elif self.inside_mimic_core(gap):
+                # Aim for the middle of the ring, even directly over the centre.
+                side = beside(self.box, foot, (MIMIC_INNER_RADIUS + self.radius) / 2)
+                keys, duration = toward(foot, side), .08 + .065 * (MIMIC_INNER_RADIUS - gap)
+                mover.log(f"{self.label} · 距中心 {gap:.2f} 米，保持骑乘向外挪动")
             elif gap <= self.radius:
                 keys, duration = {vk.VK_CONTROL}, .115
             else:
-                keys, duration = toward(foot, self.box), min(.32, .085 + gap*.044)
+                remaining = gap - (MIMIC_INNER_RADIUS + self.radius) / 2 if mimic else gap
+                keys, duration = toward(foot, self.box), min(.32, .085 + remaining*.044)
             try:
                 mover.keys(keys)
                 mover.d.pause(duration)
@@ -538,117 +617,74 @@ class PickupStalled(RetrySegment):
     """Local on-foot repairs failed. Re-enter the leg once from a transfer."""
 
 
-class FootRecovery:
-    """Find a walkable side of a mimic or egg, then approach its prompt from there."""
+class PickupWalk:
+    """Face the live target and walk straight to it, checking the prompt between taps."""
 
-    def __init__(self, pickup, zones):
+    def __init__(self, pickup):
         self.pickup = pickup
-        self.zones = zones
-        self.probe = self.path = None
-        self.attempts = 0
-        self.used = []
-        self.started = self.still = self.previous = None
-
-    def close(self):
-        if self.probe is not None:
-            self.probe.close()
-            self.probe = None
-        self.path = None
-        self.previous = self.still = None
+        self.aim = Aim()
+        self.started = None
+        self.next_step = 0.
+        self.steps = 0
+        self.nest_anchor = None
+        self.jumped = False
 
     def check_timeout(self, now):
-        if self.started is not None and now - self.started >= 12:
-            self.close()
-            raise PickupStalled(f"{self.pickup.label} · 步行交互超过 12 秒，未确认领取")
-
-    def candidates(self, f):
-        target = self.pickup.box
-        centre = XYZ(target.x, target.y, target.z)
-        # Prefer the near side. On the very top use the camera's bearing.
-        angle = (math.atan2(f.x-target.x, f.z-target.z) if target.distance(f) > .35
-                 else math.atan2(f.forward[0], f.forward[2]))
-        points = [XYZ(f.x, f.y, f.z)]
-        for i in (0,1,-1,2,-2,3,-3,4,-4,5,-5,6):
-            a = angle + math.pi*i/6
-            p = XYZ(target.x + 2.55*math.sin(a), target.y, target.z + 2.55*math.cos(a))
-            if (p.flat(f) >= .95 and all(p.flat(old) >= 1.5 for old in self.used)
-                    and not any(crosses(points[0], p, z) or crosses(p, centre, z) for z in self.zones)):
-                points.append(p)
-        return (*points, centre)
-
-    def step(self, mover, f, sample, aim):
-        box = self.pickup.box
-        now = time.monotonic()
-        self.check_timeout(now)
-        if (not exploring(f) or f.world != box.world or not f.forward or f.walk_enabled is False
-                or f.network_tip or f.network_wait or not self.pickup.ready_on_foot(f, sample)
-                or sample.active.get(box.id) != box or box.id in sample.complete
-                or sample.ready == box.id or box.id in sample.choices):
-            mover.keys()
-            self.close()
-            return
         if self.started is None:
             self.started = now
-        if self.probe is not None:
-            mover.keys()
-            try:
-                result = self.probe.check(f)
-            except airpath.QueryError as exc:
-                self.close()
-                if exc.code == "moved" and self.attempts < 3:
-                    return
-                raise PickupStalled(f"{self.pickup.label} · 未找到可通行的同层步行点 · {exc}") from exc
-            if result is None:
-                return
-            self.close()
-            _, (_, via, inner) = result
-            self.used.append(via)
-            self.path = (via, inner)
-            self.still = now
-            self.previous = XYZ(f.x, f.y, f.z)
-            mover.log(f"{self.pickup.label} · 临时步行点 {self.attempts}/3 · "
-                      f"距目标 {via.flat(box):.1f} 米，高差 {via.y-box.y:+.2f} 米")
-        here = XYZ(f.x, f.y, f.z)
-        if self.previous is None or self.previous.flat(f) >= .28:
-            self.still, self.previous = now, here
-        if self.path:
-            goal = self.path[0]
-            if goal.flat(f) <= .42 and abs(f.y-goal.y) <= .55:
-                mover.keys()
-                self.path = self.path[1:]
-                self.still, self.previous = now, here
-                if self.path:
-                    mover.log(f"{self.pickup.label} · 已到同层步行点，从侧面重新靠近")
-                return
-            if now-self.still < 1.05 and box.distance(f) < 3.6:
-                try:
-                    mover.keys(toward(f, goal))
-                    mover.d.pause(.09 if goal.flat(f) > 1 else .05)
-                finally:
-                    mover.keys()
-                return
-            self.close()
-        gap = box.distance(f)
-        if gap > 3 or abs(f.y-box.y) > 2.1:
-            return mover.walk_to_interaction(f, box, aim)
-        on_top = gap <= .4 or (gap <= 1.2 and f.y-box.y >= .35)
-        if self.still is not None and now-self.still < (.55 if on_top else 1.1):
-            if not on_top and not self.attempts:
-                return mover.walk_to_interaction(f, box, aim)
-            mover.keys()
-            return
+        elif now - self.started >= 12:
+            raise PickupStalled(f"{self.pickup.label} · 步行交互超过 12 秒，未确认领取")
+
+    def interrupt(self):
+        self.nest_anchor = None
+
+    def step(self, mover, f, sample):
         mover.keys()
-        if self.attempts >= 3:
-            raise PickupStalled(f"{self.pickup.label} · 三次步行换位仍没有交互提示")
-        self.attempts += 1
-        aim.reset()
-        mover.log(f"{self.pickup.label} · 未出现交互提示，检查附近地面 · 水平 {gap:.2f} 米，高差 {f.y-box.y:+.2f} 米")
+        box = self.pickup.box
+        if (not sample or not exploring(f) or f.world != box.world
+                or not f.forward or f.walk_enabled is False or f.network_tip or f.network_wait or not self.pickup.ready_on_foot(f, sample)
+                or sample.active.get(box.id) != box or box.id in sample.complete
+                or sample.ready == box.id or box.id in sample.choices):
+            self.nest_anchor = None
+            return
+        now = time.monotonic()
+        self.check_timeout(now)
+        # A nest may stop the hero without blocking the camera. Only count
+        # fresh positions after a real W tap, never the turn or an F animation.
+        watch_nest = box.kind.startswith("Egg") and not self.jumped and self.pickup.last_press is None
+        jump = False
+        if watch_nest and self.nest_anchor is not None:
+            since, seq, x, y, z = self.nest_anchor
+            if math.hypot(f.x-x, f.z-z) >= .15 or abs(f.y-y) >= .3:
+                self.nest_anchor = None
+            elif f.seq != seq and now - since >= 2:
+                jump = True
+        if now < self.next_step and not jump:
+            return
+        gap = box.distance(f)
+        # At the exact centre there is no bearing. A single short W gives
+        # the next frame a direction, even if the hero landed on the object.
+        if gap > .05 and not self.aim.align_point(f, box, mover.d.turn, lambda *_: None):
+            self.nest_anchor = None
+            return
+        if not self.steps:
+            mover.log(f"{self.pickup.label} · 按 W 靠近目标，等待交互提示 · 水平 {gap:.2f} 米")
+        self.steps += 1
         try:
-            self.probe = airpath.Passage(f, self.candidates(f), self.zones, kind="PICKUP")
-            self.probe.begin()
-        except airpath.QueryError as exc:
-            self.close()
-            raise PickupStalled(f"{self.pickup.label} · 无法核实步行点 · {exc}") from exc
+            mover.keys({ord("W")})
+            if jump:
+                self.jumped = True
+                self.nest_anchor = None
+                mover.log(f"{self.pickup.label} · 靠近时连续 2 秒未移动，向前跳一次越过鸟巢")
+                mover.keys({ord("W"), vk.VK_SPACE})
+            elif watch_nest and self.nest_anchor is None:
+                self.nest_anchor = time.monotonic(), f.seq, f.x, f.y, f.z
+            duration = .07 if gap <= 1.2 else .11 if gap <= 2.5 else .15
+            mover.d.pause(.12 if jump else duration)
+        finally:
+            mover.keys()
+        # Allow time for the selection feed to catch up, particularly at the lid.
+        self.next_step = time.monotonic() + (.3 if jump or gap <= 1.2 else .12)
 
 
 class PickupReached(Exception):
@@ -673,6 +709,7 @@ class ChestTravel(FixedController, ChestNavigation):
         # Only a live selection can interrupt a wait, never a stale pose.
         pickup = self.pickup
         if (not pickup or not exploring(frame) or frame.world != pickup.box.world
+                or frame.mounted and frame.foot_sweep and pickup.on_foot
                 or not frame.mounted and pickup.dismount_ms is None):
             return False
         sample = self.pickup_feed.sample(frame)
@@ -979,6 +1016,13 @@ class ChestTravel(FixedController, ChestNavigation):
         box = pickup.box
         if frame.world != box.world:
             return False
+        if pickup.on_foot and frame.foot_sweep and frame.mount_feet:
+            # Brake before the conventional last 4 m, which the fixed route
+            # deliberately leaves unchecked for mounted interactions.
+            if XYZ(*frame.mount_feet).distance(box) <= 12:
+                self.stop_motion(frame)
+                return True
+            return False
         if self._intercepted is pickup:
             self._intercepted = None
             if self.used_forward:
@@ -990,7 +1034,9 @@ class ChestTravel(FixedController, ChestNavigation):
         complete = box.id in sample.complete
         if not complete and sample.active.get(box.id) != box:
             return False
-        if pickup.can_land(frame, sample):
+        if pickup.can_land(frame, sample) or (
+                not complete and pickup.inside_mimic_core(box.distance(flight_feet(frame)))
+                and 0 <= flight_feet(frame).y - box.y <= pickup.height):
             self.stop_motion(frame)
             return True
         if not complete and sample.ready != box.id and box.id not in sample.choices:
@@ -1987,14 +2033,15 @@ class Collector:
     def collect(self, mover, f, box, zones, pickup=None):
         number = pickup.number if pickup else self.number_for(box)
         pickup = pickup or PickupInput(box, number)
-        with landing_preview(box, number), closing(FootRecovery(pickup, zones)) as foot_recovery:
-            collected = self._collect(mover, f, box, zones, pickup, number, foot_recovery)
+        with landing_preview(box, number):
+            collected = self._collect(mover, f, box, zones, pickup, number)
             if collected:
                 mover.d.mark_progress()
                 remember_station(mover.d, box.point)
             return collected
 
-    def _collect(self, mover, f, box, zones, pickup, number, foot_recovery):
+    def _collect(self, mover, f, box, zones, pickup, number):
+        walk = PickupWalk(pickup) if pickup.on_foot else None
         mover.pickup, mover.pickup_feed = pickup, self.feed
         end = time.monotonic() + 45
         approach = PickupApproach(box, zones)
@@ -2037,8 +2084,8 @@ class Collector:
                 retry_since = None
                 nearby_since = None
                 started = time.monotonic()
-                foot_recovery.close()
-                foot_recovery.started = None
+                if walk is not None:
+                    walk = PickupWalk(pickup)
                 f = mover.finish_battle(f)
                 end += time.monotonic() - started
                 missing = 0
@@ -2067,15 +2114,12 @@ class Collector:
                 if now >= receipt_deadline and not (sample and box.id in sample.complete):
                     self.log(f"宝箱 #{number} · 目标已清空，领取未确认，保留待复查")
                     return False
-            if pickup.on_foot and not cleared and exploring(f) and not f.mounted:
-                if foot_recovery.started is None:
-                    foot_recovery.started = now
+            if walk is not None and not cleared and exploring(f) and not f.mounted:
                 awaiting_result = (sample and pickup.last_press is not None
                                    and 0 <= sample.ms - pickup.last_press < 1800)
                 if not receipt_only and not awaiting_result:
-                    foot_recovery.check_timeout(now)
+                    walk.check_timeout(now)
             if not sample or not (receipt_only or (not cleared and exploring(f))):
-                foot_recovery.close()
                 mover.keys()
                 retry_since = None
                 f = mover.next(f)
@@ -2111,7 +2155,7 @@ class Collector:
                        and 0 <= sample.ms - pickup.last_press < PICKUP_RECEIPT_MS)
             if box.kind == "ChestEnemies":
                 if f.mounted:
-                    f = pickup.approach_landing(mover, f, sample)
+                    f = pickup.land(mover, f, sample)
                     aim.reset()
                     continue
                 if not f.mounted and (dist <= 8 or prompt or pickup.dismount_ms is not None or pending):
@@ -2122,16 +2166,12 @@ class Collector:
                                 and sample.ms-pickup.last_press < 1800)):
                         mover.keys()
                     elif prompt:
-                        foot_recovery.close()
                         mover.keys()
                         if pickup.presses >= PICKUP_ATTEMPTS:
                             raise PickupStalled(f"{pickup.label} · 多次确认交互未生效")
                         pickup.press(mover, sample, f)
                     elif dist <= 8:
-                        resumed = foot_recovery.step(mover, f, sample, aim)
-                        if resumed is not None:
-                            f = resumed
-                            continue
+                        walk.step(mover, f, sample)
                     else:
                         mover.keys()
                     f = mover.next(f)

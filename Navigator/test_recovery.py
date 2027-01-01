@@ -43,10 +43,72 @@ class MapRecoveryTests(TestCase):
         self.driver.key.assert_not_called()
         self.labels.close.assert_called_once()
 
-    def test_missing_area_label_reopens_only_the_confirmed_selector(self):
-        self.labels.choose.side_effect = [wm.MapTimeout("无按钮"), None, None]
-        self.assertIs(self.select([self.area, self.area, self.big, self.area, self.done]), self.done)
-        self.driver.key.assert_called_once_with(27)
+    def test_missing_area_label_retries_on_open_selector(self):
+        self.labels.choose.side_effect = [wm.MapTimeout("无按钮"), None]
+        self.assertIs(self.select([self.area, self.area, self.done]), self.done)
+        self.assertEqual([c.args[-1] for c in self.labels.choose.call_args_list],
+                         [model.WORLDS[101]] * 2)
+        self.driver.key.assert_not_called()
+
+    def test_world_label_drift_remeasures_in_place_before_switching_to_valley(self):
+        # The first hover shifts the label. Keep the current map open and
+        # use two fresh positions, then verify the new point before mouse-down.
+        city_map = replace(self.big, world=101, scene=101, seq=1)
+        selector = replace(self.area, world=101, seq=3)
+        valley = replace(self.big, world=101, scene=100, seq=4)
+        self.driver.click.side_effect = tracker.Driver.click.__get__(self.driver)
+        for background in (False, True):
+            with self.subTest(background=background):
+                labels = wm.MapLabels()
+                labels.start = Mock()
+                labels.close = Mock()
+                labels.sample = Mock(side_effect=[
+                    (1, (1804, 1018)), (2, (1804, 1018)), (3, (1804, 1028)),
+                    (4, (1804, 1028)), (5, (1804, 1028)), (6, (1804, 1028)),
+                    (7, (810, 530)), (8, (810, 530)), (9, (810, 530))])
+                self.driver.wait.side_effect = [city_map, replace(city_map, seq=2), selector, valley]
+                pressed = []
+                def press(key):
+                    pressed.append((key, *self.driver.move.call_args.args[1:]))
+                with (patch.object(wm, "MapLabels", return_value=labels),
+                      patch.object(tracker.background, "enabled", background),
+                      patch.object(tracker, "read", side_effect=[city_map, city_map, selector]),
+                      patch.object(tracker, "Inputs") as inputs):
+                    inputs.return_value.press.side_effect = press
+                    result = wm.select_world(self.driver, replace(city_map, seq=0), 100, self.log)
+                self.assertIs(result, valley)
+                self.assertEqual(pressed, [("left", 1804, 1028), ("left", 810, 530)])
+                self.driver.key.assert_not_called()
+                labels.close.assert_called_once()
+
+    def test_area_opens_during_cancelled_world_click(self):
+        self.labels.choose.side_effect = [wm.MapTimeout("切页"), None]
+        self.assertIs(self.select([self.big, self.area, self.done]), self.done)
+        self.assertEqual([c.args[-1] for c in self.labels.choose.call_args_list],
+                         ["世界地图", model.WORLDS[101]])
+        self.driver.key.assert_not_called()
+
+    def test_repeated_hover_rejection_does_not_toggle_map_or_escape(self):
+        for frame in (self.big, self.area):
+            with self.subTest(layer=frame.top_page):
+                self.labels.reset_mock()
+                self.labels.choose.side_effect = wm.MapTimeout("坐标已变化")
+                with self.assertRaisesRegex(wm.MapTimeout, "连续 3 次"):
+                    self.select([replace(frame, seq=i) for i in range(20, 23)])
+                self.assertEqual(self.labels.choose.call_count, 3)
+                self.driver.key.assert_not_called()
+
+    def test_map_reappears_during_city_recheck_no_toggle(self):
+        city = replace(self.big, mode="play", top_page=wm.CITY)
+        self.assertIs(self.select([city, self.area, self.done]), self.done)
+        self.driver.key.assert_not_called()
+        self.labels.choose.assert_called_once_with(self.driver, self.area, model.WORLDS[101])
+
+    def test_open_map_only_after_two_world_hud_frames(self):
+        city = replace(self.big, mode="play", top_page=wm.CITY)
+        frames = [city, replace(city, seq=11), self.big, self.area, self.done]
+        self.assertIs(self.select(frames), self.done)
+        self.driver.key.assert_called_once_with(ord("M"))
 
     def test_target_loaded_after_timeout_no_duplicate_click(self):
         self.assertIs(self.select([self.area, wm.MapTimeout("加载慢"), self.done]), self.done)

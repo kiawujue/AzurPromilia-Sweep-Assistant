@@ -1,4 +1,4 @@
-"""Exercise walking off an object without touching the live session or input."""
+"""Test direct pickup movement without live input or a game session."""
 from dataclasses import replace
 from unittest import TestCase
 from unittest.mock import Mock, call, patch
@@ -18,78 +18,243 @@ class PickupRecoveryTests(TestCase):
         self.box = chests.Chest(101, 5, "ChestEnemies", 0, 100, 0)
         self.egg = eggs.Egg(101, 5, "EggRare", 0, 100, 0)
         self.mover = Mock(zones=())
-        self.aim = Mock()
         self.now = 0
         self.enterContext(patch.object(chests.time, "monotonic", side_effect=lambda: self.now))
-        self.enterContext(patch.object(airpath.route_preview, "write"))
-        self.enterContext(patch.object(airpath.Passage, "close"))
 
-    def start(self, pickup):
-        recovery = chests.FootRecovery(pickup, ())
-        self.sample = chests.Sample(1000, 0, {5:pickup.box}, set())
-        self.now = 0
-        recovery.step(self.mover, self.top, self.sample, self.aim)
-        self.now = .6
-        recovery.step(self.mover, self.top, self.sample, self.aim)
-        self.assertEqual(recovery.probe.kind, "PICKUP")
-        return recovery
+    def hovering(self, pickup):
+        frame = replace(self.top, mount=6, grounded=False, mount_feet=(1.45,102.6,0),
+                        mount_speed=0, motion_ms=1300)
+        sample = chests.Sample(1300, 5, {5:pickup.box}, set())
+        feed = Mock()
+        feed.sample.return_value = sample
+        mover = chests.Collector(feed, True, Mock()).mover(Mock())
+        mover.pickup, mover.pickup_feed = pickup, feed
+        mover.keys = Mock()
+        mover.dismount = Mock(return_value=self.top)
+        pickup.hover = (1000, 1.45, 0)
+        return mover, frame, sample
 
-    def reply(self, r, y=100):
-        data = f"{r.probe.token} GLIDE DIRECT 3|0 101.1 0|0 {y} 2.55|0 100 1.15"
-        return replace(self.top, airpath=data)
-
-    def test_walk_out_then_back_and_cancel_on_prompt(self):
+    def test_wall_prompt_does_not_stop_approach_or_authorize_dismount(self):
         for pickup in (chests.PickupInput(self.box, 1), eggs.EggInput(self.egg, 1)):
-            r = self.start(pickup)
-            self.mover.reset_mock()
-            r.step(self.mover, self.reply(r), self.sample, self.aim)
-            self.assertIn(call({ord("W")}), self.mover.keys.call_args_list)
-            side = replace(self.top, z=2.55, y=100)
-            self.now = 1
-            r.step(self.mover, side, self.sample, self.aim)
-            r.step(self.mover, side, self.sample, self.aim)
-            self.assertIn(call({ord("S")}), self.mover.keys.call_args_list)
-            self.mover.reset_mock()
-            r.step(self.mover, side, replace(self.sample, ready=5), self.aim)
-            self.assertIsNone(r.path)
-            self.mover.keys.assert_called_once_with()
-            self.mover.d.key.assert_not_called()
+            mover, f, sample = self.hovering(pickup)
+            mover._approaching = True
+            self.assertFalse(mover._prompt_tick(f))
+            mover.keys.assert_not_called()
+            self.assertTrue(mover.fixed_interaction(replace(f, mount_feet=(11,102,0))))
+            self.assertFalse(mover.fixed_interaction(replace(f, mount_feet=(14,102,0))))
+            # Only the four directions on the open side of #10001258 fit.
+            def probe(frame, points, mode):
+                if mode == "PERCH":
+                    if len(points) == 3:
+                        return frame, []
+                    self.assertEqual(len(points), 50)
+                    return frame, points[10:14]
+                self.assertEqual(mode, "SHORTCUT")
+                start, end = points
+                self.assertLess(end.x, -.4)
+                self.assertLess(end.z, -.9)
+                return frame, airpath.PassagePlan((start, chests.XYZ(1,106,-4), end))
+            mover.passage_query = Mock(side_effect=probe)
+            mover.track_chest_path = Mock(return_value=f)
+            pickup.land(mover, f, sample)
+            mover.dismount.assert_not_called()
+            mover.d.key.assert_not_called()
+            path = mover.track_chest_path.call_args.args[0]
+            self.assertEqual(len(path.points), 3)
+            self.assertTrue(path.surveyed)
+            end = path.end
+            safe = replace(f, mount_feet=(end.x,end.y,end.z), motion_ms=1500)
+            pickup.hover = (1300,end.x,end.z)
+            mover.passage_query = Mock(return_value=(safe, [end]))
+            self.assertIs(pickup.land(mover, safe, sample), self.top)
+            allowed = mover.dismount.call_args.kwargs["only_if"]
+            self.assertTrue(allowed(safe))
+            self.assertFalse(allowed(f))
+            self.assertFalse(allowed(replace(safe, mount_speed=2)))
+            mover.d.key.assert_not_called()
 
-    def test_reject_wrong_floor_or_stale_position(self):
-        r = self.start(chests.PickupInput(self.box, 1))
-        for f in (self.reply(r, 99), replace(self.reply(r), x=1)):
+    def test_blocked_turn_uses_checked_slide_and_reprobes_before_landing(self):
+        pickup = eggs.EggInput(self.egg, 1)
+        mover, f, sample = self.hovering(pickup)
+        out = replace(f, mount_feet=(4,102.6,0))
+        mover.passage_query = Mock(side_effect=[(f, []), (f,[chests.XYZ(1.4,102.6,0)]),
+            airpath.QueryError("launch"), (f,(1,chests.XYZ(*f.mount_feet)))])
+        mover.slide_exit = Mock(return_value=out)
+        self.assertIs(pickup.land(mover, f, sample), out)
+        self.assertEqual([c.args[-1] for c in mover.passage_query.call_args_list],
+                         ["PERCH", "PERCH", "SHORTCUT", "EXIT"])
+        mover.slide_exit.assert_called_once()
+        self.assertIsNone(pickup.hover)
+        mover.dismount.assert_not_called()
+
+    def test_no_floor_timeout_or_obsolete_target_never_dismounts(self):
+        pickup = chests.PickupInput(self.box, 1)
+        mover, f, sample = self.hovering(pickup)
+        mover.passage_query = Mock(return_value=(f, []))
+        with self.assertRaisesRegex(chests.RetrySegment, "有支撑"):
+            pickup.land(mover, f, sample)
+        self.assertIsNone(mover.retry_watch)
+        mover.passage_query.return_value = f, [chests.XYZ(*f.mount_feet)]
+        mover.pickup_feed.sample.return_value = replace(sample, complete={5})
+        pickup.land(mover, f, sample)
+        self.now = 21
+        with self.assertRaisesRegex(chests.RetrySegment, "超时"):
+            pickup.land(mover, f, sample)
+        mover.dismount.assert_not_called()
+        mover.d.key.assert_not_called()
+
+    def test_perch_reply_cannot_include_target_or_unchecked_positions(self):
+        mover, f, _ = self.hovering(eggs.EggInput(self.egg, 1))
+        start = chests.XYZ(*f.mount_feet)
+        probes = [start, start, chests.XYZ(-1.4,102.6,0), chests.XYZ(0,100,0)]
+        q = airpath.Passage(f, probes, kind="PERCH")
+        q.deadline = float("inf")
+        self.assertEqual(q.check(replace(f,airpath=q.token+" PERCH 01")), [probes[2]])
+        for msg in ("PERCH 101", "PADS 11", "PERCH x0"):
             with self.assertRaises(airpath.QueryError):
-                r.probe.check(f)
-        self.assertIsNone(r.probe.check(self.top))
+                q.check(replace(f,airpath=q.token+" "+msg))
 
-    def test_stop_when_battle_or_target_disappears(self):
-        for f, removed in ((replace(self.top, in_battle=True), False), (self.top, True)):
-            r = self.start(eggs.EggInput(self.egg, 1))
-            if removed:
-                self.sample.active.clear()
-            r.step(self.mover, f, self.sample, self.aim)
-            self.assertIsNone(r.probe)
-            self.mover.d.pause.assert_not_called()
+    def test_mimic_coasts_into_core_then_nudges_out_and_rechecks_before_t(self):
+        p = chests.PickupInput(self.box, 5)
+        sample = chests.Sample(1000, 5, {5:self.box}, set())
+        self.mover.dismount.return_value = self.top
+        def step(stamp, gap, speed=0):
+            f = replace(self.top, mount=6, grounded=False, motion_ms=stamp,
+                        mount_feet=(gap, 103.86, 0), mount_speed=speed)
+            p.approach_landing(self.mover, f, replace(sample, ms=stamp))
+            return f
+        step(1000, 1.76, 3)
+        step(1100, 1.15)
+        core = step(1200, .72)
+        self.mover.keys.assert_any_call({ord("D")})
+        step(1500, 1.0)
+        step(1700, 1.4)
+        step(1800, 1.43)
+        self.mover.dismount.assert_not_called()
+        stable = step(1900, 1.42)
+        self.mover.dismount.assert_called_once()
+        allowed = self.mover.dismount.call_args.kwargs["only_if"]
+        self.assertTrue(allowed(stable))
+        self.assertFalse(allowed(core))
+        self.assertFalse(allowed(replace(stable, mount_speed=3)))
+        self.assertFalse(allowed(replace(stable, mount_feet=(2.1, 101, 0))))
 
-    def test_timeout_even_if_character_moves(self):
-        r = self.start(eggs.EggInput(self.egg, 1))
-        self.now = 12
-        with self.assertRaises(chests.PickupStalled):
-            r.step(self.mover, replace(self.top, x=.5), self.sample, self.aim)
-        self.assertIsNone(r.probe)
+    def test_core_including_exact_centre_moves_out_not_down(self):
+        for x in (0, .8, -.8):
+            p = chests.PickupInput(self.box, 1)
+            sample = chests.Sample(1000, 5, {5:self.box}, set())
+            frame = replace(self.top, mount=6, mount_feet=(x, 101, 0), mount_speed=0)
+            p.approach_landing(self.mover, frame, sample)
+            self.mover.dismount.assert_not_called()
+            self.assertEqual(self.mover.keys.call_args_list[-2], call({ord("D" if x >= 0 else "A")}))
+            self.mover.keys.assert_called_with()
 
-    def test_three_stalled_sides_are_bounded(self):
-        r = self.start(chests.PickupInput(self.box, 1))
-        for i in range(3):
-            via = r.probe.points[1]
-            end = chests.XYZ(via.x/2, 100, via.z/2)
-            r.probe.check = Mock(return_value=("DIRECT", (r.probe.points[0], via, end)))
-            r.step(self.mover, self.top, self.sample, self.aim)
-            self.now += 1.2
-            if i < 2:
-                r.step(self.mover, self.top, self.sample, self.aim)
-                self.assertNotIn(via, r.probe.points)
-            else:
-                with self.assertRaises(chests.PickupStalled):
-                    r.step(self.mover, self.top, self.sample, self.aim)
-        self.assertEqual(r.attempts, 3)
+    def test_sixth_mimic_turns_walks_and_only_presses_f_on_selection(self):
+        # At 0.96 m and +0.37 m the previous approach skipped walking entirely.
+        beside = replace(self.top, x=-.96, y=100.37, seq=1)
+        aligned = replace(beside, forward=(1, 0, 0), seq=2)
+        arrived = replace(aligned, x=-.55, seq=3)
+        self.mover.next.side_effect = [aligned, arrived, replace(arrived, seq=4)]
+        commands = []
+        self.mover.d.turn.side_effect = lambda dx: commands.append("turn")
+        self.mover.keys.side_effect = lambda held=(): commands.append("W" if held else "up")
+        self.mover.d.key.side_effect = lambda key: commands.append(chr(key))
+        sample = chests.Sample(1000, 0, {5:self.box}, set())
+        feed = Mock()
+        feed.sample.side_effect = [sample, replace(sample, ms=1100, ready=7),
+                                   replace(sample, ms=1300, ready=5),
+                                   replace(sample, ms=1450, active={}, complete={5})]
+        collector = chests.Collector(feed, True, Mock())
+        with patch("chests.landing_preview"), patch("chests.remember_station"):
+            self.assertTrue(collector.collect(self.mover, beside, self.box, (),
+                                              chests.PickupInput(self.box, 6)))
+        self.assertEqual([c for c in commands if c != "up"], ["turn", "W", "F"])
+        self.assertEqual(commands[commands.index("F")-1], "up")
+        self.mover.d.transfer.assert_not_called()
+        self.mover.board.assert_not_called()
+
+    def walk(self, pickup, times, *, x=0, z=-.96, last=None):
+        walk = last or chests.PickupWalk(pickup)
+        for t in times:
+            self.now = t
+            frame = replace(self.top, x=x, y=100, z=z, seq=100+int(t*1000))
+            sample = chests.Sample(frame.seq, 0, {5:pickup.box}, set())
+            walk.step(self.mover, frame, sample)
+        return walk
+
+    def jumps(self):
+        return self.mover.keys.call_args_list.count(call({ord("W"), chests.vk.VK_SPACE}))
+
+    def test_egg_jumps_after_two_seconds_not_before_and_only_once(self):
+        pickup = eggs.EggInput(self.egg, 1)
+        w = self.walk(pickup, [0, .4, .8, 1, 1.5, 1.99])
+        self.assertEqual(self.jumps(), 0)
+        self.walk(pickup, [2], last=w)
+        self.assertEqual(self.jumps(), 1)
+        self.walk(pickup, [2.1, 3, 4.1, 6], last=w)
+        self.assertEqual(self.jumps(), 1)
+        self.mover.keys.assert_called_with()
+        self.mover.d.key.assert_not_called()
+
+    def test_egg_walk_jump_land_then_f_on_fresh_selection(self):
+        self.mover.pickup = eggs.EggInput(self.egg, 1)
+        beside = replace(self.top, y=100, z=-.96, seq=0)
+        feed = Mock()
+        def read(frame):
+            return eggs.Sample(1000 + frame.seq*100, 5 if frame.seq >= 21 else 0, {5:self.egg}, set())
+        def advance(after, **kwargs):
+            seq = after + 1
+            self.assertLessEqual(seq, 22)
+            self.now = seq / 10
+            return replace(beside, seq=seq, grounded=seq != 21)
+        feed.sample.side_effect = read
+        self.mover.d.wait.side_effect = advance
+        with patch("eggs.finish_animation", return_value=beside) as finish:
+            self.assertIs(eggs._collect(self.mover, feed, self.egg, 1, beside), beside)
+        self.assertEqual(self.jumps(), 1)
+        self.mover.d.key.assert_called_once_with(ord("F"))
+        self.assertEqual(self.mover.pickup.last_press, 3200)
+        self.mover.keys.assert_called_with()
+        finish.assert_called_once()
+
+    def test_motion_restarts_egg_watch_and_prompt_cancels_jump(self):
+        pickup = eggs.EggInput(self.egg, 1)
+        w = self.walk(pickup, [0, .5, 1])
+        self.walk(pickup, [1.5, 2, 3.49], z=-.65, last=w)
+        self.assertEqual(self.jumps(), 0)
+        self.now = 3.5
+        w.step(self.mover, replace(self.top, seq=9000, z=-.65, y=100),
+               chests.Sample(4000, 5, {5:self.egg}, set()))
+        self.mover.keys.assert_called_with()
+        self.assertEqual(self.jumps(), 0)
+        self.walk(pickup, [3.6, 4, 5], z=-.65, last=w)
+        self.assertEqual(self.jumps(), 0)
+
+    def test_never_jump_for_mimic_or_after_pressing_f(self):
+        for pickup in (chests.PickupInput(self.box, 1), eggs.EggInput(self.egg, 1, last_press=10)):
+            self.walk(pickup, [0, .4, .8, 1.2, 1.6, 2, 2.4, 3])
+            self.assertEqual(self.jumps(), 0)
+
+    def test_no_input_on_unsafe_or_stale_pickup(self):
+        for pickup in (chests.PickupInput(self.box, 1), eggs.EggInput(self.egg, 1)):
+            w = chests.PickupWalk(pickup)
+            sample = chests.Sample(1000, 0, {5:pickup.box}, set())
+            for changes in ({"grounded":False}, {"walk_enabled":False}, {"in_battle":True},
+                            {"network_wait":True}, {"world":100}, {"mount":6}):
+                w.step(self.mover, replace(self.top, **changes), sample)
+            w.step(self.mover, self.top, replace(sample, active={}))
+            w.step(self.mover, self.top, replace(sample, complete={5}))
+        self.mover.d.pause.assert_not_called()
+        self.mover.d.turn.assert_not_called()
+        self.mover.d.key.assert_not_called()
+
+    def test_direct_approach_uses_full_timeout_and_releases_w_on_cancel(self):
+        for pickup in (chests.PickupInput(self.box, 1), eggs.EggInput(self.egg, 1)):
+            w = self.walk(pickup, [0, 1, 2, 3, 5, 8, 10, 11.9])
+            with self.assertRaises(chests.PickupStalled):
+                self.walk(pickup, [12], last=w)
+            self.mover.keys.assert_called_with()
+        self.mover.d.pause.side_effect = RuntimeError("停止")
+        with self.assertRaisesRegex(RuntimeError, "停止"):
+            self.walk(chests.PickupInput(self.box, 1), [0], z=0)
+        self.mover.keys.assert_called_with()

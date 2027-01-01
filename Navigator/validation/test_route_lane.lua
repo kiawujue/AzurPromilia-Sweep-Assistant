@@ -465,20 +465,22 @@ do
     vertical(V(0,21.01,0),false)
     local overlap=corridor('P 0 10 0\nP 10 10 0','P 0 16 0\nP 10 16 0')
     overlap(V(5,16,0),false)
-    local function check(row,n)
+    local function check(row,n,core)
         local leg={meshes={}}
         local drawn={}
         local commands=setmetatable({DrawMesh=function(_,m) drawn[#drawn+1]=m end},{__index=function()return noop end})
         local s={leg=leg,legs={fixed=leg},surface={width=1,height=1},commands=commands,colors={B={}}}
         local build,render=compile(stub,engine,E,noop,s,lane)
         build(row)
-        assert(#leg.meshes==2)
+        assert(#leg.meshes==(core and 3 or 2))
         assert(leg.zone.outside.vertices[8*n-1] and not leg.zone.outside.vertices[8*n])
         return function(offset,expected)
             drawn={}
             hero.characterMovement=body(leg.zone.pos+offset,.35,1.8)
             render(s,{},1,1)
             if not expected then assert(#drawn==0)
+            elseif core then
+                assert(#drawn==2 and drawn[1]==leg.zone.core and drawn[2]==leg.zone[expected])
             else assert(#drawn==1 and drawn[1]==leg.zone[expected]) end
         end
     end
@@ -504,7 +506,7 @@ do
             {__index=function()return noop end})
         local s={leg=leg,legs={nearby=leg},surface={width=1,height=1},commands=commands,colors={B={}}}
         local build,render=compile(stub,engine,E,noop,s,lane)
-        build('Z C 0 10 0 1.5 5\nZ C 50 10 0 6 10\nZ C 100 10 0 6 10')
+        build('Z C 0 10 0 1.8 5\nZ C 50 10 0 6 10\nZ C 100 10 0 6 10')
         assert(#leg.meshes==4 and #leg.nearby==3)
         local function probe(p,index,side)
             drawn={}
@@ -519,8 +521,8 @@ do
             probe(V(15,10,0),1,'outside')
             probe(V(15.01,10,0))
             probe(V(12,19.01,0))
-            probe(V(1.5,15,0),1,'inside')
-            probe(V(1.51,15,0),1,'outside')
+            probe(V(1.8,15,0),1,'inside')
+            probe(V(1.81,15,0),1,'outside')
             probe(V(56,20,0),2,'inside')
             probe(V(56.01,20,0),2,'outside')
             probe(V(50,9.99,0),2,'outside')
@@ -529,6 +531,13 @@ do
         s.legs.fixed={meshes={}}
         probe(V(0,11,0))
     end
+    local annulus=check('Z C 405 225 -127 2 5 0.8',48*2+4,true)
+    annulus(V(0,2,0),'outside')
+    annulus(V(.8,2,0),'outside')
+    annulus(V(.81,2,0),'inside')
+    annulus(V(2,5,0),'inside')
+    annulus(V(2.01,2,0),'outside')
+    annulus(V(1.4,5.01,0),'outside')
     local cylinder=check('Z C 405 225 -127 2 5',48*2+4)
     cylinder(V(1.59,2.33,0),'inside')
     cylinder(V(2,5,0),'inside')

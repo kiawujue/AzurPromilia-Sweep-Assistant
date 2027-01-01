@@ -424,8 +424,11 @@ class FixedSweepTests(TestCase):
         for box in (Egg(100,7,"EggPlain",25,17,-3), Chest(100,7,"ChestEnemies",25,17,-3),
                     Chest(100,7,"ChestSilver",25,17,-3)):
             request = Request(f,box.point,4,(),chest_number=1)
-            radius = 1.5 if isinstance(box, Egg) else 2
+            radius = 1.8 if isinstance(box, Egg) else 2
             zone = f"Z C 25.000 17.000 -3.000 {radius} 5"
+            if box.kind == "ChestEnemies":
+                zone += " 0.8"
+                self.assertIn(zone, route_preview.nearby_zones("100", [box.point]))
             self.assertEqual(zone in request.overlay,box.kind!="ChestSilver")
             request.close()
             with landing_preview(box,1):

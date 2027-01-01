@@ -16,12 +16,11 @@ class MapTimeout(DeferredStep):
 
 
 def ready(frame, world):
-    return (frame.top_page == BIG and frame.mode == "map" and frame.scene == world
-            and bool(frame.nodes) and not frame.detail and not frame.network_tip)
+    return selectable(frame, BIG) and frame.scene == world and bool(frame.nodes)
 
 
 def selectable(frame, page):
-    return (frame.top_page == page and not frame.network_tip
+    return (frame.top_page == page and not frame.network_tip and not frame.network_wait
             and (page == AREA or (frame.mode == "map" and not frame.detail)))
 
 
@@ -49,7 +48,8 @@ class MapLabels(Endpoint):
         reason = "未收到新样本"
         end = time.monotonic() + 6
         while time.monotonic() < end:
-            driver.pause(0.06)
+            # Let the opening animation settle before using the first pair.
+            driver.pause(0.22 if previous is None else 0.09)
             try:
                 stamp, point = self.sample(page, name)
             except (ValueError, OSError) as exc:
@@ -60,19 +60,31 @@ class MapLabels(Endpoint):
                 previous, reason = None, "按钮超出游戏窗口"
                 continue
             if previous and stamp > previous[0] and math.dist(previous[1], point) <= 2:
+                reason = "未取得最新页面，或网络状态发生变化"
+
                 def unchanged(current):
+                    nonlocal reason
                     if (not selectable(current, page) or current.world != frame.world
-                            or (current.width, current.height) != (frame.width, frame.height)
                             or (page == BIG and current.scene != frame.scene)):
+                        reason = (f"页面 {current.top_page} · 模式 {current.mode} · "
+                                  f"地图 {current.scene} · 详情 {int(current.detail)}")
+                        return False
+                    if (current.width, current.height) != (frame.width, frame.height):
+                        reason = "游戏窗口尺寸变化"
                         return False
                     try:
                         latest, at = self.sample(page, name)
-                        return latest >= stamp and math.dist(at, point) <= 2
-                    except (OSError, ValueError):
+                    except (OSError, ValueError) as exc:
+                        reason = str(exc) if isinstance(exc, ValueError) else "按钮数据暂不可读"
                         return False
+                    if latest < stamp or math.dist(at, point) > 2:
+                        reason = f"坐标已变化 {point} → {at}" if latest >= stamp else "按钮样本已回退"
+                        return False
+                    return True
+
                 if driver.click(frame, point, verify=unchanged):
                     return
-                raise MapTimeout(f"点击「{name}」前页面或坐标已变化，取消点击")
+                raise MapTimeout(f"取消点击「{name}」 · {reason}")
             reason = "样本未更新" if previous and stamp == previous[0] else "坐标尚未稳定"
             previous = stamp, point
         raise MapTimeout(f"未识别到稳定的「{name}」按钮 · {reason}")
@@ -100,45 +112,41 @@ class MapLabels(Endpoint):
 def select_world(driver, page, world, log=print):
     labels = MapLabels()
     target = WORLDS[world]
-    reset = None
+
+    def known(f):
+        return (selectable(f, AREA)
+                or (selectable(f, BIG) and f.scene in WORLDS and bool(f.nodes))
+                or (f.mode == "play" and f.top_page == CITY and not f.network_tip and not f.network_wait))
+
     try:
         labels.start()
         for attempt in range(1, 4):
             try:
-                # The region selector itself reports mode=busy. Only its top
-                # page identifies it. Never dismiss an unrelated overlay.
-                page = driver.wait(
-                    lambda f: not f.network_tip and
-                    (selectable(f, AREA) or (selectable(f, BIG) and f.nodes)
-                     or (f.mode == "play" and f.top_page == CITY)),
-                    5, "等待大地图或选区页超时", after=page.seq, timeout_error=MapTimeout)
-                if ready(page, world):
-                    return page
-                if page.top_page == reset:
-                    log(f"跨图 · 重新打开{target}所在的地图选择页")
-                    driver.key(27 if reset == AREA else ord("M"))
-                    page = driver.wait(
-                        lambda f: not f.network_tip and ((selectable(f, BIG) and reset == AREA)
-                            or (f.mode == "play" and f.top_page == CITY)),
-                        4, "地图未按预期收起", after=page.seq, timeout_error=MapTimeout)
-                reset = None
+                # Always resume from the observed layer. Closing a layer here
+                # restarts its animation and can undo a delayed transition.
+                page = driver.wait(known, 5, "等待大地图或选区页超时",
+                                   after=page.seq, timeout_error=MapTimeout)
                 if page.top_page == CITY:
-                    driver.key(ord("M"))
-                    page = driver.wait(lambda f: selectable(f, BIG) and f.nodes, 6,
-                                       "未能重新打开大地图", after=page.seq, timeout_error=MapTimeout)
+                    # M toggles the map. Recheck after a short transition before
+                    # opening it, in case the selector or destination arrived.
+                    driver.pause(.2)
+                    page = driver.wait(known, 4, "打开地图前未确认当前页面",
+                                       after=page.seq, timeout_error=MapTimeout)
+                    if page.top_page == CITY:
+                        driver.key(ord("M"))
+                        page = driver.wait(lambda f: known(f) and f.top_page != CITY, 6,
+                                           "未能重新打开大地图", after=page.seq, timeout_error=MapTimeout)
                 if ready(page, world):
                     return page
                 if page.top_page == BIG:
-                    reset = BIG
                     labels.choose(driver, page, "世界地图")
-                    reset = None
-                    page = driver.wait(lambda f: selectable(f, AREA) or ready(f, world), 4,
+                    log("跨图 · 已点击「世界地图」，等待选区页")
+                    page = driver.wait(lambda f: selectable(f, AREA) or ready(f, world), 6,
                                        "点击世界地图后未进入选区页", after=page.seq, timeout_error=MapTimeout)
                     if ready(page, world):
                         return page
-                reset = AREA
                 labels.choose(driver, page, target)
-                reset = None
+                log(f"跨图 · 已选择「{target}」，等待目标地图和节点就绪")
                 return driver.wait(lambda f: ready(f, world), 12,
                                    f"点击「{target}」后目标地图或节点未就绪",
                                    after=page.seq, timeout_error=MapTimeout)

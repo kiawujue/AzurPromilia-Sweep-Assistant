@@ -22,9 +22,9 @@ do
             return nativeNetwork(world,coords,kind=='NETWORKZ')
         end
         local checking=kind=='SWEEP' or kind=='CROSS' or kind=='MEND' or kind=='STRIDE' or kind=='NOSE'
-            or kind=='PADS' or kind=='REJOIN' or kind=='ROUTES'
+            or kind=='PADS' or kind=='PERCH' or kind=='REJOIN' or kind=='ROUTES'
             or kind=='FINISH' or kind=='OPTIONS' or kind=='AHEAD' or kind=='GLIDE' or kind=='BOARD'
-            or kind=='LAND' or kind=='HYBRID' or kind=='EXIT' or kind=='PICKUP' or kind=='WALKTO' or kind=='SHORTCUT' or kind=='PREFIX'
+            or kind=='LAND' or kind=='HYBRID' or kind=='EXIT' or kind=='WALKTO' or kind=='SHORTCUT' or kind=='PREFIX'
         assert(live==checking)
         assert(checking or kind=='FLY' or kind=='WALK' or kind=='EDIT' or kind=='FIX' or kind=='GRAPH'
                or kind=='TRACE' or kind=='DOCK' or kind=='DROP' or kind=='DEPART' or kind=='HIKE'
@@ -60,7 +60,7 @@ do
                 assert(args[8]==4 and n<=(kind=='ROUTES' and 126 or 96))
                 options.sweep=kind
                 if kind=='LAND' or kind=='HYBRID' then options.canDrop=canDrop end
-                if kind=='HYBRID' or kind=='STRIDE' or kind=='PICKUP' or kind=='WALKTO' or
+                if kind=='HYBRID' or kind=='STRIDE' or kind=='WALKTO' or
                     ((kind=='GLIDE' or kind=='BOARD') and not h.entity.data.OnMount) then
                     local _,height=body()
                     if height then options.wadeDepth=height*wadeRatio end

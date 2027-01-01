@@ -1249,16 +1249,6 @@ class Travel:
         self.keys()
         self.walk_watch = WalkWatch()
 
-    def walk_to_interaction(self, frame, target, aim):
-        """Short on-foot finish. Keep the same displacement watch as a route."""
-        if not frame.forward or math.hypot(frame.x-target.x, frame.z-target.z) <= .35:
-            self.keys()
-        elif aim.align_point(frame, target, self.d.turn, lambda *_: None):
-            self.keys({ord("W")})
-        else:
-            self.keys()
-        return self.check_walk(frame, time.monotonic())
-
     def check_walk(self, frame, now, *, return_goal=None):
         if self.walk_watch.check(frame, now, bool(self.held & MOVE_DIRECTIONS)):
             direction = self.held & MOVE_DIRECTIONS

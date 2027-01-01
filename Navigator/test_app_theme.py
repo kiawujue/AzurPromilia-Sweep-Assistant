@@ -68,7 +68,7 @@ class WindowTests(TestCase):
             with patch.object(u.route_publisher, "publish") as publish:
                 u.route_publisher.update(p.chart, False, chest=True)
                 data = publish.call_args.args[0]
-                self.assertEqual(sum(row.endswith(" 1.5 5") for row in data.splitlines()), 4)
+                self.assertEqual(sum(row.endswith(" 1.8 5") for row in data.splitlines()), 4)
             colors = {"EggPlain":"#25405d","EggElement":"#8034bf","EggRare":"#145ec8","EggSpecial":"#cf2639"}
             for i, spot in enumerate(p.rows):
                 item = p.list.item(i,1)

@@ -7,7 +7,7 @@
 
 在《蓝色星原》的新芽山谷和弗利斯城邦，选择奇波、BOSS、宝箱或奇波蛋，预览路线后单独扫荡，也可以把四类目标排进同一个定时任务。
 
-**[下载 v1.5.3 · Windows x64](https://github.com/kiawujue/AzurPromilia-Sweep-Assistant/releases/download/v1.5.3/AzurPromilia-Sweep-Assistant-v1.5.3.exe) · [详细使用手册](Navigator/README.md) · [奇波进化与捕捉索引](Navigator/奇波进化与捕捉.md)**
+**[下载 v1.5.2 · Windows x64](https://github.com/kiawujue/AzurPromilia-Sweep-Assistant/releases/download/v1.5.2/AzurPromilia-Sweep-Assistant-v1.5.2.exe) · [详细使用手册](Navigator/README.md) · [奇波进化与捕捉索引](Navigator/奇波进化与捕捉.md)**
 
 **QQ 群 1121961344**　有什么问题，欢迎进群反馈。
 
@@ -15,14 +15,13 @@
 >
 > 游戏需要已加载 **AzurLua**。可[下载 AzurModToolbox v1.1.0（Windows x64）](https://github.com/kiawujue/AzurModToolbox/releases/download/v1.1.0/AzurModToolbox-v1.1.0-win-x64.zip)，按[管理器说明](https://github.com/kiawujue/AzurModToolbox#首次使用)在「设置 → 游戏与路径」中检查或安装 AzurLua，再启动游戏。管理器无需常驻。
 
-## v1.5.3 更新
-
-- **宝箱怪和奇波蛋**　站在目标上方或贴近后没有交互提示时，助手会在目标周围约 2.55 米处寻找高差不超过 0.65 米的可通行地面，步行离开再从侧面靠近。出现提示即停步，核对目标后再交互。
-- **限次重走**　最多尝试 3 次换位，步行交互等待上限为 12 秒。仍未恢复时复核目标，尝试从传送点重走一次。再次失败会保留未确认状态。奇波蛋按 F 后的结果等待也有独立时限。
-- **任务超时保护**　扫荡执行期间，连续 120 秒没有检测到新位置、页面变化、目标掉血或任务完成等进展时，助手会松键并停止当前任务。网络重连单独限时 180 秒。原有各阶段更短的超时和重试继续生效。
-
 ## v1.5.2 更新
 
+- 宝箱怪和奇波蛋在最后约 12 米减速，检查地面支撑、下降空间和墙体遮挡。脚下悬空或隔墙时，从周围 16 个方向、3 个高度寻找安全落点，贴墙时尝试侧移脱困。
+- 宝箱怪仅在水平距离大于 0.8 米、且不超过 2 米时降落。奇波蛋降落半径为 1.8 米。两者均在停稳后复查，落地后面向目标直接靠近，出现匹配的提示再按 F。靠近奇波蛋时若被鸟巢挡住约 2 秒，会尝试跳一次。
+- 寻找安全落点限时 20 秒，落地后的步行交互限时 12 秒。超时后进入任务重试流程。
+- 修复切换区域时反复打开世界地图和按 Esc 的问题。
+- **任务超时保护**　扫荡执行期间，连续 120 秒没有检测到新位置、页面变化、目标掉血或任务完成等进展时，助手会松键并停止当前任务。网络重连单独限时 180 秒。原有各阶段更短的超时和重试继续生效。
 - **菜单和家园恢复**　修复进家园时 Esc 未响应却提示地图数据无效的问题。短暂等待后用新帧确认仍在原页面，最多补按一次。仍无法打开菜单时，确认大世界安全后跳过本轮生产，继续扫荡。
 - **延迟处理**　家园库存延迟时重新订阅，普通状态和特技页面等待超时后追加一次只读复核。地图详情、暂停和恢复操作先确认页面，避免重复切换。对无法安全重试的错误提供处理建议。
 
@@ -48,7 +47,7 @@
 
 ## 第一次使用
 
-1. 下载 [AzurPromilia-Sweep-Assistant-v1.5.3.exe](https://github.com/kiawujue/AzurPromilia-Sweep-Assistant/releases/download/v1.5.3/AzurPromilia-Sweep-Assistant-v1.5.3.exe)，放进有写入权限的文件夹。程序已包含 Python 运行环境。升级前请退出旧版并备份同目录的 `UserData`，再把新版 EXE 放到原目录。
+1. 下载 [AzurPromilia-Sweep-Assistant-v1.5.2.exe](https://github.com/kiawujue/AzurPromilia-Sweep-Assistant/releases/download/v1.5.2/AzurPromilia-Sweep-Assistant-v1.5.2.exe)，放进有写入权限的文件夹。程序已包含 Python 运行环境。升级前请退出旧版并备份同目录的 `UserData`，再把新版 EXE 放到原目录。
 2. 确认游戏已加载 AzurLua，进入大世界并关闭游戏地图。启动助手，按系统提示允许管理员权限，点击「连接游戏」选择前台或后台模式。
 3. 如果没有自动识别游戏，选择对应窗口。若提示找不到 AzurLua，点击「选择运行目录」，指定 AzurLua、游戏或管理器所在文件夹。
 4. 在「战斗方案」确认编队、动作和召唤坐骑的方式并保存。选择扫荡页面、地图和目标，勾选「游戏内显示路径」检查路线，再点「一键扫荡」。

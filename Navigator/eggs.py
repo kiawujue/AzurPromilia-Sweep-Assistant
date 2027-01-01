@@ -1,6 +1,5 @@
 """Dynamic Kibo eggs. The scanner and selection never use chest history."""
 import json
-from contextlib import closing
 import re
 from datetime import date
 from recovery import clock as time, wait_data
@@ -10,7 +9,6 @@ import chests
 import home_idle
 import rotation
 import sweep
-from aiming import Aim
 from fixed_sweep import distance, landing_preview, remember_station
 from model import BOSSES, DATA, WORLDS, Spot, transfer_nodes
 from travel import RetrySegment, MountUnavailable, flight_feet
@@ -132,11 +130,11 @@ def snapshot(driver, feed):
     return frame, sample
 
 
-def finish_animation(mover, feed, egg, f, *, recovery=None):
+def finish_animation(mover, feed, egg, f):
     """Retry an ignored F only while the same live pickup remains selected."""
     driver, pickup, log = mover.d, mover.pickup, mover.log
     pressed = pickup.last_press
-    aim = Aim()
+    walk = chests.PickupWalk(pickup)
     retry_since = None
     result_seen = False
     end = time.monotonic() + 24
@@ -172,17 +170,13 @@ def finish_animation(mover, feed, egg, f, *, recovery=None):
         # Reserve the final two seconds for a late receipt. A last-tick F
         # would leave no fresh sample to tell an ignored input from success.
         can_retry = not confirmed and not result_seen and not clicked and end - now > 2
-        if recovery:
-            # A vanished prompt can be a successful pickup animation. Wait for
-            # the receipt first and never move after seeing a result screen.
-            if (can_retry and s.ms-pressed >= 3000
-                    and s.active.get(egg.id) == egg and s.ready != egg.id and egg.id not in s.choices
-                    and chests.exploring(f) and pickup.ready_on_foot(f,s) and egg.distance(f) <= 3):
-                recovery.step(mover, f, s, aim)
-                mover.keys()
-                retry_since = None
-                continue
-            recovery.close()
+        # Wait for a delayed receipt before moving. Never walk after a result panel.
+        if (can_retry and s.ms-pressed >= 3000 and s.active.get(egg.id) == egg
+                and s.ready != egg.id and egg.id not in s.choices
+                and chests.exploring(f) and pickup.ready_on_foot(f, s) and egg.distance(f) <= 3):
+            walk.step(mover, f, s)
+            retry_since = None
+            continue
         # The key-up is not a receipt. A successful pickup normally hides
         # the prompt while the character animates. Never use a timer alone.
         if (can_retry and chests.exploring(f) and pickup.ready_on_foot(f, s)
@@ -241,54 +235,51 @@ def finish_animation(mover, feed, egg, f, *, recovery=None):
 
 
 def collect(mover, feed, egg, number, f):
-    with landing_preview(egg, number), closing(chests.FootRecovery(mover.pickup, mover.zones)) as recovery:
-        result = _collect(mover, feed, egg, number, f, recovery)
+    with landing_preview(egg, number):
+        result = _collect(mover, feed, egg, number, f)
         mover.d.mark_progress()
         remember_station(mover.d, egg.point)
         return result
 
 
-def _collect(mover, feed, egg, number, f, recovery):
+def _collect(mover, feed, egg, number, f):
     pickup = mover.pickup
+    walk = chests.PickupWalk(pickup)
     driver, log = mover.d, mover.log
-    aim = Aim()
     limit = time.monotonic() + 22
     try:
         while time.monotonic() < limit:
-            # A prompt observed during a walking recovery can already have
-            # sent F. Take ownership of the receipt before any further input.
+            # Once F is sent, wait for the receipt before any more input.
             if pickup.last_press is not None:
                 mover.keys()
-                recovery.close()
-                recovery.started = None
-                return finish_animation(mover, feed, egg, f, recovery=recovery)
+                return finish_animation(mover, feed, egg, f)
             if f.world != egg.world or f.mode != "play" or f.top_page != "pageMainCity":
                 raise RuntimeError("拾取前已离开大世界")
             if f.in_battle is True:
                 mover.keys()
-                recovery.close()
-                recovery.started = None
+                walk = chests.PickupWalk(pickup)
                 f = mover.finish_battle(f)
                 limit = time.monotonic() + 22
                 continue
             sample = feed.sample(f)
             if not f.mounted and chests.exploring(f) and not (sample and egg.id in sample.complete):
-                if recovery.started is None:
-                    recovery.started = time.monotonic()
-                recovery.check_timeout(time.monotonic())
+                walk.check_timeout(time.monotonic())
             if not sample or not chests.exploring(f):
+                walk.interrupt()
                 mover.keys()
             elif egg.id in sample.complete:
                 return f
             elif sample.active.get(egg.id) != egg:
                 raise RetrySegment("奇波蛋类型或位置已变化")
             elif f.mounted:
-                f = pickup.approach_landing(mover, f, sample)
+                walk.interrupt()
+                f = pickup.land(mover, f, sample)
                 continue
             elif not pickup.ready_on_foot(f, sample):
+                walk.interrupt()
                 mover.keys()
             elif sample.ready == egg.id or egg.id in sample.choices:
-                recovery.close()
+                walk.interrupt()
                 mover.keys()
                 pickup.press(mover, sample, f)
                 if pickup.last_press is not None:
@@ -296,10 +287,7 @@ def _collect(mover, feed, egg, number, f, recovery):
             elif egg.distance(f) > 10:
                 raise RetrySegment("下坐骑后离奇波蛋过远")
             else:
-                resumed = recovery.step(mover, f, sample, aim)
-                if resumed is not None:
-                    f = resumed
-                    continue
+                walk.step(mover, f, sample)
             # Only this loop can send F. The flight observer may stop W
             # on a prompt but must never interact during dismount/animation.
             f = driver.wait(after=f.seq, timeout=.5, msg="捡蛋时角色位置没有更新")

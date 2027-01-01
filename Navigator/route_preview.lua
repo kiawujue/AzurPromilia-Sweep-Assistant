@@ -135,7 +135,7 @@ do
             for _,leg in pairs(s.legs) do
                 if not leg.nearby then
                     for _,mesh in ipairs(leg.meshes) do
-                        if not zone or mesh~=zone.inside and mesh~=zone.outside then
+                        if not zone or mesh~=zone.inside and mesh~=zone.outside and mesh~=zone.core then
                             cb:DrawMesh(mesh,s.identity,s.solid,0,0)
                         end
                     end
@@ -153,7 +153,9 @@ do
                         inside=distance2<=z.radius^2
                     else
                         inside=flat<=z.radius^2 and dy>=0 and dy<=z.height
+                            and (not z.core or flat>(z.inner+1e-9)^2)
                     end
+                    if z.core then cb:DrawMesh(z.core,z.matrix or s.identity,s.solid,0,0) end
                     cb:DrawMesh(inside and z.inside or z.outside,z.matrix or s.identity,s.solid,0,0)
                 end
                 if zone then drawZone(zone,false)
@@ -335,16 +337,18 @@ do
         -- All idle markers of the same shape share two local-space meshes.
         -- The owning leg releases these meshes on edits and scene changes.
         local function landing(row)
-            local kind,x,y,z,r,h=row:match('^Z ([SC]) (%S+) (%S+) (%S+) (%S+) (%S+)$')
+            local kind,x,y,z,r,h,inner=row:match('^Z ([SC]) (%S+) (%S+) (%S+) (%S+) (%S+) ?(%S*)$')
             x,y,z,r,h=tonumber(x),tonumber(y),tonumber(z),tonumber(r),tonumber(h)
             if not (x and y and z and r and r>0 and r<=12 and h and
                     (kind=='S' and h==0 or kind=='C' and h>0 and h<=12)) then return end
+            inner=inner=='' and 0 or tonumber(inner)
+            if not inner or inner<0 or inner>=r or (inner>0 and kind~='C') then return end
             local leg,V=scene.leg,U.Vector3
             local preview=leg==scene.legs.nearby
             if leg.zone or (not preview and leg~=scene.legs.fixed) then return end
             local pos=V(x,y,z)
-            local shape=kind..':'..r..':'..h
-            local zone={pos=pos,radius=r,height=h}
+            local shape=kind..':'..r..':'..h..':'..inner
+            local zone={pos=pos,radius=r,height=h,inner=inner}
             if preview then
                 leg.nearby=leg.nearby or {}
                 leg.shapes=leg.shapes or {}
@@ -352,7 +356,7 @@ do
                 zone.matrix=U.Matrix4x4.Translate(pos)
                 local cached=leg.shapes[shape]
                 if cached then
-                    zone.inside,zone.outside=cached.inside,cached.outside
+                    zone.inside,zone.outside,zone.core=cached.inside,cached.outside,cached.core
                     return
                 end
                 leg.shapes[shape]=zone
@@ -364,6 +368,10 @@ do
             end
             zone.outside=tint(U.Color(1,.72,.16,.75))
             zone.inside=tint(U.Color(.17,1,.36,.9))
+            if inner>0 then
+                wire,breaks=outline(preview and V(0,0,0) or pos,inner,0,h)
+                zone.core=tint(U.Color(1,.2,.14,.90))
+            end
         end
         local function marker(id,kind,pos,name)
             local s=scene

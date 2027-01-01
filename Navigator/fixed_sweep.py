@@ -19,7 +19,8 @@ from travel import (Travel, REJOIN_RADIUS, FlightStalled, MountUnavailable, Retr
 ENGAGE_RADIUS = 6.0
 KIBO_LAND_HEIGHT = 10.0
 LAND_RADIUS = 2.0
-EGG_LAND_RADIUS = 1.5
+MIMIC_INNER_RADIUS = .8
+EGG_LAND_RADIUS = 1.8
 LAND_HEIGHT = 5.0
 KEYS = {"W": ord("W"), "A": ord("A"), "D": ord("D"), "S": ord("S"),
         "Space": vk.VK_SPACE, "LeftCtrl": vk.VK_CONTROL, "LeftShift": vk.VK_SHIFT}
@@ -48,7 +49,8 @@ def landing_row(goal, *, engage=False):
     if engage:
         return f"Z C {route_preview.xyz(goal)} {ENGAGE_RADIUS:g} {KIBO_LAND_HEIGHT:g}"
     if route_preview.is_chest(goal) and goal.kind != "ChestSilver":
-        return f"Z C {route_preview.xyz(goal)} {landing_radius(goal):g} {LAND_HEIGHT:g}"
+        inner = f" {MIMIC_INNER_RADIUS:g}" if goal.kind == "ChestEnemies" else ""
+        return f"Z C {route_preview.xyz(goal)} {landing_radius(goal):g} {LAND_HEIGHT:g}{inner}"
     return ""
 
 

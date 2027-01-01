@@ -165,7 +165,8 @@ class Eggs(TestCase):
 
     def test_egg_landing_cylinder_uses_feet_and_independent_bounds(self):
         p = eggs.EggInput(self.egg,1)
-        for x,y,dz,ok in [(1.5,5,0,True),(0,0,1.5,True),(1.51,2.33,0,False),(2,5,0,False),
+        for x,y,dz,ok in [(1.8,5,0,True),(0,0,1.8,True),(1.81,2.33,0,False),(2,5,0,False),
+                           (1.629,2.85,.128,True),(0,0,0,True),(.8,1,0,True),(.81,1,0,True),
                            (1.5,2,1.5,False),(2.01,1,0,False),(0,5.01,0,False),(0,-.01,0,False)]:
             f = replace(self.f,mount=6,x=21,y=85,foot_sweep=True,
                         mount_feet=(x,100+y,1+dz))
@@ -174,13 +175,13 @@ class Eggs(TestCase):
             mimic = chests.Chest(100,17,"ChestEnemies",0,100,1)
             selection = replace(self.sample,active={17:mimic})
             self.assertEqual(chests.PickupInput(mimic,1).can_land(f,selection),
-                             x*x+dz*dz <= 4 and 0 <= y <= 5)
+                             .8**2 < x*x+dz*dz <= 4 and 0 <= y <= 5)
         self.assertFalse(p.can_land(replace(self.f,mount=6),replace(self.sample,active={})))
 
-    def test_tree_arrival_dismounts_on_first_frame_without_centering_or_prompt(self):
+    def test_tree_arrival_checks_support_after_braking_without_centering_or_prompt(self):
         feed = Mock()
         s = replace(self.sample,ready=0)
-        feed.sample.side_effect=[s,s,replace(s,ms=1300,ready=17)]
+        feed.sample.side_effect=[s,s,s,s,replace(s,ms=1500,ready=17)]
         mover = chests.Collector(feed,True,Mock()).mover(self.driver)
         mover.pickup = eggs.EggInput(self.egg,3)
         mover.pickup_feed = feed
@@ -189,14 +190,20 @@ class Eggs(TestCase):
         mover.used_forward = True
         f = replace(self.f,mount=6,foot_sweep=True,mount_speed=9,
                     mount_feet=(1.49,102.33,1),grounded=False)
-        mover.dismount = Mock(return_value=replace(self.f,motion_ms=1200))
+        stopped = replace(f, motion_ms=1100, mount_speed=0)
+        stable = replace(stopped, motion_ms=1300)
+        self.driver.wait.side_effect = [stopped, stable]
+        mover.passage_query = Mock(return_value=(stable, [chests.XYZ(*stable.mount_feet)]))
+        mover.dismount = Mock(return_value=replace(self.f,motion_ms=1400))
         self.assertTrue(mover.fixed_interaction(f))
         with patch("eggs.finish_animation",return_value=self.f):
             self.assertIs(eggs.collect(mover,feed,self.egg,3,f),self.f)
         mover.dismount.assert_called_once()
-        self.assertIs(mover.dismount.call_args.kwargs["arrival"],f)
+        self.assertIs(mover.dismount.call_args.kwargs["arrival"],stable)
+        self.assertEqual(mover.passage_query.call_args.args[-1], "PERCH")
+        self.assertEqual(len(mover.passage_query.call_args.args[1]), 3)
         self.assertEqual([chr(c.args[0]) for c in self.driver.key.call_args_list],["W","F"])
-        self.driver.wait.assert_not_called()
+        self.assertEqual(self.driver.wait.call_count, 2)
         self.driver.pause.assert_not_called()
         self.assertTrue(all(not c.args for c in mover.keys.call_args_list))
 

@@ -584,9 +584,9 @@ def nearby_zones(text, spots):
     for spot in spots:
         if getattr(spot, "y", None) is None:
             continue
-        egg = is_chest(spot) and spot.kind.startswith("Egg")
-        if egg or getattr(spot, "pet", 0) or getattr(spot, "kind", "") in ("精英BOSS", "普通BOSS", "日常BOSS"):
-            zones[landing_row(spot, engage=not egg)] = None
+        pickup = is_chest(spot) and spot.kind != "ChestSilver"
+        if pickup or getattr(spot, "pet", 0) or getattr(spot, "kind", "") in ("精英BOSS", "普通BOSS", "日常BOSS"):
+            zones[landing_row(spot, engage=not pickup)] = None
     return text + "\nG nearby\n" + "\n".join(zones) if zones else text
 
 

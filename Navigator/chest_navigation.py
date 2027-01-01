@@ -13,7 +13,7 @@ import route_preview
 import safe_route
 import terrain_routes
 from following import FOOT_HEIGHT, FOOT_RADIUS, Path, XYZ
-from travel import FlightRoute, RetrySegment, SectionBlocked, SurfaceBlocked, Travel, exit_headings, flight_feet, yaw_delta
+from travel import FlightRoute, ReplanFlight, FlightStalled, RetrySegment, SectionBlocked, SurfaceBlocked, Travel, exit_headings, flight_feet, yaw_delta
 
 
 def pickup_path(path, points):
@@ -34,6 +34,77 @@ def hover(pin, below):
 class ChestNavigation(Travel):
     mounted_route = True
     pickup = None
+
+    def pickup_perch(self, frame, pickup, current):
+        """Return (pose, verified sole) or a new pose requiring another survey."""
+        box = pickup.box
+        pin = XYZ(box.x, box.y, box.z)
+        start = XYZ(*frame.mount_feet)
+        # Prefer the middle of an open sector, away from the wall and lid.
+        # An already valid position is checked first, even with a visible F.
+        def moved(f, tolerance):
+            return (not f.mount_feet or XYZ(*f.mount_feet).distance(start) > tolerance
+                    or (f.mount_speed or 0) > .5)
+
+        if current:
+            frame, clear = self.passage_query(frame, [start, start, pin], "PERCH")
+            if moved(frame, .12):
+                return frame, None
+            if clear:
+                return frame, start
+
+        ring = []
+        radius = min(1.45, pickup.radius - .4)
+        for height in (2.6, 4.2, 1.35):
+            for i in range(16):
+                a = math.pi*i/8
+                ring.append(XYZ(pin.x+radius*math.cos(a), pin.y+height, pin.z+radius*math.sin(a)))
+        frame, clear = self.passage_query(frame, [start, *ring, pin], "PERCH")
+        if moved(frame, .12):
+            return frame, None
+
+        def rank(i):
+            j = i % 16
+            neighbours = sum(ring[i-j+(j+k)%16] in clear for k in (-1, 1))
+            return i%16 in pickup.tried_angles, -neighbours, i//16, start.distance(ring[i])
+
+        candidates = sorted((i for i, p in enumerate(ring) if p in clear), key=rank)
+        if not candidates:
+            raise RetrySegment(f"{pickup.label} · 未找到同层、有支撑且无遮挡的降落位置，保持骑乘")
+        # Change direction after a blocked route or a failed final approach.
+        for i in candidates[:3]:
+            end = ring[i]
+            pickup.tried_angles.add(i%16)
+            try:
+                frame, plan = self.passage_query(frame, [start, end], "SHORTCUT")
+            except airpath.QueryError as exc:
+                frame = getattr(exc, "frame", frame)
+                if exc.code == "launch" and not pickup.slid:
+                    # The yaw envelope can intersect the wall already. Keep
+                    # the current heading and slide out on a verified chord.
+                    fan = exit_headings(frame, end)
+                    if fan:
+                        pickup.slid = True
+                        frame, choice = self.passage_query(frame, fan, "EXIT")
+                        return self.slide_exit(frame, fan, choice), None
+                if exc.code not in ("blocked", "contact"):
+                    raise
+                continue
+            if moved(frame, .25):
+                return frame, None
+            vertices = list(plan.flight)
+            path = Path(vertices, preserve=True, strict=True, vertices=vertices[1:-1])
+            path.surveyed = True
+            self.log(f"{pickup.label} · 从平台开口侧接近 · 飞行 {path.length:.1f} 米，转折 {len(vertices)-2} 次")
+            window = FlightRoute(path, path.length, (.33, .55))
+            try:
+                return self.track_chest_path(path, frame, 0., window=window), None
+            except ReplanFlight as exc:
+                return exc.frame, None
+            except FlightStalled:
+                self.keys()
+                return self.next(frame), None
+        raise RetrySegment(f"{pickup.label} · 备选落点均无可通行的飞行路线")
 
     def generated_flight(self, frame, route):
         try:

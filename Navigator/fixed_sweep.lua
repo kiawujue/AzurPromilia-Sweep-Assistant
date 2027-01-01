@@ -134,7 +134,7 @@ local function fixedPoll(state,kind,coords)
             for row in body:gmatch('[^\r\n]+') do
                 local x,y,z=row:match('^M fixed:end [KH] (%S+) (%S+) (%S+) .+$')
                 if not x and ride then
-                    x,y,z=row:match('^Z [CS] (%S+) (%S+) (%S+) %S+ %S+$')
+                    x,y,z=row:match('^Z [CS] (%S+) (%S+) (%S+) %S+ %S+ ?[%d%.]*$')
                 end
                 if x and (V(tonumber(x),tonumber(y),tonumber(z))-target).magnitude<.01 then
                     rows[#rows+1]=row

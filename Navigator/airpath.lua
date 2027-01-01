@@ -13,7 +13,7 @@ local ignore=U.QueryTriggerInteraction.Ignore
 local mask=1+16+512+1024+4096+16384+131072
 -- Only a measured pedestrian GLIDE may wade. Its floor samples check
 -- water depth separately. Every flight sweep retains the water layer.
-if (options.sweep=='GLIDE' or options.sweep=='BOARD' or options.sweep=='PICKUP' or options.sweep=='WALKTO') and options.wadeDepth then mask=mask-16 end
+if (options.sweep=='GLIDE' or options.sweep=='BOARD' or options.sweep=='WALKTO') and options.wadeDepth then mask=mask-16 end
 local W=CS.Lens.Gameplay.Modules.Azur.AzurWorld
 local E=CS.Lens.Gameplay.Modules.BigWorld.EntityManager
 local function here()
@@ -3157,37 +3157,6 @@ local function inspectPassage()
     if mode=='HYBRID' then return hybridArrival(dockB) end
     if mode=='EXIT' then return exitFan(path) end
     if mode=='GLIDE' then return glide(dockB) end
-    if mode=='PICKUP' then
-        -- The player can be standing on a prop excluded from the ground mesh.
-        -- Check the short walk off its lip separately from the return on foot.
-        if mounted or not options.wadeDepth or (start-base).magnitude>.35
-            or (base-dockB).magnitude>4 or #path<3 or #path>18 then return 'ERR moved' end
-        for i=2,#path-1 do
-            local via=groundAt(path[i])
-            if via and math.abs(via.y-dockB.y)<=.65 and not protected(base,via) then
-                local radial=V(via.x-dockB.x,0,via.z-dockB.z)
-                local r=radial.magnitude
-                if r>=2.15 and r<=3.05 and (via-base).magnitude<=4.5 then
-                    for _,reach in ipairs({1.15,1.45,1.7}) do
-                        local inner=groundAt(dockB+radial*(reach/r))
-                        if inner and math.abs(inner.y-dockB.y)<=.65 and inspectWalk({via,inner}) then
-                            local clear=inspectWalk({base,via})
-                            if not clear and base.y>inner.y and base.y-inner.y<=1.85 then
-                                local lip=V(inner.x,base.y,inner.z)
-                                clear=not protected(base,lip) and not protected(lip,inner)
-                                    and transit(walker,base,lip) and onFootDrop(lip,inner)
-                            end
-                            if clear then
-                                return string.format('GLIDE DIRECT 3\n%.6f %.6f %.6f\n%.6f %.6f %.6f\n%.6f %.6f %.6f',
-                                    base.x,base.y,base.z,via.x,via.y,via.z,inner.x,inner.y,inner.z)
-                            end
-                        end
-                    end
-                end
-            end
-        end
-        return 'ERR blocked'
-    end
     if mode=='WALKTO' then
         -- The spawn is immutable. If its exact centre is inside a prop,
         -- try the nearest reachable side of the same arrival cylinder.
@@ -3283,6 +3252,30 @@ local function inspectPassage()
             end
         end
         return result
+    end
+    if mode=='PERCH' then
+        -- The prompt reaches through walls. Require real support on the
+        -- item's level, a clear release column and an open approach on foot.
+        if not mounted or #path<3 or #path>51 then return 'ERR request' end
+        local function usable(p)
+            if (p.x-dockB.x)^2+(p.z-dockB.z)^2>2.001^2
+                or p.y<dockB.y or p.y>dockB.y+5.001 then return false end
+            local floor=groundAt(V(p.x,dockB.y,p.z))
+            if not floor or math.abs(floor.y-dockB.y)>.75 or protected(p,floor)
+                or not onFootDrop(p,floor) then return false end
+            budget()
+            if P.Raycast(floor+V(0,1,0),V(0,-1,0),1.05,16,ignore) then return false end
+            -- Test both faces even for a one-sided wall. Pass above the
+            -- chest lid / nest so the interactable itself isn't a wall.
+            local eye=V(0,1.45,0)
+            if not markerClear(floor+eye,dockB+eye,floor+eye,dockB+eye) then return false end
+            local mid=groundAt((floor+dockB)*.5)
+            if not mid or math.abs(mid.y-floor.y)>.75 then return false end
+            return inspectFlight({p,p+V(0,.06,0)})=='CLEAR 1'
+        end
+        local bits={}
+        for i=2,#path-1 do bits[i-1]=usable(path[i]) and '1' or '0' end
+        return 'PERCH '..table.concat(bits)
     end
     if mode=='PADS' then
         -- Independent parking candidates, never edges between neighbouring
@@ -3419,7 +3412,7 @@ local function solve()
     -- certify a foot-based line, even if a remote graph suggests one.
     if options.mountedOnly and not flight.capsules and
         (mounted or options.sweep~='STRIDE' and options.sweep~='GLIDE'
-         and options.sweep~='BOARD' and options.sweep~='PICKUP' and options.sweep~='WALKTO') then return 'ERR rig' end
+         and options.sweep~='BOARD' and options.sweep~='WALKTO') then return 'ERR rig' end
     if options.sweep then return inspectPassage() end
     if options.park then return park() end
     if options.depart then

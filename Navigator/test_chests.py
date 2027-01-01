@@ -1892,20 +1892,21 @@ class ChestTests(TestCase):
         box = replace(self.box, kind="ChestEnemies")
         seen = replace(self.sample, active={5:box})
         self.feed.sample.side_effect = [
-            seen, seen, replace(seen, ms=1100, ready=7), replace(seen, ms=1200),
-            replace(seen, ms=1300, complete={5}),
+            seen, replace(seen, ms=1200), replace(seen, ms=1200),
+            replace(seen, ms=1300, ready=7), replace(seen, ms=1400),
+            replace(seen, ms=1500, complete={5}),
         ]
         driver = Mock(spot=box.point)
         mover = self.collector.mover(driver)
         mover.used_forward = True
         mover.keys = Mock()
         mover.board = Mock(side_effect=AssertionError("unexpected summon"))
-        driver.wait.return_value = self.frame
+        driver.wait.side_effect = [replace(self.riding, motion_ms=1200, seq=2), self.frame]
         mover.next = Mock(return_value=self.frame)
         events = []
         driver.key.side_effect = lambda code: events.append((chr(code),self.feed.sample.call_count))
         self.assertTrue(self.collector.collect(mover, self.riding, box, ()))
-        self.assertEqual(events, [("W",1),("T",1),("F",4)])
+        self.assertEqual(events, [("W",1),("T",2),("F",5)])
 
     def test_mimic_fast_prompt_stops_flight_without_opening(self):
         box = replace(self.box, kind="ChestEnemies")
@@ -1937,8 +1938,6 @@ class ChestTests(TestCase):
         mover.d.key.assert_called_once_with(ord("F"))
 
     def test_mimic_on_foot_walks_to_prompt_and_never_remounts(self):
-        self.mover.walk_to_interaction = chests.Travel.walk_to_interaction.__get__(self.mover)
-        self.mover.check_walk.return_value = None
         box = replace(self.box, kind="ChestEnemies")
         seen = replace(self.sample, active={5:box})
         self.feed.sample.side_effect = [replace(seen, ready=0),seen,replace(seen, complete={5})]
