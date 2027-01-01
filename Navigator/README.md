@@ -5,7 +5,7 @@
 >
 > 助手采用 **Python + Lua**，通过 AzurLua 将 Lua 脚本注入游戏，读取角色位置、奇波刷新和战斗状态等数据。**读取模块不直接写入或修改这些游戏数据。** Python 端通过模拟键盘和鼠标执行操作。开启路线预览时会在游戏内绘制临时标记，配置和日志保存在本地。
 
-[下载 Windows x64 版 v1.5.2](https://github.com/kiawujue/AzurPromilia-Sweep-Assistant/releases/download/v1.5.2/AzurPromilia-Sweep-Assistant-v1.5.2.exe)。升级前退出旧版并备份 EXE 旁的 `UserData`。源码运行方式见[项目首页](../README.md#从源码运行)。
+[下载 Windows x64 版 v1.5.3](https://github.com/kiawujue/AzurPromilia-Sweep-Assistant/releases/download/v1.5.3/AzurPromilia-Sweep-Assistant-v1.5.3.exe)。升级前退出旧版并备份 EXE 旁的 `UserData`。源码运行方式见[项目首页](../README.md#从源码运行)。
 
 游戏需要已加载可用的 AzurLua 运行环境。进入大世界后点「连接游戏」，助手会加载自带的临时读取模块 `kibo.sweep.session`，断开连接或退出助手时自动清理。宝箱、奇波蛋、地图和家园按钮、库存、技能、防御、捕捉、特技及飞行查询共用这一个会话，按需开始和停止采样。同类点位预览与扫荡可同时读取，关闭预览不会停止扫荡采样。无需打开 Mod 管理器，也不用安装、启用或更新旧版「奇波扫荡助手 · 只读」。如果运行环境保存在管理器目录内，请保留其运行文件。
 
