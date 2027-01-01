@@ -707,6 +707,29 @@ class MixedTests(TestCase):
         )
         self.mix = tracker.MixedSweep(self.cfg, self.enterContext(ExitStack()))
 
+    def test_first_chain_after_clearing_a_regular_station_uses_combat(self):
+        # No earlier insertion has set a capture mode on this worker.
+        goal = stop(2, 0, 0).point
+        with (patch.object(tracker, "game_pid", return_value=42),
+              patch("game_connection.game_window", return_value=123),
+              patch.object(tracker.win32process, "GetWindowThreadProcessId", return_value=(1, 42)),
+              patch.object(tracker.background, "enabled", False),
+              patch.object(tracker.background, "reset_shortcut")):
+            driver = tracker.Driver(goal)
+        driver.wait = Mock(return_value=self.frame)
+        self.mix.chains = {goal.line: {"after": [(1, "k2>k1")], "departures": []}}
+        with (patch.object(self.mix, "fly_links", return_value=(self.frame, None)) as fly,
+              patch.object(tracker.rotation, "load", return_value={}),
+              patch.object(tracker.catch_rules, "load", return_value=[]),
+              patch.object(tracker.catch_rules, "active", return_value=())):
+            self.mix.finish_chain(driver, goal, False)
+            self.assertIs(driver.capture_only, False)
+            self.assertIs(fly.call_args.args[0].battle_check.func, tracker.finish_combat)
+            driver.capture_only = True
+            self.mix.finish_chain(driver, goal, False)
+            self.assertIsNone(fly.call_args.args[0].battle_check)
+            self.assertEqual(fly.call_count, 2)
+
     def test_worker_ignores_edited_approach_and_return(self):
         path = [XYZ(-10, 0, 3), XYZ(10, 0, 3)]
         self.mix.bind(100, {2: path})

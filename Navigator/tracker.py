@@ -1499,6 +1499,7 @@ class Driver:
     departure_battle = None
     scheduled_stops = ()
     sweep_progress = None
+    capture_only = False
     mixed = None
     auto_resume = False
     resuming = False
