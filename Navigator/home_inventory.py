@@ -2,8 +2,6 @@
 
 from collections import Counter, defaultdict
 from copy import copy
-from pathlib import Path
-from uuid import uuid4
 
 from home_eggs import Egg
 from home_sample import RECIPES
@@ -298,26 +296,10 @@ class SnapshotReader:
     def __init__(self, root, *, worker=False):
         from bridge import Endpoint
 
-        parent = Path(__file__).parent
         self.last_sample = None
         self.endpoint = Endpoint(root)
-        module = "kibo.homeworkstock" if worker else "kibo.homestock"
-        self.endpoint.folder = root / "mods" / module
-        self.endpoint.manifest = self.endpoint.manifest.replace(
-            b"kibo.endpoint", module.encode()
-        )
-        self.file = root / "state" / module / (uuid4().hex + ".txt")
-        script = (parent / "home_inventory.lua").read_text("utf8")
-        bridge = (
-            (parent / "skill_bridge.lua")
-            .read_text("utf8")
-            .replace("kibo.skillscan", module)
-        )
-        code = (
-            f"local keep=1\nlocal output='{self.file.name}'\nlocal script=[==[\nlocal worker={str(worker).lower()}\n{script}\n]==]\n"
-            + bridge
-        )
-        self.endpoint.publish(code.encode())
+        self.file = self.endpoint.file
+        self.endpoint.subscribe("workstock" if worker else "stock")
 
     def read(self):
         if not self.file.exists():
@@ -338,4 +320,3 @@ class SnapshotReader:
 
     def close(self):
         self.endpoint.close()
-        self.file.unlink(missing_ok=True)

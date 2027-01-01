@@ -99,7 +99,7 @@ class Chart(QWidget, RouteView):
     edited = Signal()
     picked = Signal(int)
 
-    def __init__(self):
+    def __init__(self, waypoint=None):
         super().__init__()
         self.init_view()
         self.setMinimumSize(295, 235)
@@ -119,6 +119,7 @@ class Chart(QWidget, RouteView):
         self.hover = []
         self.boss_hit_radii = {}
         self.boss_hits = []
+        self.transfer_hits = []
         self.boss_filter = None
         self.landing_hits = []
         self.avoid_boss = False
@@ -127,6 +128,20 @@ class Chart(QWidget, RouteView):
         self.locate_button = LocateButton(self)
         self.locate_button.clicked.connect(self.locate_player)
         self.selected = self.node = self.hero = None
+        self.waypoint = waypoint
+        if waypoint is not None:
+            self.cancel_pin = QPushButton("取消标记", self)
+            self.cancel_pin.setFixedSize(82, 27)
+            self.cancel_pin.setFocusPolicy(Qt.NoFocus)
+            self.cancel_pin.setCursor(Qt.PointingHandCursor)
+            self.cancel_pin.setStyleSheet(
+                "QPushButton {background:#16304e;color:#ffdf75;border:0;border-radius:7px;"
+                "font:600 13px 'Microsoft YaHei UI';padding:0} QPushButton:hover {background:#26547a}"
+            )
+            self.cancel_pin.clicked.connect(waypoint.clear)
+            waypoint.changed.connect(self.refresh_pin)
+            self.picked.connect(self.pin_spot)
+            self.refresh_pin()
         self.nodes = {}
         self.transfers = {}
         self.tracks = {}
@@ -149,8 +164,27 @@ class Chart(QWidget, RouteView):
         self.setCursor(Qt.OpenHandCursor)
         self.setMouseTracking(True)
         self.boss_icon = QImage(str(BASE / "maps/boss.png"))
-        self.help_text = "点击头像或编号选区，滚轮缩放，左键、右键或中键拖动，左键双击还原全图。"
+        self.help_text = "点击头像或编号标记，单击空白处取消，滚轮缩放，拖动地图，左键双击还原全图。"
         self.setToolTip(self.help_text)
+
+    def pin_spot(self, index):
+        if self.waypoint is None or self.editing or not 0 <= index < len(self.spots):
+            return
+        spot = self.spots[index]
+        number = self.chest_numbers.get(spot.line)
+        if number is None:
+            stops = (s for s in self.route if hasattr(s, "line"))
+            number = next((i for i, s in enumerate(stops, 1) if s.line == spot.line), None)
+        self.waypoint.select(spot, number)
+
+    def refresh_pin(self):
+        spot = self.waypoint.spot
+        self.cancel_pin.setVisible(spot is not None)
+        if spot:
+            self.cancel_pin.setToolTip(f"{WORLDS[spot.world]} · {self.waypoint.name} · {self.waypoint.distance()}")
+        else:
+            self.selected = None
+        self.update()
 
     def reset(self):
         self.fit_pending = False
@@ -292,11 +326,12 @@ class Chart(QWidget, RouteView):
 
     def enlarge(self):
         dlg = QDialog(dialog_parent(self))
+        dlg.map_waypoint = self.waypoint
         dlg.setWindowTitle(WORLDS[self.world] + "  ·  区域分布")
         dlg.setStyleSheet("QDialog {background:#edf4fd;} QLabel {color:#2d4c75;padding:4px;}")
         layout = QVBoxLayout(dlg)
         layout.setContentsMargins(9, 9, 9, 6)
-        self.expanded = Chart()
+        self.expanded = Chart(self.waypoint)
         self.expanded.set_world(self.world)
         self.expanded.fit_pending = True
         self.expanded.picked.connect(self.picked.emit)
@@ -373,6 +408,8 @@ class Chart(QWidget, RouteView):
 
     def resizeEvent(self, event):
         self.locate_button.move(self.width() - self.locate_button.width() - 8, 8)
+        if self.waypoint is not None:
+            self.cancel_pin.move(self.width() - self.cancel_pin.width() - 8, self.height() - 35)
         # Layout changes (especially the edit toolbar) must not move the route out of view.
         old = event.oldSize()
         new = event.size()
@@ -553,7 +590,7 @@ class Chart(QWidget, RouteView):
         if event.button() == Qt.RightButton and self.editing:
             self.route_press(event)
             return
-        if not self.hover or event.button() != Qt.LeftButton:
+        if event.button() != Qt.LeftButton:
             return
         for center, index in reversed(self.numbers):
             delta = event.position() - center
@@ -564,11 +601,32 @@ class Chart(QWidget, RouteView):
             (hypot(p.x() - event.position().x(), p.y() - event.position().y()), i)
             for p, i in self.hover
         )
-        if distances[0][0] <= self.boss_hit_radii.get(distances[0][1], 13):
+        if distances and distances[0][0] <= self.boss_hit_radii.get(distances[0][1], 13):
             hits = list(dict.fromkeys(i for d, i in distances if d <= distances[0][0] + 2))
             current = self.spots.index(self.selected) if self.selected in self.spots else -1
             i = hits[(hits.index(current) + 1) % len(hits)] if current in hits else hits[0]
             self.picked.emit(i)
+        elif self.waypoint is not None and not self.editing and not self.profile:
+            pos = event.position()
+            for center, node in self.landing_hits:
+                delta = pos - center
+                if hypot(delta.x(), delta.y()) <= 8:
+                    self.pin_node(node, "落点")
+                    return
+            boss = self.boss_at(pos)
+            if boss:
+                self.waypoint.select(boss)
+                return
+            for center, radius, node in reversed(self.transfer_hits):
+                delta = pos - center
+                if hypot(delta.x(), delta.y()) <= radius:
+                    self.pin_node(node, "传送点")
+                    return
+            self.waypoint.clear()
+
+    def pin_node(self, node, kind):
+        name = (node.name or "传送点") + ("落点" if kind == "落点" else "")
+        self.waypoint.select(Spot(self.world, 0, name, kind, node.id, node.x, node.y, node.z))
 
     def fit_path(self):
         self.fit_pending = False
@@ -616,6 +674,7 @@ class Chart(QWidget, RouteView):
         clip.addRoundedRect(QRectF(0, 0, w, h), 12, 12)
         p.setClipPath(clip)
         self.boss_hits = []
+        self.transfer_hits = []
         self.landing_hits = []
         if self.profile:
             self.paint_profile(p)
@@ -781,10 +840,12 @@ class Chart(QWidget, RouteView):
         for n in pins.values():
             if n.id in BOSSES or (n.id in NODE_LANDINGS and n.id not in markers):
                 continue
-            q = xy(markers.get(n.id, n))
+            marker = markers.get(n.id, n)
+            q = xy(marker)
             size = (37 if side >= 600 else 25) + (5 if n.id in transfer_ids else 0)
             icon = transfer_icon("简易" in n.name)
             center = q - QPointF(0, size * 0.29)
+            self.transfer_hits.append((center, size * .46, marker))
             dot(center, size * 0.44, "#cfdbfcff" if n.id in transfer_ids else "#9c123139")
             if n.id in transfer_ids:
                 pen("#8ffdf0", 2)
@@ -932,7 +993,8 @@ class Chart(QWidget, RouteView):
                 QPolygonF([q + QPointF(dx, dy) for dx, dy in ((0, -7), (7, 0), (0, 7), (-7, 0))])
             )
             dot(q, 2.5, "#10464f")
-        if chest_label:
+        pin = self.waypoint.spot if self.waypoint is not None else None
+        if chest_label and pin != self.selected:
             q, name = chest_label
             p.save()
             p.setFont(QFont("Microsoft YaHei UI", 9, 600))
@@ -986,6 +1048,24 @@ class Chart(QWidget, RouteView):
             p.setPen(QColor("#fff1a8"))
             p.drawText(rect, Qt.AlignCenter, offset_text)
         p.restore()
+        if pin and pin.world == self.world:
+            q = xy(pin)
+            if self.rect().contains(q.toPoint()):
+                p.setBrush(Qt.NoBrush)
+                for color, width in (("#16304e", 5), ("#ffdf75", 2.5)):
+                    pen(color, width)
+                    p.drawEllipse(q, 18, 18)
+                p.setFont(QFont("Microsoft YaHei UI", 9, 600))
+                caption = f"{self.waypoint.name}  ·  {self.waypoint.distance()}"
+                caption = p.fontMetrics().elidedText(caption, Qt.ElideMiddle, w - 28)
+                width = p.fontMetrics().horizontalAdvance(caption) + 16
+                left = max(6, min(q.x() - width / 2, w - width - 6))
+                rect = QRectF(left, q.y() - 53 if q.y() >= 90 else q.y() + 24, width, 25)
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor("#16304e"))
+                p.drawRoundedRect(rect, 7, 7)
+                pen("#ffdf75")
+                p.drawText(rect, Qt.AlignCenter, caption)
         step = next((v for v in (5, 10, 20, 50, 100, 200, 500, 1000) if v * k >= 38), 1000)
         p.setFont(QFont("Segoe UI", 9, 600))
         p.setPen(Qt.NoPen)

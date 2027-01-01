@@ -188,6 +188,7 @@ class Frame:
     boss_counts: dict = field(default_factory=dict)  # object -> (remaining today, spawned)
     boss_sample: float = -1
     mixed_path: str = ""
+    pin_error: str = ""
 
     def refreshed_after(self, previous):
         """All slices must be newer than the action being checked."""
@@ -645,6 +646,8 @@ def parse(text):
         tag, *v = row.split("\t")
         if tag == "PREVIEWERR" and v:
             f.preview_error = v[0]
+        elif tag == "PINERR" and v:
+            f.pin_error = v[0]
         elif tag == "BOSS_COUNTS" and len(v) == 2 and f.world in WORLDS:
             try:
                 stamp = float(v[0])

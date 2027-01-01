@@ -166,9 +166,9 @@ def special_legs(host, items, world, *, mixed=False):
     return result
 
 
-def schedule(host, items, world, *, mixed=False, boards=None):
+def schedule(host, items, world, *, mixed=False, boards=None, indexed=None):
     groups, notes = [], []
-    for item in items:
+    for index, item in enumerate(items):
         w, mode, _, config = item
         try:
             if mode == tasks.BOSS:
@@ -201,6 +201,8 @@ def schedule(host, items, world, *, mixed=False, boards=None):
                 continue
             if legs:
                 groups.append(legs)
+                if indexed is not None:
+                    indexed[index] = legs
         except (ValueError, KeyError, OSError, IndexError, TypeError, RuntimeError) as exc:
             notes.append(str(exc))
     return groups, notes
@@ -303,12 +305,14 @@ class Overview(QFrame):
         self.mix_tools.addStretch()
         layout.addWidget(self.mixing)
         self.mixing.hide()
-        self.chart = Chart()
+        self.chart = Chart(host.waypoint)
+        host.waypoint.cleared.connect(self.clear_selection)
         self.chart.labels = {}
         self.chart.picked.connect(self.select)
         self.expand.clicked.connect(self.chart.enlarge)
         layout.addWidget(self.chart, 1)
         self.status = QLabel()
+        self.summary_text = ""
         self.status.setObjectName("hint")
         self.status.setWordWrap(True)
         self.status.setMinimumWidth(0)
@@ -346,6 +350,8 @@ class Overview(QFrame):
             return stop
 
     def clear_selection(self):
+        if self.chart.selected is not None:
+            self.status.setText(self.summary_text)
         self.chart.selected = None
         self.update_ignore_button()
         self.chart.redraw()
@@ -489,7 +495,7 @@ class Overview(QFrame):
         if world not in self.game_cache:
             host, t = self.host, self.host.tasks
             radius = t.radius.value() if t.mixed.isChecked() else None
-            groups, _ = schedule(host, t.items, world, mixed=bool(radius))
+            groups, _ = schedule(host, t.execution_items, world, mixed=bool(radius))
             chart = SimpleNamespace(world=world, redraw=lambda: None)
             render(chart, groups, radius, nodes=host.pools[world], single=bool(radius))
             self.game_charts[world] = chart
@@ -594,7 +600,8 @@ class Overview(QFrame):
         boards = []
         notes = []
         if self.owner == 2 and host.tasks:
-            groups, notes = schedule(host, host.tasks.items, world, mixed=host.tasks.mixed.isChecked(), boards=boards)
+            groups, notes = schedule(host, host.tasks.execution_items, world,
+                                     mixed=host.tasks.mixed.isChecked(), boards=boards)
             if host.tasks.mixed.isChecked():
                 radius = host.tasks.radius.value()
         elif self.owner == 8 and boss_types:
@@ -660,16 +667,18 @@ class Overview(QFrame):
                 chart.redraw()
             count_boss = sum(stop.kind == "BOSS 扫荡" for stop in chart.labels.values())
             text += f" · BOSS {count_boss} 处（按剩余次数循环）"
-        if self.selected_kibo():
-            i = chart.spots.index(chart.selected)
-            text = f"第 {chart.visit_numbers[i]} 站 · {chart.selected.title}"
-        elif self.can_ignore() and any(
+        if self.can_ignore() and any(
             s.kind in ("奇波扫荡", "特殊奇波捕捉") for s in chart.labels.values()
         ):
             text += " · 选中奇波点位后可忽略"
+        extra = ""
         if radius:
-            text += f" · {radius} 米内混合连接 {count} 处（紫色虚线）"
+            extra += f" · {radius} 米内混合连接 {count} 处（紫色虚线）"
         if notes:
-            text += " · " + notes[0]
-        self.status.setText(text)
-        self.status.setToolTip("\n".join(notes) or text)
+            extra += " · " + notes[0]
+        self.summary_text = text + extra
+        if self.selected_kibo():
+            i = chart.spots.index(chart.selected)
+            text = f"第 {chart.visit_numbers[i]} 站 · {chart.selected.title}"
+        self.status.setText(text + extra)
+        self.status.setToolTip("\n".join(notes) or self.summary_text)

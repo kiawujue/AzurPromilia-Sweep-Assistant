@@ -6,7 +6,6 @@ from recovery import clock as time, wait_data
 from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
-from uuid import uuid4
 
 import win32con as vk
 
@@ -24,7 +23,7 @@ from bridge import Endpoint
 from chest_navigation import ChestNavigation
 from fixed_sweep import FixedController, FixedTravel, landing_radius, LAND_HEIGHT, landing_preview, remember_station
 from following import PLUNGE_HEIGHT, XYZ
-from model import BASE, BOSSES, DATA, ROOT, WORLDS, Spot, transfer_nodes
+from model import BOSSES, DATA, WORLDS, Spot, transfer_nodes
 from travel import (
     ChestFlightStalled,
     DailyReplay,
@@ -131,46 +130,14 @@ def parse_boxes(world, rows, collected=None, kinds=TARGET_KINDS, factory=Chest):
 
 
 class ChestFeed(Endpoint):
-    manifest = """[mod]
-api=azlua1
-id=kibo.chestscan
-name=野外宝箱识别
-version=0.1.0
-description=只读野外宝箱与互动提示
-entry=main.lua
-enabled=true
-""".encode()
-
-    reader_id = "kibo.chestscan"
-
-    def __init__(self, root=ROOT):
-        self.folder = root / "mods" / self.reader_id
-        self.file = root / "state" / self.reader_id / (uuid4().hex + ".txt")
-        self.source = None
-
-    def scan_code(self):
-        return (BASE / "chest_scan.lua").read_text("utf-8-sig")
+    channel = "chest"
 
     def __enter__(self):
-        code = self.scan_code()
-        bridge = (
-            (BASE / "skill_bridge.lua")
-            .read_text("utf-8-sig")
-            .replace("kibo.skillscan", self.reader_id)
-        )
-        self.publish(
-            (
-                f"local output='{self.file.name}'\nlocal keep=1\nlocal script=[==[\n"
-                + code
-                + "\n]==]\n"
-                + bridge
-            ).encode()
-        )
+        self.subscribe(self.channel)
         return self
 
     def __exit__(self, *_):
         self.close()
-        self.file.unlink(missing_ok=True)
         self.file.with_suffix(".route.json").unlink(missing_ok=True)
 
     def sample(self, f):
@@ -1592,6 +1559,11 @@ class Collector:
             legs, start = plan(stops, nodes, self.avoid), None
         else:
             legs, start = route_layout(world, boxes, nodes, self.avoid, frozen=self.layouts.get(world))
+        if fresh:
+            from mixed_sweep import map_order
+            legs = (driver.mixed.order_pickups(world, legs, nodes, "c")
+                    if f.foot_sweep is True and getattr(driver.mixed, "pickup_runs_enabled", False) is True
+                    else map_order(legs))
         tracks = {leg.spot.line: leg.recording for leg in legs}
         shape = None
         pending = list(pending_legs(legs, stops))
@@ -1630,6 +1602,9 @@ class Collector:
         for i, step in enumerate(pending, 1):
             driver.deadline = time.monotonic() + 180
             if i > 1:
+                f, sample = self.snapshot(driver)
+            if fresh and getattr(mixed, "pickup_side", None) and mixed.between_pickups(driver, f, step.spot.line):
+                arrival_node = None
                 f, sample = self.snapshot(driver)
             if step.node is not None:
                 pending_node = step.node
@@ -1877,6 +1852,9 @@ class Collector:
                     mover.navigation.select("-")
                     mover.keys()
             checkpoint(driver, f"宝箱扫荡 #{number} 结束")
+        if fresh and getattr(mixed, "pickup_side", None):
+            f, _ = self.snapshot(driver)
+            mixed.between_pickups(driver, f, None)
         confirmed = self.daily.read()
         missing = [k for k in stops if (world, k) not in confirmed]
         review = sorted(numbers[k] for k in missing if k in numbers)
@@ -2354,6 +2332,9 @@ def run_worlds(driver, collector):
                 legs = plan(pending_boxes, nodes, collector.avoid) if pending_boxes else []
             else:
                 legs, _ = route_layout(dest, boxes, nodes, collector.avoid, frozen=collector.layouts.get(dest))
+            if getattr(getattr(driver, "mixed", None), "enabled", False) is True:
+                from mixed_sweep import map_order
+                legs = map_order(legs)
             preview = next(pending_legs(legs, remaining(known or {}, history)), None)
             if preview and preview.node is not None:
                 goal = preview.spot

@@ -10,13 +10,12 @@ import airpath
 import route_preview
 from boss_avoid import Blocked, detour
 from following import XYZ
-from mixed_sweep import mixed_leg
+from mixed_sweep import WALK_LIMIT, mixed_leg
 from model import transfer_nodes
 from travel import (Travel, REJOIN_RADIUS, FlightStalled, MountUnavailable, RetrySegment, SectionBlocked,
                     flight_feet, recovery_node, require_flight)
 
 
-WALK_LIMIT = 35.0
 ENGAGE_RADIUS = 6.0
 KIBO_LAND_HEIGHT = 10.0
 LAND_RADIUS = 2.0

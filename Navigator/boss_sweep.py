@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import home_idle
 import model
 import sweep
+from mixed_sweep import map_key
 from region_bosses import REGION_BOSSES, boss_for
 
 TYPES = {"elite": "精英BOSS", "normal": "普通BOSS", "daily": "日常BOSS"}
@@ -178,7 +179,10 @@ def execute(driver, types, log):
                     if left:
                         pending.append(Visit(boss, left))
                 # Visit live bosses first; retain this order for subsequent rounds.
-                pending.sort(key=lambda v: not quota(v.boss, frame)[1])
+                if getattr(getattr(driver, "mixed", None), "enabled", False) is True:
+                    pending.sort(key=lambda v: map_key(v.boss))
+                else:
+                    pending.sort(key=lambda v: not quota(v.boss, frame)[1])
             for visit in pending:
                 driver.deadline = time.monotonic() + 180
                 boss = visit.boss
@@ -234,7 +238,8 @@ def execute(driver, types, log):
                                  landed_node=landed, boss_target=spot)
                 landed = None
                 driver.deadline = time.monotonic() + 180
-                if confirm(driver, visit, before):
+                confirmed = confirm(driver, visit, before)
+                if confirmed:
                     total += 1
                     log(f"{boss.name} · 已确认消耗次数 · 剩余 {visit.left} 次")
                 elif visit.pending:
@@ -245,6 +250,10 @@ def execute(driver, types, log):
                     log(f"{boss.name} 次数未变化，本次不再尝试")
                 home_after_boss(driver, boss)
                 frame = snapshot(driver, world, types)
+                mixed = getattr(driver, "mixed", None)
+                if confirmed and getattr(mixed, "enabled", False) is True:
+                    mixed.continue_after_boss(driver, frame, spot)
+                    frame = snapshot(driver, world, types)
             queues[world] = [v for v in pending if v.left]
         order = [w for w in order if queues[w]]
     driver.skip_finish_pause = False

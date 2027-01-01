@@ -44,6 +44,7 @@ from dialog_style import dialog_parent
 from game_connection import game_window
 from launch import CANCEL, LOG, finished, last_message, reset_log, start
 from model import DATA, WORLDS, located, same_site, target
+from mixed_sweep import map_key, map_order, seconds
 from catalogue_ui import rare_icon
 from task_cards import TaskCards
 from task_widgets import Queue, SavedTask, TargetGrid, avatar
@@ -61,6 +62,7 @@ EGGS = "eggs"
 SPECIAL = "special"
 SCAN = "scan_maps"
 IDLE = "idle"
+MAX_MIXED_RADIUS = 500
 FREQUENCY = {"follow": "跟随任务类型", "daily": "每日一次"}
 TITLES = {BOSS: "BOSS 扫荡", CHESTS: "宝箱扫荡", EGGS: "奇波蛋扫荡", SPECIAL: "特殊奇波捕捉", SCAN: "一键扫图", IDLE: "挂机"}
 STEP_ICONS = {BOSS: "monster", CHESTS: "chest", EGGS: "egg", SPECIAL: "star", SCAN: "map", IDLE: "clock"}
@@ -126,6 +128,49 @@ def step_name(item):
     return TITLES.get(item[1]) or "扫荡" + target_label(item[2], item[1])
 
 
+def mixed_order(items, routes, player):
+    """Prefer the current world and its northwestern runs, keeping idle breaks in place."""
+    cursor = player
+    order = []
+    # Each job owns one or more maps. A cross-map worker visits its current
+    # world first. Use the final station on its last map for the next choice.
+    entries = {}
+    for world, groups in routes.items():
+        for index, legs in groups.items():
+            first = min((leg for leg in legs if getattr(leg, "node", None)),
+                        default=legs[0], key=lambda leg: map_key(leg.stop.point))
+            approach = sum(seconds(a, b) for a, b in zip(first.points, first.points[1:])
+                           if a is not None and b is not None)
+            entries.setdefault(index, {})[world] = (first.stop.point, approach, legs[-1].stop.point)
+
+    def rank(i):
+        maps = entries.get(i)
+        if not maps:
+            return (2, i)
+        local = cursor.world in maps
+        first, approach, _ = maps[cursor.world] if local else next(iter(maps.values()))
+        via = sweep.RECORDING_TRANSFER_SECONDS + approach
+        direct = seconds(cursor, first) if local else via
+        return (0 if local else 1, map_key(first), min(direct, via), direct, i)
+
+    pending = []
+    for index in range(len(items) + 1):
+        if index < len(items) and items[index][1] != IDLE:
+            pending.append(index)
+            continue
+        while pending:
+            i = min(pending, key=rank)
+            pending.remove(i)
+            order.append(i)
+            maps = entries.get(i, {})
+            worlds = sorted(maps, key=lambda w: w != cursor.world)
+            if worlds:
+                cursor = maps[worlds[-1]][2]
+        if index < len(items):
+            order.append(index)
+    return [items[i] for i in order]
+
+
 def card_summary(config):
     count = len(set(config.get("rainbow_families", [])))
     extra = f" · {count} 个种族幻彩抓闪光" if count else ""
@@ -161,7 +206,7 @@ def unpack_task(host, doc, names):
             or type(task.get("rounds", 0)) is not int or not 0 <= task.get("rounds", 0) <= 999999
             or type(task.get("mixed", False)) is not bool
             or type(task.get("single", False)) is not bool
-            or type(task.get("radius", 30)) is not int or not 1 <= task.get("radius", 30) <= 100
+            or type(task.get("radius", 30)) is not int or not 1 <= task.get("radius", 30) <= MAX_MIXED_RADIUS
             or not isinstance(task["items"], list) or not task["items"]
             or not all(valid_step(item) for item in task["items"])
             or len(normalize_steps(task["items"])) != len(task["items"])):
@@ -203,6 +248,8 @@ def resolve_task(app, item, *, mixed=False, items=()):
             policy = restricted
         legs = sweep.system_path(remaining, app.pools[w], avoid_boss=policy.avoid,
                                  include_boss=policy.include)
+    if mixed:
+        legs = map_order(legs)
     path = [leg.spot.line for leg in legs]
     transfers = [leg.node for leg in legs]
     if not path and not reserved:
@@ -467,6 +514,8 @@ class Tasks(QWidget):
         self.data = []
         self.index = -1
         self.items = []
+        self._run_items = None
+        self._order_round = None
         self.editing = None
         self.setStyleSheet(STYLES if host.styleSheet() else STYLE + STYLES)
         outer = column(self, gap=0)
@@ -529,7 +578,7 @@ class Tasks(QWidget):
                     or type(t.get("rounds", 0)) is not int or not 0 <= t.get("rounds", 0) <= 999999
                     or type(t.get("mixed", False)) != bool
                     or type(t.get("single", False)) is not bool
-                    or type(t.get("radius", 30)) != int or not 1 <= t.get("radius", 30) <= 100
+                    or type(t.get("radius", 30)) != int or not 1 <= t.get("radius", 30) <= MAX_MIXED_RADIUS
                     or not isinstance(t["items"], list)
                     or not all(valid_step(x) for x in t["items"])
                     for t in data
@@ -601,9 +650,9 @@ class Tasks(QWidget):
         tools.addWidget(self.count)
         tools.addStretch()
         self.mixed = QCheckBox("混合扫荡")
-        self.mixed.setToolTip("沿当前路线顺路执行后续任务，完成后返回原路线。按到路径的最近距离判断。")
+        self.mixed.setToolTip("每轮按角色位置和路线自动安排扫荡顺序，顺路处理后续目标。挂机位置不变，关闭后按手动顺序执行。")
         self.radius = QSpinBox()
-        self.radius.setRange(1, 100)
+        self.radius.setRange(1, MAX_MIXED_RADIUS)
         self.radius.setKeyboardTracking(False)
         self.radius.setValue(30)
         self.radius.setButtonSymbols(QSpinBox.NoButtons)
@@ -611,7 +660,8 @@ class Tasks(QWidget):
         self.radius.setFixedSize(58, 32)
         self.radius.setStyleSheet("QSpinBox {padding: 0 4px;} QSpinBox::up-button,QSpinBox::down-button {width:0; height:0;}")
         self.radius.setAccessibleName("混合扫荡距离（米）")
-        self.radius.setToolTip("点位到途经路线的最大水平距离，另核对高度差")
+        self.radius.setToolTip(f"点位到途经路线的水平距离上限（1–{MAX_MIXED_RADIUS} 米）\n飞行时高差只计入耗时，步行时高差不超过 10 米")
+        self.mixed.setToolTip("按地图从上到下逐行扫荡，每行从左到右。连续路线按首站排序。")
         self.radius_unit = QLabel("米")
         self.radius_unit.setBuddy(self.radius)
         self.mixed.toggled.connect(self.dirty)
@@ -1008,7 +1058,7 @@ class Tasks(QWidget):
         self.steps.clear()
         self.steps.setVisible(bool(self.items))
         self.empty.setVisible(not self.items)
-        for i, item in enumerate(self.items):
+        for i, item in enumerate(self.execution_items):
             self.render_step(i, item)
         if 0 <= selected < len(self.items):
             self.steps.setCurrentRow(selected)
@@ -1495,6 +1545,9 @@ class Tasks(QWidget):
 
     def finish(self, text):
         self.active = False
+        if self._run_items is not None:
+            self._run_items = None
+            self.render()
         self.phase = "idle"
         self.left.setEnabled(True)
         self.back.setEnabled(True)
@@ -1540,7 +1593,7 @@ class Tasks(QWidget):
         self.next_home_check = monotonic() + self.idle_home_seconds
 
     def begin_idle(self):
-        seconds = self.items[self.pos][3]
+        seconds = self.execution_items[self.pos][3]
         self.phase = "idling"
         self.due = monotonic() + seconds if seconds else None
         message = f"第 {self.round} 轮 · {self.pos + 1}/{len(self.items)} · 已暂停游戏 · {idle_text(seconds)}"
@@ -1582,6 +1635,34 @@ class Tasks(QWidget):
             return scan_nodes() <= scanned_nodes(path, date.today().isoformat())
         return False
 
+    @property
+    def execution_items(self):
+        return self._run_items if self._run_items is not None else self.items
+
+    def prepare_order(self):
+        """Freeze one execution order per round, never rewrite the saved rows."""
+        if not self.mixed.isChecked() or (self._run_items is not None and self._order_round == self.round):
+            return
+        from route_overview import schedule
+
+        frame = self.host.frame
+        routes = {}
+        if frame and frame.world in WORLDS and sum(item[1] != IDLE for item in self.items) > 1:
+            for world in self.host.pools:
+                indexed = {}
+                schedule(self.host, self.items, world, mixed=True, indexed=indexed)
+                routes[world] = {i: legs for i, legs in indexed.items() if not self.done_today(self.items[i])}
+        self._run_items = mixed_order(self.items, routes, frame) if routes else self.items.copy()
+        self._order_round = self.round
+        self.render(0)
+        if hasattr(self.host, "overview"):
+            self.host.overview.queue()
+        names = [f"{WORLDS[item[0]]}·{step_name(item)}" if item[0] in WORLDS else step_name(item)
+                 for item in self._run_items]
+        message = f"第 {self.round} 轮 · 混合扫荡自动排序 · " + " → ".join(names)
+        self.record_event(message)
+        self.run_message.emit("进度", message)
+
     def round_paths(self):
         """Freeze the scheduler's station pairs before dispatching its first worker."""
         from route_overview import schedule
@@ -1591,7 +1672,7 @@ class Tasks(QWidget):
             radius = self.radius.value() if mixed else None
             plans = {}
             for world, nodes in self.host.pools.items():
-                groups, _ = schedule(self.host, self.items, world, mixed=mixed)
+                groups, _ = schedule(self.host, self.execution_items, world, mixed=mixed)
                 links = task_paths.layout(groups, radius, single=mixed, nodes=nodes)
                 plans[str(world)] = {
                     str(link.stop.point.line): [[p.x, p.y, p.z] for p in link.points]
@@ -1603,6 +1684,8 @@ class Tasks(QWidget):
 
     def mixed_plan(self, current=()):
         """Only later items in this round may interrupt the current task."""
+        items = self.execution_items
+        end = next((i for i in range(self.pos + 1, len(items)) if items[i][1] == IDLE), len(items))
         plan = {
             "radius": self.radius.value(),
             "edits": {},
@@ -1611,32 +1694,46 @@ class Tasks(QWidget):
             "avoid": self.host.boss_settings.avoid,
             "stops": [],
         }
+        if items[self.pos][1] in (CHESTS, EGGS) and self.pos + 1 < end:
+            from route_overview import schedule
+
+            # Keep the exact, ordered departures from the map. Only identities
+            # cross the process boundary. The worker must find each live object.
+            plan["pickup_runs"] = {}
+            for w, nodes in self.host.pools.items():
+                groups, _ = schedule(self.host, items[self.pos:end], w, mixed=True)
+                runs = []
+                for link in task_paths.layout(groups, plan["radius"], single=True, nodes=nodes):
+                    if link.node:
+                        runs.append([link.node.id, []])
+                    if runs:
+                        runs[-1][1].append(task_paths.tag(link.stop))
+                plan["pickup_runs"][str(w)] = runs
         if current:
             from route_overview import schedule
 
             plan["approaches"] = {}
             for w in WORLDS:
-                if current and w != self.items[self.pos][0]:
+                if current and w != items[self.pos][0]:
                     continue
-                groups, _ = schedule(self.host, self.items, w, mixed=True)
+                start = max((i + 1 for i in range(self.pos) if items[i][1] == IDLE), default=0)
+                groups, _ = schedule(self.host, items[start:end], w, mixed=True)
                 links = list(task_paths.layout(groups, plan["radius"], single=True, nodes=self.host.pools[w]))
                 plan["visit_order"] = [
                     links[i].stop.ident for i in task_paths.visit_order(links, None)
                     if links[i].stop.kind == "奇波扫荡" and links[i].stop.ident in current
                 ]
                 plan["chains"] = task_paths.worker_chains(links, set(current), {}, None)
-        for item in self.items[self.pos + 1:]:
+        for item in items[self.pos + 1:end]:
             world, mode, pet, config = item
             if self.done_today(item):
                 continue
-            if mode == IDLE:
-                break
             if mode == BOSS:
                 plan["boss_types"] = list(boss_sweep.validate(config))
             elif mode == SPECIAL:
                 plan["special"] = {
                     "cards": config,
-                    "routes": {str(w): capture_routes(self.host, w, self.items, mixed=self.mixed.isChecked()) for w in WORLDS},
+                    "routes": {str(w): capture_routes(self.host, w, items, mixed=True) for w in WORLDS},
                 }
             elif mode == EGGS:
                 plan["egg_types"] = list(eggs.validate(config))
@@ -1645,7 +1742,7 @@ class Tasks(QWidget):
             elif mode == SCAN:
                 plan["scan"] = config
             elif not all_ignored(self.host, item):
-                args = resolve_task(self.host, item, mixed=True, items=self.items)
+                args = resolve_task(self.host, item, mixed=True, items=items)
                 form = None if args["family"] else pet
                 ignored = self.host.book[world, mode][pet].ignored
                 for line in args["sweep"]:
@@ -1656,7 +1753,7 @@ class Tasks(QWidget):
 
     def next_item(self, *, empty=False, daily=False, deferred=False):
         if empty:
-            item = self.items[self.pos]
+            item = self.execution_items[self.pos]
             reason = "今日已完成" if daily else "已无可执行点位"
             message = f"第 {self.round} 轮 · {step_name(item)} {reason}"
             self.record_event(message)
@@ -1819,8 +1916,10 @@ class Tasks(QWidget):
         # A single tick can discard consecutive empty tasks. End at the
         # current round boundary even if every task was empty.
         try:
+            self.prepare_order()
+            items = self.execution_items
             while True:
-                item = self.items[self.pos]
+                item = items[self.pos]
                 self.steps.setCurrentRow(self.pos)
                 if self.done_today(item):
                     self.next_item(empty=True, daily=True)
@@ -1834,7 +1933,7 @@ class Tasks(QWidget):
                     if not self.active or self.worker is not None:
                         return
                     continue
-                args = resolve_task(self.host, item, mixed=self.mixed.isChecked(), items=self.items)
+                args = resolve_task(self.host, item, mixed=self.mixed.isChecked(), items=items)
                 if not args["sweep"]:
                     self.next_item(empty=True)
                     if not self.active or self.worker is not None or self.phase != "sweep":
@@ -1842,7 +1941,7 @@ class Tasks(QWidget):
                     continue
                 args["combat_targets"] = []
                 args["shared"] = shared_targets(
-                    self.host, self.items, self.pos, args, combat=args["combat_targets"]
+                    self.host, items, self.pos, args, combat=args["combat_targets"]
                 )
                 if not task_empty(self.host, args):
                     break
@@ -1876,7 +1975,7 @@ class Tasks(QWidget):
                     "cards": config,
                     "markers": {str(w): view.markers for w, view in
                                 getattr(getattr(self.host, "kibo", None), "display", {}).items() if view},
-                    "routes": {str(w): capture_routes(self.host, w, self.items, mixed=self.mixed.isChecked()) for w in WORLDS},
+                    "routes": {str(w): capture_routes(self.host, w, items, mixed=self.mixed.isChecked()) for w in WORLDS},
                 }}
             elif mode == SCAN:
                 args = {"scan_maps": True, "daily_scan": config == "daily"}
@@ -1888,13 +1987,13 @@ class Tasks(QWidget):
                 args = {"chest_route": "scheduled", "avoid_boss": self.host.boss_settings.avoid}
             if hasattr(self.host, "kibo") and hasattr(self.host, "catalog"):
                 args["itinerary"] = self.round_paths()
-            if self.mixed.isChecked() and (mode != BOSS or self.pos + 1 < len(self.items)):
+            if self.mixed.isChecked():
                 args["mixed"] = self.mixed_plan(args.get("sweep", ()))
                 if mode in TITLES and args["mixed"]["stops"]:
-                    args["combat_targets"] = list(scheduled_stops(self.host, self.items))
+                    args["combat_targets"] = list(scheduled_stops(self.host, items))
             first = None if mode in TITLES else args["sweep"][0]
             if (first is not None and self.pos + 1 < len(self.items)
-                    and self.items[self.pos + 1][1] not in TITLES):
+                    and items[self.pos + 1][1] not in TITLES):
                 args["next_sweep"] = True
             self.launching = True
             try:

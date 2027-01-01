@@ -52,13 +52,15 @@ local function nativeNetwork(world,coords,zoned)
         end
         local function solve(i)
             local a,b=pairs[i][1],pairs[i][2]
-            local air,walk
+            local air,walk,best
+            local base=V(0,3.2,0)
             for _,height in ipairs({3.2,5.5,10,18}) do
                 local up=V(0,height,0)
                 local path=editAir(a+up,b+up,pairs[i].via)
-                if path then
-                    air=path
-                    break
+                if path and #path>=2 then
+                    local cost,detour=FlightLane.cost(path,a+base,b+base)
+                    if not best or cost<best then air,best=path,cost end
+                    if not detour then break end
                 end
             end
             if (b-a).magnitude<=args[1] then

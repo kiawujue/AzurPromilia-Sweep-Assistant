@@ -111,7 +111,8 @@ class BossPage(QWidget):
         tools = line(right)
         tools.addWidget(label("地图", "sub"))
         tools.addStretch()
-        self.chart = Chart()
+        self.chart = Chart(host.waypoint)
+        host.waypoint.cleared.connect(self.clear_point_focus)
         self.chart.set_world(self.world)
         expand = QPushButton(icon("expand"), "")
         expand.setToolTip("放大地图")
@@ -130,6 +131,8 @@ class BossPage(QWidget):
         self.stop.clicked.connect(host.stop)
         footer.addWidget(self.stop)
         self.grid.currentRowChanged.connect(self.pick)
+        self.grid.itemClicked.connect(lambda item: self.chart.pin_spot(self.grid.row(item)))
+        self.places.cellClicked.connect(self.chart.pin_spot)
         self.places.currentCellChanged.connect(lambda i, *_: self.pick(i))
         self.chart.picked.connect(self.pick)
         self.running(False)
@@ -141,6 +144,11 @@ class BossPage(QWidget):
         self.world = world
         self.chart.set_world(world)
         self.refresh()
+
+    def clear_point_focus(self):
+        with QSignalBlocker(self.grid), QSignalBlocker(self.places):
+            self.grid.selectionModel().clear()
+            self.places.selectionModel().clear()
 
     def pick(self, index):
         if 0 <= index < len(self.rows):

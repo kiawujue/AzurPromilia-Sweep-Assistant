@@ -887,8 +887,8 @@ class HomePage(QWidget):
             return
         try:
             self.reader = SnapshotReader(self.session.root)
-        except OSError as error:
-            self.feedback.setText(f"无法加载库存读取器 · {error.strerror}")
+        except (OSError, ValueError) as error:
+            self.feedback.setText(f"无法加载库存读取器 · {error}")
             return
         self.source.setText("旧快照 · 复核中")
         self.read_deadline = time.monotonic() + 10
@@ -905,7 +905,7 @@ class HomePage(QWidget):
         if self.reader:
             try:
                 self.reader.close()
-            except OSError:
+            except (OSError, ValueError):
                 self.feedback.setText("读取器清理失败，请检查 AzurLua 目录")
             self.reader = None
         self.refresh.setEnabled(True)

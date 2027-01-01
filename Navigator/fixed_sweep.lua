@@ -74,6 +74,19 @@ local function fixedPoll(state,kind,coords)
                 if walking then p=graph(n.origin,dest,true,true)
                 else
                     p,n.edited,n.pending=editAir(n.origin,dest,n.via,nil,n.retry)
+                    if p and #p>2 then
+                        local cost,detour=FlightLane.cost(p,n.origin,dest)
+                        if detour then
+                            -- Keep the original graph if either join fails or
+                            -- the climb costs more than the avoided backtrack.
+                            local alt,edited,pending=editAir(n.origin,dest,n.via,7,true)
+                            if alt and #alt>=2 and (alt[1]-n.origin).magnitude<=1.25
+                                    and (alt[#alt]-dest).magnitude<=1.25
+                                    and FlightLane.cost(alt,n.origin,dest)<cost then
+                                p,n.edited,n.pending=alt,edited,pending
+                            end
+                        end
+                    end
                     if not p then
                         -- A collision on the unchanged approach invalidates
                         -- every bypass at that level. Recheck both joins too.

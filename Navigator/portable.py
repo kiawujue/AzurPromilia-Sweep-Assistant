@@ -246,15 +246,16 @@ def check():
                 reader = (session.folder / "reader.lua").read_bytes()
                 assert (b"local name='KiboBackground'" in reader) == background
                 assert b"airpath.request" in reader and b"P.SphereCast" in reader
+                assert b"waypoint.status" in reader and b"function v.updatePin" in reader
                 assert b"-- AIR_QUERY" not in reader
                 assert b"__PROFILE__" not in reader
                 assert not (lua / "mods/kibo.navigator").exists()
                 feed = tricks.Feed(lua)
                 try:
-                    assert b"13081" in (feed.endpoint.folder / "main.lua").read_bytes()
+                    assert b"13081" in (session.folder / "feeds.lua").read_bytes()
                 finally:
                     feed.close()
-                assert not feed.endpoint.folder.exists()
+                assert not feed.endpoint.control.exists()
             finally:
                 session.close()
             assert not session.folder.exists()

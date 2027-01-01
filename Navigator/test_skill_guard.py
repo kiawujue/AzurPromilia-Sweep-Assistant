@@ -227,7 +227,7 @@ class TestSkills(unittest.TestCase):
             self.guard.update(decode(row(ms).strip() + f"!11,90891,500038,301004,0,{x},1,0,11:P"))
         self.assertEqual(self.guard.sample(travelling=True, shots_only=True, parry=False), "dodge")
 
-    def test_rapid_reacquisition_keeps_defense_output_for_existing_reader(self):
+    def test_rapid_reacquisition_uses_only_the_new_defense_output(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             (root / "mods").mkdir()
@@ -235,7 +235,8 @@ class TestSkills(unittest.TestCase):
             first.start(capture=False)
             first.close()
             second.start(capture=False)
-            self.assertEqual(first.file, second.file)
+            self.assertNotEqual(first.file, second.file)
+            self.assertEqual(second.control.read_text().split(), ['defense', second.token])
             second.close()
 
     def test_feed(self):
@@ -262,7 +263,7 @@ class TestSkills(unittest.TestCase):
                     watch.observe(0, f)
                     self.assertEqual(watch.sample(0), "parry")
                 watch.close()
-                self.assertFalse(feed.folder.exists())
+                self.assertFalse(feed.control.exists())
 
     def test_book(self):
         with tempfile.TemporaryDirectory() as d:

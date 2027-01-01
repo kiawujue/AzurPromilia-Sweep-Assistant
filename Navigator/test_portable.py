@@ -154,7 +154,7 @@ class PortableTests(TestCase):
                 self.assertEqual(model.STATE.parent.name, model.READER_ID)
                 self.assertTrue((session.folder / "reader.lua").is_file())
                 self.assertIn(f"id={model.READER_ID}\n", session.manifest.decode())
-                self.assertIn(f"depends={model.READER_ID}\n", bridge.Endpoint.manifest.decode())
+                self.assertIn(b"13081", (session.folder / "feeds.lua").read_bytes())
                 with self.assertRaisesRegex(ValueError, "等待"):
                     model.game_pid()
                 status = {"pid": 42, "mods": [{"id": model.READER_ID, "state": "running"}]}

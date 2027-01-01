@@ -93,6 +93,23 @@ class ScaleTests(TestCase):
         grid = ui.catch_page.grid
         scroll(grid, grid.cellWidget(0, 0), grid.viewport())
 
+    def test_scaled_point_click_and_outside_dismissal(self):
+        ui, view = self.scaled_app()
+        view.resize(852, 510)
+        self.qt.processEvents()
+
+        def click(widget, point):
+            pos = view.mapFromScene(QPointF(widget.mapTo(ui, point)))
+            QTest.mouseClick(view.viewport(), Qt.LeftButton, pos=pos)
+
+        click(ui.places.viewport(), ui.places.visualItemRect(ui.places.item(0, 1)).center())
+        self.assertEqual(ui.waypoint.spot, ui.chart.spots[0])
+        click(ui.search, ui.search.rect().center())
+        self.assertIsNotNone(ui.waypoint.spot)
+        click(ui.route_note, ui.route_note.rect().center())
+        self.assertIsNone(ui.waypoint.spot)
+        self.assertEqual(ui.places.currentRow(), -1)
+
     def test_catalogue_tiles_follow_wheel_and_scrollbar(self):
         ui, view = self.scaled_app()
         qt = self.qt

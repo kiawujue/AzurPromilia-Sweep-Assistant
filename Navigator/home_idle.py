@@ -8,7 +8,7 @@ from copy import copy
 import win32con
 
 from home_inventory import SnapshotReader
-from model import BASE, ROOT, read
+from model import ROOT, read
 from userdata import DATA
 from world_map import MapLabels
 
@@ -56,7 +56,7 @@ def button(rows, key):
 
 class HomeLabels(MapLabels):
     def start(self):
-        self.start_source((BASE / "home_labels.lua").read_text("utf8"))
+        self.subscribe("homebuttons")
 
 
 class Visit:

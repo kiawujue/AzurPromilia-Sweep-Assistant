@@ -123,6 +123,39 @@ class PreviewTests(TestCase):
         self.assertLess(len(zones[0]), len(zones[1]))
         self.assertEqual(zones[1:], [boss_avoid.zones_for(100)] * 3)
 
+    def test_mixed_chest_after_boss_allows_only_departure_from_that_arena(self):
+        import boss_avoid
+        from sweep_network import clear_path
+        boss = XYZ(260.25, 269.63, 558.72)
+        chest = XYZ(313.01, 270.36, 662.15)
+        arena = boss_avoid.Zone(boss.x, boss.y, boss.z)
+        other = boss_avoid.Zone(300, 270, 580)
+        def link(kind, a, b, include=False):
+            stop = SimpleNamespace(kind=kind, point=b, avoid=True, include_boss=include)
+            return SimpleNamespace(stop=stop, points=[a, b], node=None)
+        self.chart.overview = []
+        self.chart.links = [
+            link("BOSS 扫荡", XYZ(367, 227, 546), boss, True),
+            link("野生宝箱", boss, chest),
+        ]
+        def zones(world, pet):
+            return (other,) if pet == 7 else (arena, other)
+        self.chart.links[0].stop.point = SimpleNamespace(x=boss.x, y=boss.y, z=boss.z, pet=7)
+        with patch("boss_avoid.zones_for", side_effect=zones):
+            self.plan.step(self.chart, self.frame)
+            self.plan.ready = 0
+            self.plan.step(self.chart, self.frame)
+            token, batch, _ = self.plan.pending
+            self.assertEqual([key[2] for key in batch], [(other,), (other,)])
+            self.frame.airpath = token + " NETWORK|-/-|260.25 273 558.72 264 275 565 313.01 274 662.15/-"
+            self.assertTrue(self.plan.step(self.chart, self.frame)["s1"][0])
+            self.chart.links[1].node = boss
+            self.assertIsNone(self.plan.step(self.chart, self.frame)["s1"])
+            self.assertEqual(self.plan.selected[1][0][2], (arena, other))
+        self.assertFalse(clear_path([boss, XYZ(261, 271, 560)], (other,), arena))
+        self.assertFalse(clear_path([boss, XYZ(300, 270, 580), chest], (other,), arena))
+        self.assertFalse(clear_path([boss, XYZ(260, 270, 530), chest], (other,), arena))
+
     def test_invalid_coordinates_rejected(self):
         with self.assertRaises(ValueError):
             decode("NETWORK|0 nan 3 1 2 3/-",1)

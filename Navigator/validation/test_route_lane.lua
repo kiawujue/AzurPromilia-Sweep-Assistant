@@ -338,6 +338,29 @@ tick(ceiling,V(4,10,0))
 assert(not ceiling.fixed.retry and #ceiling.fixed.path>2)
 assert(ceiling.fixed.path[3].y<10,'expected downward bypass')
 local lane=assert(load(source('flight_lane')..'\nreturn FlightLane'))()
+do
+    local boss,box=V(260.25,272.83,558.72),V(313.01,273.56,662.15)
+    local back,detour=lane.cost({boss,V(282,273,527),box},boss,box)
+    local up=V(0,7,0)
+    local high=lane.cost({boss,boss+up,box+up,box},boss,box)
+    local direct,turn=lane.cost({boss,box},boss,box)
+    assert(detour and not turn and direct<high and high<back)
+    -- The first Air result doubles back. An unconfirmed upper route
+    -- must leave it intact, a checked shorter alternative may replace it.
+    local function run(allow)
+        local function begin(_,_,_,_,_,_,options)
+            local function edit(a,b)
+                if a.y<274 then return {a,V(282,273,527),b} end
+                if allow then return {a,b} end
+            end
+            return options.preview(nil,nil,nil,nil,nil,function()return false end,edit)
+        end
+        local network=assert(load('local U,FlightLane,begin=...\n'..source('sweep_network')..'\nreturn nativeNetwork'))(U,lane,begin)
+        return network(101,'35 260.25 269.63 558.72 313.01 270.36 662.15',false)
+    end
+    assert(run(false):find('527.000',1,true))
+    assert(not run(true):find('527.000',1,true))
+end
 assert(not lane.clear(U,A,B))
 assert(lane.clear(U,A-V(0,1,0),B-V(0,1,0)))
 local function plan(path)

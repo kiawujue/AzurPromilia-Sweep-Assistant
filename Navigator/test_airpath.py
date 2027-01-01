@@ -50,7 +50,10 @@ class AirPathTests(TestCase):
             with self.assertRaises(ValueError):
                 q.begin(replace(state(), world=101), self.s)
             q.begin(state(), self.s)
-            script = (q.folder / "main.lua").read_text("utf-8-sig")
+            import bridge
+            script = bridge.feed_source(root).decode()
+            self.assertTrue(q.control.read_text().startswith("flight " + q.token))
+            self.assertFalse(list((root / "mods").iterdir()))
             self.assertIn("GraphType.Air", script)
             self.assertIn("P.CheckCapsule", script)
             self.assertNotIn("SetPosition", script)
@@ -59,12 +62,12 @@ class AirPathTests(TestCase):
             with self.assertRaises(ValueError):
                 other.begin(state(), self.s)
             other.close()
-            self.assertTrue(q.folder.exists())
+            self.assertTrue(q.control.exists())
             q.output.parent.mkdir(parents=True)
             q.output.write_text(self.frog)
             self.assertEqual(q.check(), airpath.parse(self.frog))
             q.close()
-            self.assertFalse(q.folder.exists())
+            self.assertFalse(q.control.exists())
             self.assertFalse(q.output.exists())
 
     def test_preview(self):

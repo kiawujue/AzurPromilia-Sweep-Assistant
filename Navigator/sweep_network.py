@@ -106,12 +106,12 @@ def decorate(text, results, *, native_only=False):
 
 
 def request_data(token, batch):
-    world, _, zones, _ = batch[0]
+    world, _, zones, _, _ = batch[0]
     if not zones:
         return f"{token} {world} NETWORK {WALK_LIMIT:g} " + " ".join(k[-1] for k in batch)
     rows = [f"{token} {world} NETWORKZ {WALK_LIMIT:g} {len(zones)}"]
     rows.extend(f"{z.x:.3f} {z.z:.3f} {z.top:.3f} {z.radius:.3f}" for z in zones)
-    for _, _, _, pair in batch:
+    for _, _, _, _, pair in batch:
         x,y,z,u,v,w = map(float,pair.split())
         try:
             via = boss_avoid.detour([XYZ(x,y+3.2,z), XYZ(u,v+3.2,w)], zones)[1:-1]
@@ -123,7 +123,29 @@ def request_data(token, batch):
     return " ".join(rows)
 
 
-def clear_path(path, zones):
+def departure_zone(chart, index, start, zones):
+    """An explicit boss visit can be the start of the next mixed leg."""
+    if not index or getattr(chart.links[index], "node", None) is not None:
+        return None
+    previous = chart.links[index - 1].stop
+    if not getattr(previous, "include_boss", False) or previous.point.y is None:
+        return None
+    if view.xyz(previous.point) != view.xyz(start):
+        return None
+    return next((z for z in zones if math.dist((z.x, z.y, z.z), (start.x, start.y, start.z)) < .01), None)
+
+
+def clear_path(path, zones, departure=None):
+    if departure and path:
+        # Only the initial exit is allowed. Reject paths staying inside or
+        # crossing the same arena again, including bends with both ends outside.
+        outside = not boss_avoid.contains(path[0], departure)
+        for a, b in zip(path, path[1:]):
+            if outside and boss_avoid.crosses(a, b, departure):
+                return False
+            outside = not boss_avoid.contains(b, departure)
+        if not outside:
+            return False
     return not zones or not any(boss_avoid.crosses(a, b, z)
                                 for a, b in zip(path, path[1:]) for z in zones)
 
@@ -161,14 +183,20 @@ class Survey:
             if a.y is None or b.y is None:
                 continue
             pair = view.xyz(a) + " " + view.xyz(b)
-            stop = chart.links[int(name[1:])].stop if name.startswith("s") else None
+            index = int(name[1:]) if name.startswith("s") else None
+            stop = chart.links[index].stop if index is not None else None
             zones = ()
+            departure = None
             if avoid or getattr(stop, "avoid", False):
                 exempt = pet
                 if stop is not None:
                     exempt = getattr(b, "pet", None) if getattr(stop, "include_boss", False) else None
                 zones = boss_avoid.zones_for(frame.world, exempt)
-            legs[name] = ((frame.world, frame.mounted, zones, pair), math.dist((a.x,a.y,a.z),(b.x,b.y,b.z)) <= WALK_LIMIT)
+                if zones and index is not None:
+                    departure = departure_zone(chart, index, a, zones)
+                    if departure:
+                        zones = tuple(z for z in zones if z != departure)
+            legs[name] = ((frame.world, frame.mounted, zones, departure, pair), math.dist((a.x,a.y,a.z),(b.x,b.y,b.z)) <= WALK_LIMIT)
         selection = tuple(legs.values())
         if selection != self.selected:
             self.cancel()
@@ -183,9 +211,9 @@ class Survey:
                     parsed = [((), ())] * len(batch)
                 for key, (air, walk) in zip(batch, parsed):
                     old = self.cache.get(key, ((), ()))
-                    if not clear_path(air, key[2]):
+                    if not clear_path(air, key[2], key[3]):
                         air = ()
-                    if not clear_path(walk, key[2]):
+                    if not clear_path(walk, key[2], key[3]):
                         walk = ()
                     self.cache[key] = (air or old[0], walk or old[1], frame.x, frame.z)
                 self.cancel()
@@ -199,10 +227,10 @@ class Survey:
         results, queue = {}, {}
         for name, (key, near) in legs.items():
             saved = self.cache.get(key)
-            if not saved and key[2]:
+            if not saved and (key[2] or key[3]):
                 # Only requery legs whose actual Air or World corners enter a zone.
-                raw = self.cache.get((key[0], key[1], (), key[3]))
-                if raw and raw[0] and clear_path(raw[0], key[2]) and clear_path(raw[1], key[2]):
+                raw = self.cache.get((key[0], key[1], (), None, key[-1]))
+                if raw and raw[0] and clear_path(raw[0], key[2], key[3]) and clear_path(raw[1], key[2], key[3]):
                     self.cache[key] = saved = raw
             if saved:
                 air, walk, x, z = saved

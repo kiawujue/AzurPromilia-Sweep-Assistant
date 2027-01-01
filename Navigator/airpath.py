@@ -12,7 +12,7 @@ import terrain_routes
 from boss_avoid import crosses
 from bridge import Endpoint
 from following import Path, XYZ, mix, project
-from model import BASE, ROOT
+from model import ROOT
 
 RADIUS = 3.5
 # Leave a little for delayed key-up inside the extra 2.4 m / 1.65 m
@@ -1260,30 +1260,19 @@ class LiveQuery:
 
 
 class Query(Endpoint):
-    script_name = "airpath.lua"
-    manifest = (
-        Endpoint.manifest.replace(b"kibo.endpoint", b"kibo.airpath")
-        .replace("临时查询".encode(), "飞行净空检查".encode())
-        .replace("只读查询".encode(), "只读查询空中路径和碰撞".encode())
-    )
-
     def __init__(self, root=ROOT):
-        self.folder = root / "mods/kibo.airpath"
-        self.source = None
-        self.output = root / "state/kibo.airpath" / (uuid4().hex + ".txt")
+        super().__init__(root)
+        self.output = self.file
 
     def begin(self, frame, spot):
         if not frame or frame.mode != "play" or frame.world != spot.world or frame.mount < 0:
             raise ValueError("请在目标世界停稳后再规划")
         if not all(v is not None and math.isfinite(v) for v in (spot.x, spot.y, spot.z)):
             raise ValueError("缺少目标三维坐标")
-        if self.folder.exists():
-            raise ValueError("已有飞行规划模块，请等待其结束")
+        if spot.world not in (100, 101) or max(abs(spot.x), abs(spot.y), abs(spot.z)) > 10000:
+            raise ValueError("飞行目标超出地图范围")
         lift = 0 if frame.mounted else 5.5
-        header = f"local output='{self.output.name}'\nlocal script=[==[\nlocal world,tx,ty,tz,lift,radius={int(spot.world)},{spot.x:.6f},{spot.y:.6f},{spot.z:.6f},{lift},{RADIUS}\n"
-        script = (BASE / self.script_name).read_text("utf-8-sig")
-        bridge = (BASE / "airpath_bridge.lua").read_text("utf-8-sig")
-        self.publish((header + script + "\n]==]\n" + bridge).encode())
+        self.subscribe("flight", spot.world, spot.x, spot.y, spot.z, lift, RADIUS)
         self.deadline = time.monotonic() + 18
 
     def check(self):
@@ -1294,7 +1283,3 @@ class Query(Endpoint):
         except (FileNotFoundError, PermissionError):
             return None
         return parse(data) if data.strip() else None
-
-    def close(self):
-        super().close()
-        self.output.unlink(missing_ok=True)

@@ -536,6 +536,21 @@ class SweepExitTests(TestCase):
         self.assertIs(self.d.open_map(), opened)
         self.assertEqual(self.d.key.call_args_list, [call(ord("M"))] * 2)
 
+    def test_late_map_after_timeout_is_not_toggled_closed(self):
+        world = replace(self.f, top_page="pageMainCity")
+        opened = replace(world, mode="map", scene=world.world, top_page="pageBigMap")
+        self.d.wait.side_effect = [world, tracker.SiteUnknown(), opened, opened]
+        self.assertIs(self.d.open_map(), opened)
+        self.d.key.assert_called_once_with(ord("M"))
+        self.assertEqual(self.d.wait.call_args_list[2].kwargs["after"], world.seq)
+
+    def test_missed_open_is_bounded_and_deferrable(self):
+        world = replace(self.f, top_page="pageMainCity")
+        self.d.wait.side_effect = [world] + [tracker.SiteUnknown(), world] * 3
+        with self.assertRaisesRegex(tracker.DeferredStep, "连续 3 次"):
+            self.d.open_map()
+        self.assertEqual(self.d.key.call_count, 3)
+
     def test_replay_opens_map_while_locked_without_moving_or_waiting_for_exit(self):
         hit = replace(self.f, in_battle=True, locked=96250, top_page="pageMainCity")
         opened = replace(hit, mode="map", scene=SPOT.world)

@@ -2,6 +2,17 @@
 -- tracking must preserve obstacle clearance above the mounted rider.
 local FlightLane={radius=1,low=-1,high=1}
 local clearanceBelow,clearanceAbove=1,3.5
+-- A low Air graph may leave a plateau on the entrance side. Compare a
+-- higher, fully checked route only for pronounced detours. Charge both
+-- the ascent and descent even when evaluating a preview above the pins.
+function FlightLane.cost(path,a,b)
+    local function seconds(u,v)
+        return math.sqrt(((v.x-u.x)^2+(v.z-u.z)^2)/121+(v.y-u.y)^2/36)
+    end
+    local cost=seconds(a,path[1])+seconds(path[#path],b)
+    for i=2,#path do cost=cost+seconds(path[i-1],path[i]) end
+    return cost,cost>seconds(a,b)*1.22+1
+end
 function FlightLane.arrived(delta,radius,height)
     if not height then return delta.magnitude<=radius end
     return delta.y>=0 and delta.y<=height and delta.x^2+delta.z^2<=radius^2

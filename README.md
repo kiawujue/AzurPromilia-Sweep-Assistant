@@ -7,13 +7,20 @@
 
 在《蓝色星原》的新芽山谷和弗利斯城邦，选择奇波、BOSS、宝箱或奇波蛋，预览路线后单独扫荡，也可以把四类目标排进同一个定时任务。
 
-**[下载 v1.5.1 · Windows x64](https://github.com/kiawujue/AzurPromilia-Sweep-Assistant/releases/download/v1.5.1/AzurPromilia-Sweep-Assistant-v1.5.1.exe) · [详细使用手册](Navigator/README.md) · [奇波进化与捕捉索引](Navigator/奇波进化与捕捉.md)**
+**[下载 v1.5.2 · Windows x64](https://github.com/kiawujue/AzurPromilia-Sweep-Assistant/releases/download/v1.5.2/AzurPromilia-Sweep-Assistant-v1.5.2.exe) · [详细使用手册](Navigator/README.md) · [奇波进化与捕捉索引](Navigator/奇波进化与捕捉.md)**
 
 **QQ 群 1121961344**　有什么问题，欢迎进群反馈。
 
 > **必需依赖**
 >
 > 游戏需要已加载 **AzurLua**。可[下载 AzurModToolbox v1.1.0（Windows x64）](https://github.com/kiawujue/AzurModToolbox/releases/download/v1.1.0/AzurModToolbox-v1.1.0-win-x64.zip)，按[管理器说明](https://github.com/kiawujue/AzurModToolbox#首次使用)在「设置 → 游戏与路径」中检查或安装 AzurLua，再启动游戏。管理器无需常驻。
+
+## v1.5.2 更新
+
+- **地图点位标记**　点击点位后，助手地图、游戏画面和游戏大地图同步显示目标和距离。单击表单项外的空白处可清除标记。
+- **混合扫荡**　路线从地图左上角开始，按每行 150 米从左到右、逐行向下排列。关闭混合扫荡后恢复手动顺序。混合距离上限提高到 500 米，飞行按水平距离衔接，高差计入耗时，步行保留高差限制。
+- **路线和传送**　改进 BOSS、宝箱和奇波蛋之间的衔接及路线显示。网络延迟导致大地图打开或传送点确认失败时，助手会重新检查并有限重试。
+- **单一临时会话**　宝箱、奇波蛋、技能、防御、捕捉、特技、地图、家园和飞行查询共用一个临时会话。修复重复创建扫描目录导致的 WinError 183。升级后首次连接会清理与旧版完全一致的宝箱和奇波蛋扫描模块，保留改动过的文件。
 
 ## v1.5.1 更新
 
@@ -32,7 +39,7 @@
 
 ## 第一次使用
 
-1. 下载 [AzurPromilia-Sweep-Assistant-v1.5.1.exe](https://github.com/kiawujue/AzurPromilia-Sweep-Assistant/releases/download/v1.5.1/AzurPromilia-Sweep-Assistant-v1.5.1.exe)，放进有写入权限的文件夹。程序已包含 Python 运行环境。升级前请退出旧版并备份同目录的 `UserData`，再把新版 EXE 放到原目录。
+1. 下载 [AzurPromilia-Sweep-Assistant-v1.5.2.exe](https://github.com/kiawujue/AzurPromilia-Sweep-Assistant/releases/download/v1.5.2/AzurPromilia-Sweep-Assistant-v1.5.2.exe)，放进有写入权限的文件夹。程序已包含 Python 运行环境。升级前请退出旧版并备份同目录的 `UserData`，再把新版 EXE 放到原目录。
 2. 确认游戏已加载 AzurLua，进入大世界并关闭游戏地图。启动助手，按系统提示允许管理员权限，点击「连接游戏」选择前台或后台模式。
 3. 如果没有自动识别游戏，选择对应窗口。若提示找不到 AzurLua，点击「选择运行目录」，指定 AzurLua、游戏或管理器所在文件夹。
 4. 在「战斗方案」确认编队、动作和召唤坐骑的方式并保存。选择扫荡页面、地图和目标，勾选「游戏内显示路径」检查路线，再点「一键扫荡」。
@@ -69,7 +76,7 @@
 
 ### 定时任务与混合扫荡
 
-点击「新建」添加任务，选择执行一次或循环。勾选「混合扫荡」后，助手把后续任务中顺路的点位插入当前路线，默认合并距离为 30 米。若奇波和 BOSS 两个步骤选中了同一首领，由 BOSS 步骤统一处理。
+点击「新建」添加任务，选择执行一次或循环。勾选「混合扫荡」后，助手按地图位置和路线自动排序，默认混合距离为 30 米，最大可设为 500 米。关闭后按手动顺序执行。若奇波和 BOSS 两个步骤选中了同一首领，由 BOSS 步骤统一处理。
 
 ![在定时任务编辑器中组合四类扫荡、特殊捕捉和挂机](Navigator/validation/new-task-edit.png)
 

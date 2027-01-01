@@ -134,6 +134,16 @@ class BossTests(TestCase):
         self.assertEqual(Counter(d.calls), Counter({(b.world,b.object_id):5 for b in REGION_BOSSES.values()}))
         self.assertEqual(self.run_fake(d, ["normal","elite"]), 0)
 
+    def test_mixed_continuation_requires_confirmed_quota_and_home_check(self):
+        for stale in (True, False):
+            d = FakeDriver({200585: 1}, stale=stale)
+            d.mixed = Mock(enabled=True)
+            events = []
+            d.mixed.continue_after_boss.side_effect = lambda *_: events.append("pickup")
+            with patch.object(bs, "home_after_boss", side_effect=lambda *_: events.append("home")):
+                self.run_fake(d, ["elite"])
+            self.assertEqual(events, ["home"] if stale else ["home", "pickup"])
+
     def test_no_repeat_if_game_did_not_confirm(self):
         d = FakeDriver({200585: 5}, stale=True)
         self.assertEqual(self.run_fake(d, ["elite"]), 0)

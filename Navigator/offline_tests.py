@@ -40,15 +40,14 @@ def main():
         import background
         import bridge
         stack.enter_context(patch.object(background.channel, "send", deny("background input")))
-        publish = bridge.Endpoint.publish
+        requests = bridge._requests
 
-        def isolated_publish(endpoint, source):
-            # Allow fixture manifests only inside this run's temporary tree.
-            if not endpoint.folder.resolve().is_relative_to(scratch):
+        def isolated_requests(control):
+            if not control.resolve().is_relative_to(scratch):
                 raise AssertionError("Offline test attempted live endpoint")
-            return publish(endpoint, source)
+            return requests(control)
 
-        stack.enter_context(patch.object(bridge.Endpoint, "publish", isolated_publish))
+        stack.enter_context(patch.object(bridge, "_requests", isolated_requests))
         result = unittest.main(module=None, exit=False, verbosity=2).result
         return int(not result.wasSuccessful())
 

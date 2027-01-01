@@ -246,7 +246,7 @@ class MapIconTests(TestCase):
 
     def test_missing_detail_after_retry_never_clicks_transfer(self, _):
         with self.assertRaisesRegex(tracker.MapIconUnresponsive, "已选 #0"):
-            self.select([self.page] * 12)
+            self.select([self.page] * 20)
         self.assertEqual(self.inputs.press.call_count, 2)
         self.assertTrue(all(c.args[1:] == self.node.screen for c in self.d.move.call_args_list))
 
@@ -255,7 +255,17 @@ class MapIconTests(TestCase):
             self.select([replace(self.page, selected=1001004)] + [self.page] * 12)
         self.assertNotIsInstance(result.exception, tracker.MapIconUnresponsive)
 
-    def retry_transfer(self, current, *, fails_twice=False):
+    def test_delayed_panel_requires_no_third_click(self, _):
+        result = self.select([self.page] * 13 + [self.detail])
+        self.assertEqual(result.selected, self.node.id)
+        self.assertEqual(self.inputs.press.call_count, 2)
+
+    def test_late_button_only_waits_for_confirmed_target(self, _):
+        result = self.select([replace(self.detail, button=None)] * 12 + [self.detail])
+        self.assertEqual(result.button, self.detail.button)
+        self.inputs.press.assert_called_once_with("left")
+
+    def retry_transfer(self, current, *, fails_twice=False, background=True):
         start = replace(self.page, mode="play", top_page="pageMainCity", in_battle=False)
         ready = replace(start, seq=start.seq+5)
         exc = tracker.MapIconUnresponsive("still on map", self.page, self.node)
@@ -264,9 +274,59 @@ class MapIconTests(TestCase):
         self.d.release_inputs = Mock()
         self.d.transfer_from_map = Mock(side_effect=[exc, exc if fails_twice else ready])
         self.d.wait = Mock(side_effect=[current, ready])
-        with patch.object(tracker.background, "enabled", True), patch.object(
+        with patch.object(tracker.background, "enabled", background), patch.object(
                 tracker.background, "channel", held=set()):
             return self.d.transfer(replace(SPOT, world=100), start, self.node.id)
+
+    def test_foreground_reopens_same_node_and_defers_on_second_failure(self, _):
+        self.assertEqual(self.retry_transfer(self.page, background=False).mode, "play")
+        self.d.key.assert_called_once_with(ord("M"))
+        self.assertEqual([c.args[2] for c in self.d.transfer_from_map.call_args_list],
+                         [self.node.id, self.node.id])
+        with self.assertRaises(tracker.DeferredStep):
+            self.retry_transfer(self.page, background=False, fails_twice=True)
+        self.d.key.assert_called_once_with(ord("M"))
+
+    def test_ranger_house_slow_map_reopens_and_transfers_only_once(self, _):
+        d = self.d
+        node = replace(model.waypoints()[101][1010006], screen=(979, 571))
+        first = replace(self.page, mode="play", world=101, top_page="pageMainCity",
+                        x=16, z=1226, in_battle=False, nodes={}, scene=0)
+        page = replace(first, mode="map", top_page="pageBigMap", scene=101, nodes={node.id: node})
+        new = replace(page, nodes={node.id: replace(node, screen=(960, 409))})
+        panel = replace(new, selected=node.id, detail=True, button=(1674, 1004))
+        current = first
+        taps, clicks = [], []
+
+        def key(code):
+            nonlocal current
+            self.assertEqual(code, ord("M"))
+            taps.append(current.mode)
+            current = first if current.mode == "map" else page if len(taps) == 1 else new
+
+        def click(frame, point, verify=None):
+            nonlocal current
+            self.assertTrue(verify is None or verify(current))
+            clicks.append(point)
+            if point == (960, 409):
+                current = panel
+            return True
+
+        def wait(predicate=lambda f: True, *args, **kwargs):
+            self.clock += .5
+            self.assertTrue(predicate(current))
+            return replace(current, seq=int(self.clock * 2))
+
+        d.spot = replace(SPOT, world=101)
+        d.key, d.click, d.wait = key, click, wait
+        d.release_inputs = Mock()
+        d.wait_for_arrival = Mock(return_value=first)
+        with (patch.object(tracker.background, "enabled", False),
+              patch.object(tracker.time, "monotonic", side_effect=lambda: self.clock)):
+            self.assertIs(d.transfer(d.spot, first, node.id), first)
+        self.assertEqual(taps, ["play", "map", "play"])
+        self.assertEqual(clicks, [(979, 571), (979, 571), (960, 409), (1674, 1004)])
+        d.wait_for_arrival.assert_called_once()
 
     def test_unresponsive_icon_reopens_once_before_confirming_transfer(self, _):
         self.assertEqual(self.retry_transfer(self.page).mode, "play")

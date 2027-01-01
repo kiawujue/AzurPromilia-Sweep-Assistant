@@ -1,10 +1,9 @@
 """Switch the displayed world through visible localized map labels only."""
 
 import math
-from uuid import uuid4
 
 from bridge import Endpoint
-from model import BASE, READER_ID, ROOT, WORLDS
+from model import WORLDS
 from recovery import DeferredStep, clock as time
 
 BIG = "pageBigMap"
@@ -27,39 +26,8 @@ def selectable(frame, page):
 
 
 class MapLabels(Endpoint):
-    manifest = f"""[mod]
-api=azlua1
-id=kibo.maplabels
-name=Map labels
-version=0.1.0
-entry=main.lua
-enabled=true
-depends={READER_ID}
-""".encode()
-
-    def __init__(self):
-        self.folder = ROOT / "mods/kibo.maplabels"
-        self.file = ROOT / "state/kibo.maplabels" / (uuid4().hex + ".txt")
-        self.source = None
-
-    def start(self, script="map_labels.lua"):
-        code = (BASE / script).read_text("utf8")
-        self.start_source(code)
-
-    def start_source(self, code):
-        bridge = (
-            (BASE / "skill_bridge.lua")
-            .read_text("utf8")
-            .replace("kibo.skillscan", "kibo.maplabels")
-        )
-        self.publish(
-            (
-                f"local keep=1\nlocal output='{self.file.name}'\nlocal script=[==[\n"
-                + code
-                + "\n]==]\n"
-                + bridge
-            ).encode()
-        )
+    def start(self):
+        self.subscribe("labels")
 
     def sample(self, page, name):
         if abs(time.time() - self.file.stat().st_mtime) > 0.4:
@@ -127,10 +95,6 @@ depends={READER_ID}
             except (OSError, ValueError):
                 previous = None
         return False
-
-    def close(self):
-        super().close()
-        self.file.unlink(missing_ok=True)
 
 
 def select_world(driver, page, world, log=print):

@@ -2,6 +2,9 @@
 
 import json
 import os
+import re
+from contextlib import contextmanager, suppress
+from uuid import uuid4
 import stat
 import time
 from tempfile import NamedTemporaryFile
@@ -83,7 +86,7 @@ enabled=true
     def _check_reader(self, manifest):
         if not self.owned or not self.lock.isLocked() or _redirected(self.folder):
             raise ValueError("没有本次会话的读取模块，未自动重载")
-        expected = {"main.lua", "reader.lua"}
+        expected = {"main.lua", "reader.lua", "feeds.lua"}
         if manifest:
             expected.add("mod.ini")
         if set(self.installed) != expected or {p.name for p in self.folder.iterdir()} != expected:
@@ -107,7 +110,7 @@ enabled=true
         if time.time() - stamp.st_mtime > 5:
             raise ValueError("AzurLua 状态已过期，未自动重载")
         # The host clears a fault on its next registry scan without this ID.
-        # Keep both scripts and the session lock. Never edit enabled.ini.
+        # Keep the scripts and the session lock. Never edit enabled.ini.
         (self.folder / "mod.ini").unlink()
         del self.installed["mod.ini"]
         self.reloading = (pid, now, stamp.st_mtime_ns)
@@ -149,6 +152,7 @@ enabled=true
         folder = json.dumps((DATA / "routes").resolve().as_posix() + "/", ensure_ascii=False)
         folder = folder.replace("]", r"\093")  # Keep the outer Lua long string intact.
         overlay = (BASE / "route_preview.lua").read_text("utf8").replace("__PROFILE__", folder)
+        overlay = overlay.replace("-- WAYPOINT", (BASE / "waypoint.lua").read_text("utf8"))
         if background:
             controller = (BASE / "background.lua").read_text("utf8").replace("__PROFILE__", folder)
             overlay = controller + "\n" + overlay
@@ -183,6 +187,7 @@ enabled=true
         overlay = (BASE / "flight_lane.lua").read_text("utf8") + "\n" + overlay
         files["reader.lua"] = files["reader.lua"].replace(b"__PROFILE__", folder.encode("utf8"))
         files["reader.lua"] = files["reader.lua"].replace(b"-- ROUTE_PREVIEW", overlay.encode("utf8"))
+        files["feeds.lua"] = feed_source(self.root)
         files["mod.ini"] = self.manifest
         if not self.owned and not self.lock.tryLock(0):
             if self.lock.error() == self.lock.LockError.PermissionError:
@@ -211,14 +216,18 @@ enabled=true
             if not self.owned:
                 self.lock.unlock()
             raise
+        fresh = not self.owned
         self.owned = True
         self.installed = existing
         try:
+            if fresh:
+                _reset_feeds(self.root)
+                _retire_scanners(self.root)
             for name, data in files.items():
                 if name not in self.installed:
                     _publish(self.folder / name, data)
                     self.installed[name] = data
-        except OSError:
+        except (OSError, ValueError):
             self.close()
             raise
 
@@ -229,42 +238,169 @@ enabled=true
         try:
             if self.folder.exists() and not _redirected(self.folder):
                 _remove_owned(self.folder, self.installed)
+            # Leave foreign control files untouched even on a failed connect.
+            with suppress(ValueError):
+                _reset_feeds(self.root)
         finally:
             self.installed.clear()
             self.owned = False
             self.lock.unlock()
 
 
-class Endpoint:
-    """Publish a temporary reader. Register the manifest last."""
+def _lua(name):
+    return (BASE / (name + ".lua")).read_text("utf-8-sig")
 
-    manifest = f"""[mod]
-api=azlua1
-id=kibo.endpoint
-name={APP_NAME} · 临时查询
-version=0.1.0
-description=只读查询
-entry=main.lua
-depends={READER_ID}
-enabled=true
-""".encode()
+
+def _scanner(kind):
+    code = _lua("chest_scan")
+    if kind == "egg":
+        return ("local config=(function()\n" + _lua("egg_scan") + "\nend)()\n"
+                "return (function(...)\n" + code + "\nend)(config)")
+    return code
+
+
+def _retire_scanners(root):
+    """Remove only byte-identical standalone scanners from the previous release."""
+    for kind, name, detail in (
+        ("chest", "野外宝箱识别", "只读野外宝箱与互动提示"),
+        ("egg", "奇波蛋识别", "只读大世界奇波蛋、交互提示与拾取结果"),
+    ):
+        reader_id = f"kibo.{kind}scan"
+        manifest = (f"[mod]\napi=azlua1\nid={reader_id}\nname={name}\nversion=0.1.0\n"
+                    f"description={detail}\nentry=main.lua\nenabled=true\n").encode()
+        folder = root / "mods" / reader_id
+        try:
+            if not folder.is_dir() or _redirected(folder):
+                continue
+            files = list(folder.iterdir())
+            if {p.name for p in files} != {"main.lua", "mod.ini"} or any(
+                    _redirected(p) or not p.is_file() for p in files):
+                continue
+            code = (folder / "main.lua").read_bytes()
+            match = re.match(rb"local output='([0-9a-f]{32}\.txt)'\n", code)
+            if not match or (folder / "mod.ini").read_bytes() != manifest:
+                continue
+            wrapper = _lua("skill_bridge").replace("kibo.skillscan", reader_id)
+            legacy = (f"local output='{match[1].decode()}'\nlocal keep=1\nlocal script=[==[\n"
+                      + _scanner(kind) + "\n]==]\n" + wrapper).encode()
+            if code == legacy:
+                _remove_owned(folder, {"main.lua": legacy, "mod.ini": manifest})
+        except OSError:
+            # An inaccessible old module must not prevent a new session.
+            continue
+
+
+def _control(root):
+    return root / "state" / f".{READER_ID}.feeds"
+
+
+_READERS = {"catch": "catch_reader", "labels": "map_labels", "homebuttons": "home_labels",
+            "tricks": "trick_reader", "flight": "airpath"}
+_SKILLS = {"skills", "defense", "feedback", "recordfeedback"}
+_CHANNELS = set(_READERS) | _SKILLS | {"stock", "workstock", "chest", "egg"}
+
+
+def feed_source(root):
+    """Only package known scripts. Requests contain identifiers and numbers, never Lua."""
+    sources = {key: _lua(name) for key, name in _READERS.items()}
+    sources.update(chest=_scanner("chest"), egg=_scanner("egg"),
+                   inventory=_lua("home_inventory"),
+                   enemy=_lua("enemy_skill").replace("-- DAMAGE_DATA", _lua("skill_data")))
+    lines = []
+    for key, body in sources.items():
+        if "]====]" in body:
+            raise ValueError(f"Invalid Lua delimiter in {key}")
+        lines.append(f"    {key}=[====[\n{body}\n]====],")
+    path = json.dumps(_control(root).resolve().as_posix(), ensure_ascii=False).replace("]", r"\093")
+    return _lua("session_feeds").replace("__CONTROL__", path).replace(
+        "-- FEED_SOURCES", "\n".join(lines)).encode()
+
+
+@contextmanager
+def _requests(control):
+    # Preview pages and the sweep worker can be in different processes.
+    from PySide6.QtCore import QLockFile
+
+    control.parent.mkdir(parents=True, exist_ok=True)
+    lock = QLockFile(str(control) + ".lock")
+    if not lock.tryLock(1500):
+        raise ValueError("临时会话正在更新采样请求，请稍后重试")
+    try:
+        if control.is_symlink() or (control.exists() and _redirected(control)):
+            raise ValueError("临时会话请求文件已重定向")
+        old = control.read_bytes() if control.exists() else b""
+        rows = old.decode("ascii").splitlines()
+        if any(not re.fullmatch(r"[a-z]+ [0-9a-f]{32}(?: [-.0-9]+)*", row)
+               or row.split()[0] not in _CHANNELS for row in rows):
+            raise ValueError("临时会话请求文件内容异常，未覆盖")
+        yield rows
+        data = "".join(row + "\n" for row in rows).encode("ascii")
+        if data != old:
+            # Windows may briefly deny replacement during XLua's ReadAllText.
+            tmp = None
+            try:
+                if data:
+                    with NamedTemporaryFile(dir=control.parent, delete=False) as out:
+                        tmp = out.name
+                        out.write(data)
+                for attempt in range(8):
+                    try:
+                        if tmp:
+                            os.replace(tmp, control)
+                            tmp = None
+                        else:
+                            control.unlink(missing_ok=True)
+                        break
+                    except PermissionError:
+                        if attempt == 7:
+                            raise
+                        time.sleep(.015)
+            finally:
+                if tmp:
+                    os.unlink(tmp)
+    finally:
+        lock.unlock()
+
+
+def _reset_feeds(root):
+    if _control(root).exists():
+        with _requests(_control(root)) as rows:
+            rows.clear()
+
+
+class Endpoint:
+    """A subscription inside the session. Closing one never unloads the reader."""
 
     def __init__(self, root=ROOT):
-        self.folder = root / "mods/kibo.endpoint"
-        self.source = None
+        self.control = _control(root)
+        self.token = uuid4().hex
+        self.file = root / "state" / READER_ID / (self.token + ".txt")
+        self.request = None
 
-    def publish(self, source):
-        self.folder.mkdir()
-        self.source = source
-        try:
-            _publish(self.folder / "main.lua", source)
-            _publish(self.folder / "mod.ini", self.manifest)
-        except OSError:
-            self.close()
-            raise
+    def subscribe(self, kind, *numbers):
+        if self.request or kind not in _CHANNELS or len(numbers) != (6 if kind == "flight" else 0):
+            raise ValueError("无效或重复的临时会话请求")
+        args = "".join(f" {v:.6f}" for v in numbers)
+        if args and not re.fullmatch(r"(?: -?\d+\.\d{6}){6}", args):
+            raise ValueError("飞行查询参数无效")
+        request = kind + " " + self.token + args
+        with _requests(self.control) as rows:
+            busy = {row.split()[0] for row in rows}
+            if (kind in _SKILLS and busy & _SKILLS) or (kind in {"flight", "tricks", "catch"} and kind in busy):
+                raise ValueError("临时会话中已有同类查询，请等待其结束")
+            if kind == "tricks":
+                self.file = self.file.with_name("tricks.txt")
+                self.file.unlink(missing_ok=True)
+            rows.append(request)
+        self.request = request
 
     def close(self):
-        if self.source is None:
+        if not self.request:
             return
-        _remove_owned(self.folder, {"main.lua": self.source, "mod.ini": self.manifest})
-        self.source = None
+        with _requests(self.control) as rows:
+            if self.request in rows:
+                rows.remove(self.request)
+                # An in-progress write must not prevent unsubscription.
+                with suppress(PermissionError):
+                    self.file.unlink(missing_ok=True)
+        self.request = None

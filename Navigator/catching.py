@@ -4,7 +4,6 @@ import math
 from recovery import clock as time
 import water
 from dataclasses import dataclass, replace
-from uuid import uuid4
 
 import win32api
 import win32con as vk
@@ -293,44 +292,14 @@ def decode(line):
     )
 
 
-_CATCH_FILE = uuid4().hex + ".txt"
-
-
 class CatchFeed(Endpoint):
-    manifest = f"""[mod]
-api=azlua1
-id=kibo.catchscan
-name=奇波捕捉 · 只读
-version=0.1.0
-entry=main.lua
-enabled=true
-depends={model.READER_ID}
-""".encode()
-
     def __init__(self, root=model.ROOT):
-        self.folder = root / "mods/kibo.catchscan"
-        self.source = None
-        self.file = root / "state/kibo.catchscan" / _CATCH_FILE
+        super().__init__(root)
         self.stamp = None
         self.previous = None
 
     def start(self):
-        if self.folder.exists():
-            raise RuntimeError("已有捕捉采样正在运行")
-        code = (model.BASE / "catch_reader.lua").read_text("utf-8-sig")
-        bridge = (
-            (model.BASE / "skill_bridge.lua")
-            .read_text("utf-8-sig")
-            .replace("kibo.skillscan", "kibo.catchscan")
-        )
-        self.publish(
-            (
-                f"local keep=1\nlocal output='{self.file.name}'\nlocal script=[==[\n"
-                + code
-                + "\n]==]\n"
-                + bridge
-            ).encode()
-        )
+        self.subscribe("catch")
 
     def read(self, f):
         stamp = self.file.stat()
@@ -352,9 +321,6 @@ depends={model.READER_ID}
             raise ValueError("捕捉角色或地图数据未同步")
         return s
 
-    def close(self):
-        super().close()
-        self.file.unlink(missing_ok=True)
 
 
 def matches(spot, m):

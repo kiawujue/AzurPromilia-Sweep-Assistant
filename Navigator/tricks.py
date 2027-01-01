@@ -5,9 +5,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from bridge import Endpoint
-from model import BASE, FORMS, ROOT
+from model import FORMS, ROOT, READER_ID
 
-MODULE = "kibo.tricks"
 PREPARATION = "pageAbbysLevelPreparation"
 SLOTS = (1, 2, 3)
 
@@ -280,7 +279,7 @@ class Reader:
     """The UI owns the module. A worker independently consumes the same snapshots."""
 
     def __init__(self, root=ROOT):
-        self.file = Path(root) / "state" / MODULE / "current.txt"
+        self.file = Path(root) / "state" / READER_ID / "tricks.txt"
         self.version = self.last_stamp = None
 
     def read(self):
@@ -307,26 +306,7 @@ class Feed(Reader):
     def __init__(self, root=ROOT):
         super().__init__(root)
         self.endpoint = Endpoint(root)
-        self.endpoint.folder = Path(root) / "mods" / MODULE
-        self.endpoint.manifest = self.endpoint.manifest.replace(
-            b"kibo.endpoint", MODULE.encode()
-        )
-        if self.endpoint.folder.exists():
-            raise ValueError("已有奇波特技读取模块，未覆盖")
-        script = (BASE / "trick_reader.lua").read_text("utf8")
-        bridge = (
-            (BASE / "skill_bridge.lua")
-            .read_text("utf8")
-            .replace("kibo.skillscan", MODULE)
-        )
-        self.file.unlink(missing_ok=True)
-        self.endpoint.publish(
-            (
-                f"local keep=1\nlocal output='{self.file.name}'\nlocal script=[==[\n{script}\n]==]\n"
-                + bridge
-            ).encode()
-        )
+        self.endpoint.subscribe("tricks")
 
     def close(self):
         self.endpoint.close()
-        self.file.unlink(missing_ok=True)

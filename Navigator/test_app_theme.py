@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from PySide6.QtCore import QEvent, Qt
+from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -76,6 +76,11 @@ class WindowTests(TestCase):
                 self.assertTrue(item.textAlignment() & Qt.AlignLeft)
             p.chart.picked.emit(2)
             self.assertEqual(len(p.list.selectedIndexes()),4)
+            QTest.mouseClick(p.detail, Qt.LeftButton)
+            self.assertIsNone(p.chart.selected)
+            self.assertIsNone(u.waypoint.spot)
+            self.assertEqual(p.list.currentRow(), -1)
+            self.assertNotIn(" · ", p.detail.text())
             for k,btn in p.checks.items():
                 if k != "EggSpecial":
                     btn.click()
@@ -115,6 +120,10 @@ class WindowTests(TestCase):
             self.assertEqual(len(p.places.selectedIndexes()),p.places.columnCount())
             self.assertEqual(p.places.currentRow(),i)
             self.assertEqual(p.grid.currentRow(),i)
+            QTest.mouseClick(p.summary, Qt.LeftButton)
+            self.assertIsNone(u.waypoint.spot)
+            self.assertIsNone(p.chart.selected)
+            self.assertEqual((p.places.currentRow(), p.grid.currentRow()), (-1, -1))
             p.places.setCurrentCell(0,1)
             self.assertEqual(p.chart.selected,p.chart.spots[0])
             p.checks["normal"].click()
@@ -364,6 +373,54 @@ class WindowTests(TestCase):
                     u.pets.currentRow() * cols + u.pets.currentColumn(), u.ids.index(pet)
                 )
 
+    def test_manual_pin_is_independent_of_routes_and_table_selection(self):
+        u = self.u
+        self.resize(1420, 840)
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        u.waypoint.path = folder / "waypoint.status"
+        u.preview_check.setChecked(False)
+        u.places.selectRow(0)
+        u.locate_spot(0, 5)
+        self.assertIsNone(u.waypoint.spot)
+        u.places.cellClicked.emit(0, 1)
+        self.assertEqual(u.waypoint.spot, u.chart.spots[0])
+        with patch.object(u.session, "owned", True):
+            u.sync_waypoint()
+            self.assertTrue(u.waypoint.path.is_file())
+            self.assertFalse(u.route_publisher.header)
+            self.assertFalse(u.overview.chart.cancel_pin.isHidden())
+            u.chart.cancel_pin.click()
+            self.assertFalse(u.waypoint.path.exists())
+            self.assertIsNone(u.waypoint.spot)
+            self.assertIsNone(u.chart.selected)
+            self.assertIsNone(u.spot)
+            self.assertEqual(u.places.currentRow(), -1)
+
+    def test_left_click_outside_items_clears_point_and_stays_cleared(self):
+        u = self.u
+        self.resize(1420, 840)
+        cells = u.places.viewport()
+        empty = cells.rect().bottomRight() - QPoint(6, 6)
+        self.assertFalse(u.places.indexAt(empty).isValid())
+        for widget, pos in ((cells, empty), (u.route_note, u.route_note.rect().center()),
+                            (u, QPoint(4, 4)), (u.chart, QPoint(50, 65))):
+            row = u.places.visualItemRect(u.places.item(0, 1)).center()
+            QTest.mouseClick(cells, Qt.LeftButton, pos=row)
+            spot = u.chart.spots[0]
+            self.assertEqual(u.waypoint.spot, spot)
+            QTest.mouseClick(u.search, Qt.LeftButton)
+            QTest.mouseClick(widget, Qt.RightButton, pos=pos)
+            self.assertEqual(u.waypoint.spot, spot)
+            QTest.mouseClick(widget, Qt.LeftButton, pos=pos)
+            self.assertIsNone(u.waypoint.spot)
+            self.assertIsNone(u.chart.selected)
+            self.assertIsNone(u.spot)
+            self.assertFalse(u.places.selectedIndexes())
+            self.assertEqual(u.places.currentRow(), -1)
+            self.assertFalse(u.status_line.text() or u.composition.text())
+            u.preview()
+            self.assertIsNone(u.chart.selected)
+
     def test_schedule_preview_follows_game_map_even_between_rounds(self):
         u = self.u
         folder = Path(self.enterContext(TemporaryDirectory()))
@@ -392,6 +449,14 @@ class WindowTests(TestCase):
         self.assertIn(chart.links[-1].stop.point.name, data)
         self.assertFalse(hasattr(view, "begin_edit"))
         self.assertFalse(chart.editing)
+        summary = view.status.text()
+        chart.picked.emit(0)
+        self.assertIsNotNone(chart.selected)
+        QTest.mouseClick(view.status, Qt.LeftButton)
+        self.assertIsNone(u.waypoint.spot)
+        self.assertIsNone(chart.selected)
+        self.assertTrue(view.ignore_button.isHidden())
+        self.assertEqual(view.status.text(), summary)
         point = rp.xyz(chart.shape.edges[0].knots[-1])
         self.assertIn(point + " " + first.title + "1", data)
         view.refresh()
@@ -400,6 +465,11 @@ class WindowTests(TestCase):
         t.active = True
         t.worker = None
         u.begin_run(2, "测试")
+        chart.picked.emit(0)
+        self.assertTrue(chart.cancel_pin.isEnabled())
+        QTest.mouseClick(u, Qt.LeftButton, pos=QPoint(4, 4))
+        self.assertIsNone(u.waypoint.spot)
+        self.assertIsNone(chart.selected)
         view.hide()
         u.frame = model.Frame(1, 101, 0, 0, 0, 1920, 1080, "play")
         u.sync_preview()

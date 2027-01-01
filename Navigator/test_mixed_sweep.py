@@ -408,7 +408,7 @@ class WiringTests(TestCase):
         from route_view import RouteView
         from PySide6.QtCore import QPointF
 
-        extra, separate = stop(3, 60, 4), stop(4, 0, 160)
+        extra, separate = stop(3, 60, 4), stop(4, 0, -160)
         extra.point = replace(extra.point, pet=-9001)
         groups = [
             [Leg(self.a, self.pad, [self.pad, self.a.point], automatic=True),
@@ -599,14 +599,84 @@ class MixedTests(TestCase):
             1: [XYZ(0, 0, 0), XYZ(80, 0, 0), XYZ(80, 0, 100)],
             2: [XYZ(0, 0, 20), XYZ(60, 0, 20)],
         }
-        near, high = stop(1, 40, 17), stop(2, 40, 20, 80)
+        near = stop(1, 40, 17)
         self.assertFalse(connections(paths, [near], 2))
-        self.assertEqual(connections(paths, [near, near, high], 25), {2: [(0, [near])]})
+        self.assertEqual(connections(paths, [near, near], 25), {2: [(0, [near])]})
         self.assertEqual(connections(paths, [stop(3, 78, 40)], 3)[1][0][0], 1)
         p = Passage(10)
         f = replace(state(), x=0, y=0, z=17)
         self.assertIsNone(p.nearest(f, [near], set()))
         self.assertIsNone(p.nearest(replace(f, x=80), [near], set()))
+
+    def test_air_radius_allows_descent_after_boss_but_walk_still_checks_height(self):
+        from mixed_sweep import boss_pickups
+        paths = {1: [XYZ(365.349, 237.114, -151.777), XYZ(300.86, 311.97, -21.82)]}
+        first = replace(stop(44, 404.09, -128.02, 225.01), kind="奇波蛋扫荡")
+        egg = replace(stop(46, 313.91, 110.86, 227.65), kind="奇波蛋扫荡")
+        self.assertFalse(connections(paths, [egg], 100))
+        batches = connections(paths, [egg, first], 150)[1]
+        self.assertEqual(boss_pickups(paths[1], batches, 150), ([(0, [first])], [egg]))
+        walk = {1: [XYZ(0, 0, 0), XYZ(15, 0, 0)]}
+        high = stop(3, 8, 0, 80)
+        self.assertFalse(connections(walk, [high], 150))
+        self.assertTrue(connections(walk, [high], 150, air_only={1}))
+        f = replace(self.frame, world=high.point.world, x=0, y=0, z=0, mount=0)
+        self.assertIsNone(Passage(150).nearest(f, [high], set()))
+        self.assertEqual(Passage(150).nearest(replace(f, mount=6), [high], set()), high)
+
+    def test_boss_extension_rechecks_live_targets_and_runs_once(self):
+        goal = stop(45, 300.86, -21.82, 311.97).point
+        egg = replace(stop(46, 313.91, 110.86, 227.65), kind="奇波蛋扫荡")
+        self.cfg["radius"] = 150
+        self.mix.bind(goal.world, {45: [XYZ(365, 237, -152), goal]})
+        self.mix.boss_line = 45
+        f = replace(self.frame, world=goal.world, in_battle=False)
+        with (patch.object(self.mix, "available", return_value=[egg]) as live,
+              patch.object(self.mix, "insert", return_value=f) as insert):
+            self.mix.plan(f)
+            self.assertFalse(self.mix.assignments[45])
+            self.assertEqual(self.mix.after_boss, [egg])
+            live.return_value = []
+            self.mix.continue_after_boss(None, f, goal)
+            insert.assert_not_called()
+            live.return_value = [egg]
+            self.mix.continue_after_boss(None, f, goal)
+            self.mix.continue_after_boss(None, f, goal)
+            insert.assert_called_once_with(None, f, egg, True)
+
+    def test_map_rows_and_worker_preserve_connected_runs(self):
+        import sweep
+        from mixed_sweep import map_order
+        legs = [sweep.Leg(stop(i, x, z).point, 1, node) for i, x, z, node in
+                [(1, -200, -310, 3), (2, 100, 320, 2), (3, -100, 300, 1), (4, 5, 0, None)]]
+        self.assertEqual([l.spot.line for l in map_order(legs)], [3, 4, 2, 1])
+        nodes = {i: XYZ(i, 0, i) for i in (1, 2, 3)}
+        runs = [[1, ["e6", "c3", "c4"]], [2, ["e7"]], [2, ["c2"]], [3, ["c1", "b8", "e9"]]]
+        self.cfg["pickup_runs"] = {"100": runs}
+        ordered = self.mix.order_pickups(100, legs, nodes, "c")
+        self.assertEqual([(l.spot.line, l.node) for l in ordered], [(3, 1), (4, None), (2, 2), (1, 3)])
+        self.assertEqual(self.mix.pickup_before[3], ["e6"])
+        self.assertEqual(self.mix.pickup_side, {2: [(2, ["e7"])], None: [(None, ["b8", "e9"])]})
+        self.mix.order_pickups(100, legs[:-1], nodes, "c")
+        self.assertFalse(self.mix.pickup_before or self.mix.pickup_side)
+
+    def test_side_run_44_boss_46_uses_one_landing_and_skips_changed_stops(self):
+        import eggs
+        objects = [eggs.Egg(101, 44, "EggElement", 404.09, 225.01, -128.02),
+                   eggs.Egg(101, 46, "EggPlain", 313.91, 227.65, 110.86)]
+        first, last = [Stop("奇波蛋扫荡", o.point, o.id, o, True) for o in objects]
+        boss = replace(stop(45, 300.86, -21.82, 311.97), kind="BOSS 扫荡")
+        f = replace(self.frame, world=101, in_battle=False)
+        self.mix.path_world = 101
+        self.mix.pickup_side = {None: [(1010012, ["e44", "b45", "e46", "e47"])]}
+        driver = Mock()
+        driver.wait.return_value = f
+        with (patch.object(self.mix, "available", return_value=[first, boss, last]),
+              patch.object(self.mix, "insert", return_value=f) as insert):
+            self.assertTrue(self.mix.between_pickups(driver, f, None))
+            self.assertFalse(self.mix.between_pickups(driver, f, None))
+            driver.transfer.assert_called_once_with(first.point, f, 1010012)
+            self.assertEqual([c.args[2].ident for c in insert.call_args_list], [44, 45, 46])
 
     def test_fixed_endpoint_minimum(self):
         a, b = XYZ(0, 0, 0), XYZ(100, 0, 0)

@@ -8,6 +8,64 @@ from functools import lru_cache
 
 from following import XYZ
 
+WALK_LIMIT = 35.0
+WALK_HEIGHT = 10.0
+ROW_HEIGHT = 150
+
+
+def map_key(point):
+    """Fixed north-up rows keep the other routes stable as pickups disappear."""
+    from model import MAPS
+    _, _, z, size = MAPS[point.world]
+    return int((z + size / 2 - point.z) // ROW_HEIGHT), point.x, -point.z
+
+
+def map_order(legs, point=lambda leg: leg.spot):
+    """Only a teleport starts an independent run. Never detach its continuation."""
+    runs = []
+    for leg in legs:
+        if leg.node or not runs:
+            runs.append([])
+        runs[-1].append(leg)
+    runs.sort(key=lambda run: map_key(point(run[0])))
+    return [leg for run in runs for leg in run]
+
+
+def pickup_order(legs, nodes, runs, prefix):
+    """Split the shared itinerary at worker-owned pickups, retaining each warp."""
+    from dataclasses import replace
+    from safe_route import Flight
+
+    owned = {prefix + str(leg.spot.line): leg for leg in legs}
+    planned = [tag for _, tags in runs for tag in tags if tag.startswith(prefix)]
+    if (not planned or sorted(planned) != sorted(owned) or len(owned) != len(legs)
+            or any(pad not in nodes for pad, _ in runs)
+            or any(getattr(leg.recording, "edited", False) for leg in legs)):
+        return map_order(legs), {}, {}
+    ordered, before, side = [], {}, {}
+    waiting = []
+    for pad, tags in runs:
+        previous, node, pending = nodes[pad], pad, []
+        for tag in tags:
+            if tag not in owned:
+                pending.append(tag)
+                continue
+            leg = owned[tag]
+            ident = leg.spot.line
+            if waiting:
+                side[ident], waiting = waiting, []
+            before[ident] = pending
+            # The live collector controls the final approach. Never reuse
+            # a recording whose predecessor or transfer changed.
+            flight = Flight([XYZ(p.x, p.y, p.z) for p in (previous, leg.spot)], bool(node))
+            ordered.append(replace(leg, node=node, recording=flight))
+            previous, node, pending = leg.spot, None, []
+        if pending:
+            waiting.append((node, pending))
+    if waiting:
+        side[None] = waiting
+    return ordered, before, side
+
 
 def point_type(point):
     """Classify destinations independently of task ownership and evolution stage."""
@@ -157,14 +215,18 @@ def shortest_chain(start, end, stops):
     return [stops[i] for i in solve(n, (1 << n) - 1)[1]]
 
 
-def connections(paths, candidates, radius):
+def connections(paths, candidates, radius, *, air_only=()):
     """Assign each candidate once, to the eligible edge adding the least travel time."""
     edges = []
     for line, points in paths.items():
+        if len(points) < 2:
+            continue
+        walk = (line not in air_only and points[0].y is not None and points[-1].y is not None
+                and distance(points[0], points[-1]) <= WALK_LIMIT)
         for index, (a, b) in enumerate(itertools.pairwise(points)):
             if a.y is None or b.y is None:
                 continue
-            edges.append((line, index, a, b, seconds(a, b)))
+            edges.append((line, index, a, b, seconds(a, b), walk))
     assigned = defaultdict(list)
     seen = set()
     for stop in candidates:
@@ -172,14 +234,14 @@ def connections(paths, candidates, radius):
         if stop.key in seen or p.y is None:
             continue
         best = None
-        for line, i, a, b, length in edges:
+        for line, i, a, b, length, walk in edges:
             if not (
                 min(a.x, b.x) - radius <= p.x <= max(a.x, b.x) + radius
                 and min(a.z, b.z) - radius <= p.z <= max(a.z, b.z) + radius
             ):
                 continue
             gap, height = distance_to_leg(p, a, b)
-            if gap <= radius and height <= 35:
+            if gap <= radius and (not walk or height <= WALK_HEIGHT):
                 cost = seconds(a, p) + seconds(p, b) - length
                 if best is None or (cost, gap) < best[:2]:
                     best = cost, gap, line, i
@@ -187,10 +249,39 @@ def connections(paths, candidates, radius):
             seen.add(stop.key)
             assigned[best[2:]].append(stop)
     result = defaultdict(list)
-    for line, i, a, b, _ in edges:
+    for line, i, a, b, _, _ in edges:
         if batch := assigned.get((line, i)):
             result[line].append((i, shortest_chain(a, b, batch)))
     return result
+
+
+def boss_pickups(path, batches, radius):
+    """Keep the incoming route, but allow a cheaper pickup suffix after the fight."""
+    if not batches or batches[-1][0] != len(path) - 2:
+        return batches, ()
+    index, stops = batches[-1]
+    start, boss = path[-2:]
+    # Move the boss earlier through the final pickup batch. Only three
+    # edges change, so compare every split in linear time.
+    split, saving = len(stops), 0
+    for i in range(len(stops) - 1, -1, -1):
+        stop = stops[i]
+        if stop.kind not in ("奇波蛋扫荡", "野生宝箱"):
+            break
+        point = stop.point
+        if math.hypot(point.x - boss.x, point.z - boss.z) > radius:
+            break
+        prev = stops[i - 1].point if i else start
+        gain = (seconds(prev, point) + seconds(stops[-1].point, boss)
+                - seconds(prev, boss) - seconds(boss, point))
+        if gain > saving:
+            split, saving = i, gain
+    if split == len(stops):
+        return batches, ()
+    before = list(batches[:-1])
+    if split:
+        before.append((index, stops[:split]))
+    return before, stops[split:]
 
 
 class Passage:
@@ -218,13 +309,13 @@ class Passage:
             if p.world != f.world or p.y is None or stop.key in attempted:
                 continue
             gap, height = distance_to_leg(p, start, end)
-            if gap > self.radius or height > (35 if f.mounted else 10):
+            if gap > self.radius or (not f.mounted and height > WALK_HEIGHT):
                 continue
             # Wait for the closest approach instead of turning off the route
             # as soon as a distant target enters the search radius.
             if gap > 4 and start.flat(end) > 0.1 and end.flat(p) < start.flat(p) - 0.05:
                 continue
-            cost = math.hypot(gap, height)
+            cost = math.hypot(gap / 11, height / 6)
             if cost < score:
                 score, best = cost, stop
         return best

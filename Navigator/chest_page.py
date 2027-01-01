@@ -196,9 +196,11 @@ class PickupPage(QWidget):
         fit = QPushButton(icon("expand"), "完整路线")
         fit.clicked.connect(self.fit)
         head.addWidget(fit)
-        self.chart = Chart()
+        self.chart = Chart(getattr(host, "waypoint", None))
+        if self.chart.waypoint is not None:
+            self.chart.waypoint.cleared.connect(self.clear_point_focus)
         self.chart.marker_image = lambda s: chest_icon(s.kind)
-        self.chart.help_text = f"点击{self.item_name}或编号定位，滚轮缩放，拖动地图，双击还原。"
+        self.chart.help_text = f"点击{self.item_name}或编号标记，单击空白处取消，滚轮缩放，拖动地图，双击还原。"
         self.chart.setToolTip(self.chart.help_text)
         self.chart.picked.connect(self.focus_row)
         right.addWidget(self.chart, 1)
@@ -228,8 +230,14 @@ class PickupPage(QWidget):
         self.chart.fit_pending = True
         self.chart.update()
 
+    def clear_point_focus(self):
+        if self.chart.selected is not None or self.list.selectedIndexes():
+            self.detail.setText("点击列表或地图图标定位")
+        self.list.selectionModel().clear()
+
     def focus_row(self, i):
         if 0 <= i < len(self.rows):
+            self.chart.pin_spot(i)
             self.list.selectRow(i)
             self.list.scrollToItem(self.list.item(i, 0))
             s = self.rows[i]

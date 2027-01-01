@@ -3,11 +3,12 @@ do
     local folder=__PROFILE__
     local key='KiboRoutePreview'
     local function create()
-        local v={folder=folder,nextCheck=0,version=25}
+        local v={folder=folder,nextCheck=0,version=26}
         local scene,render
         local function alive(obj)
             return obj and L_CommonUtil.isValid(obj)
         end
+        -- WAYPOINT
         local function clear()
             if v.driver then v.driver.stop('已停止') end
             local old=scene
@@ -32,6 +33,7 @@ do
             end
         end
         function v.dispose()
+            v.clearPin()
             clear()
             if rawget(_G,key)==v then rawset(_G,key,nil) end
         end
@@ -586,10 +588,12 @@ do
         return v
     end
     local v=rawget(_G,key)
-    if v and (v.folder~=folder or v.version~=25) then v.dispose(); v=nil end
+    if v and (v.folder~=folder or v.version~=26) then v.dispose(); v=nil end
     if not v then v=create(); rawset(_G,key,v) end
     local liveRows
     -- DYNAMIC_PREVIEW
     local err=v.update(world,mode,U.Time.realtimeSinceStartup,liveRows)
+    local pinError=v.updatePin(world,mode,player,page)
+    if pinError then emit('PINERR',pinError) end
     if err then emit('PREVIEWERR',err) end
 end

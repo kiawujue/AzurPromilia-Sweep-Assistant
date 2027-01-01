@@ -4,6 +4,7 @@ local GROUP_PARTS, SLOT_PARTS = 4, 8
 local playWorld, cachedNodes, cachedGroups, groups, slots
 local playTime, nextNodes, nextSlots, lastWarning = 0, 0, {}, -100
 local source = require('reader')
+local feeds = azml and require('feeds')
 local pendingPath=false
 local netState
 local function environment(g)
@@ -81,6 +82,10 @@ local function slotRows(ctx,s,world,part)
     return s:sub(1,first)..s:sub(last+1)
 end
 function M.on_tick(ctx, dt)
+    if feeds then
+        local ok,err=pcall(feeds.tick,ctx,dt,environment)
+        if not ok and ctx.log then ctx.log('会话采样失败 '..tostring(err)) end
+    end
     elapsed = elapsed + dt
     if playWorld then playTime=playTime+dt end
     if elapsed < 0.1 then

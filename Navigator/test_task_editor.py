@@ -533,6 +533,7 @@ class TaskEditorTests(TestCase):
 
     def test_boss_sweep_types_persist_and_launch_as_one_cross_map_step(self):
         t, host = self.t, self.host
+        host.boss_settings = tasks.Policy()
         host.ready_reason = lambda world, **kwargs: None
         host.frame.top_page = "pageMainCity"
         t.name.setText("双图首领")
@@ -558,7 +559,8 @@ class TaskEditorTests(TestCase):
             params = tasks.start.call_args.kwargs
             self.assertTrue(params["scheduled"])
             self.assertEqual(params["boss_types"], ["elite", "daily"])
-            self.assertNotIn("mixed", params)
+            self.assertEqual(params["mixed"]["stops"], [])
+            self.assertNotIn("boss_types", params["mixed"])
             t.tick()
             t.tick()
             self.assertFalse(t.active)
@@ -701,6 +703,25 @@ class TaskEditorTests(TestCase):
         self.assertNotIn("pins", t.data[0])
         self.assertFalse(hasattr(t, "radius_decision"))
 
+    def test_mixed_radius_500_survives_restart_and_import(self):
+        t = self.t
+        t.name.setText("远距离")
+        t.show_add()
+        t.apply_button.click()
+        t.mixed.click()
+        t.radius.selectAll()
+        QTest.keyClicks(t.radius, "500")
+        QTest.keyClick(t.radius, Qt.Key_Return)
+        self.assertEqual(t.radius.maximum(), 500)
+        self.assertTrue(t.save())
+        reopened = tasks.Tasks(self.host, self.tmp / "tasks.json")
+        self.assertEqual(reopened.radius.value(), 500)
+        doc = tasks.task_document(self.host, reopened.data[0])
+        self.assertEqual(tasks.unpack_task(self.host, doc, [])[0]["radius"], 500)
+        doc["task"]["radius"] = 501
+        with self.assertRaises(ValueError):
+            tasks.unpack_task(self.host, doc, [])
+
     def test_mixed_sweep_is_per_task_and_keeps_distance(self):
         t = self.t
         self.assertFalse(t.mixed.isChecked())
@@ -727,6 +748,72 @@ class TaskEditorTests(TestCase):
         self.assertEqual(t.radius.value(), 42)
         self.assertFalse(hasattr(t, "route_mode"))
         self.assertFalse(t.save_button.isEnabled())
+
+    def test_auto_order_drives_worker_and_insertions_without_changing_saved_order(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+        import json
+
+        t, host = self.t, self.host
+        host.ready_reason = lambda *a, **kw: None
+        host.frame.top_page = "pageMainCity"
+        host.kibo = SimpleNamespace(by_world={})
+        host.boss_settings = tasks.Policy()
+        host.catalog = {}
+        manual = []
+        for pet, x in zip(host.book[100, book.FAMILY], (150, 2)):
+            entry = host.book[100, book.FAMILY][pet]
+            point = replace(entry.spots[0], x=x)
+            entry.spots[0] = point
+            entry.legs[0] = sweep.Leg(point, 1, next(iter(host.pools[100])))
+            host.catalog[point.line] = point
+            manual.append([100, book.FAMILY, pet, None])
+        t.name.setText("自动排序")
+        t.items = manual.copy()
+        tasks.start.side_effect = None
+        with (patch("tasks.win32api.GetAsyncKeyState", return_value=0),
+              patch("tasks.finished", return_value=True),
+              patch("tasks.win32process.GetExitCodeProcess", return_value=0)):
+            for mixed in (True, False):
+                tasks.start.reset_mock()
+                t.mixed.setChecked(mixed)
+                t.run()
+                expected = manual[::-1] if mixed else manual
+                self.assertEqual(t.items, manual)
+                self.assertEqual(t.execution_items, expected)
+                self.assertEqual(json.loads(t.file.read_text("utf8"))[0]["items"], manual)
+                self.assertEqual(tasks.start.call_args.kwargs["pet"], expected[0][2])
+                if mixed:
+                    plan = tasks.start.call_args.kwargs["mixed"]
+                    self.assertEqual([s[0] for s in plan["stops"]], [expected[1][2]])
+                else:
+                    self.assertNotIn("mixed", tasks.start.call_args.kwargs)
+                t.tick()
+                self.assertEqual(tasks.start.call_args.kwargs["pet"], expected[1][2])
+                t.tick()
+                t.tick()
+                self.assertFalse(t.active)
+                self.assertEqual(t.execution_items, manual)
+
+    def test_mixed_order_uses_map_rows_and_keeps_idle_and_missing_data(self):
+        from types import SimpleNamespace
+
+        def legs(start, end, w=100):
+            result = []
+            for x in (start, end):
+                p = model.Spot(w, 0, "目标", "固定", x, x, 0, 0)
+                result.append(SimpleNamespace(stop=SimpleNamespace(point=p), points=[p]))
+            return result
+
+        items = [[0, tasks.CHESTS, 0, None], [0, tasks.EGGS, 0, ["EggSpecial"]],
+                 [0, tasks.BOSS, 0, ["elite"]], [101, book.FAMILY, 500518, None],
+                 [0, tasks.IDLE, 0, 20], [0, tasks.SCAN, 0, "daily"], [100, book.FAMILY, 500001, None]]
+        routes = {100: {0: legs(60, 60), 1: legs(3, 69), 2: legs(8, 8), 6: legs(0, 0)},
+                  101: {3: legs(0, 0, 101)}}
+        result = tasks.mixed_order(items, routes, self.host.frame)
+        self.assertEqual(result, [items[i] for i in (1, 2, 0, 3, 4, 6, 5)])
+        self.host.frame.world = 101
+        self.assertEqual(tasks.mixed_order(items, routes, self.host.frame)[0], items[3])
 
     def test_save_requires_a_changed_complete_task(self):
         t = self.t

@@ -11,7 +11,7 @@ import rotation
 import sweep
 from aiming import Aim
 from fixed_sweep import distance, landing_preview, remember_station
-from model import BASE, BOSSES, DATA, WORLDS, Spot, transfer_nodes
+from model import BOSSES, DATA, WORLDS, Spot, transfer_nodes
 from travel import RetrySegment, MountUnavailable, flight_feet
 
 TYPES = {
@@ -68,21 +68,7 @@ def cached(world):
 
 
 class EggFeed(chests.ChestFeed):
-    reader_id = "kibo.eggscan"
-    manifest = """[mod]
-api=azlua1
-id=kibo.eggscan
-name=奇波蛋识别
-version=0.1.0
-description=只读大世界奇波蛋、交互提示与拾取结果
-entry=main.lua
-enabled=true
-""".encode()
-
-    def scan_code(self):
-        config = (BASE / "egg_scan.lua").read_text("utf-8-sig")
-        return ("local config=(function()\n" + config + "\nend)()\n"
-                "return (function(...)\n" + super().scan_code() + "\nend)(config)")
+    channel = "egg"
 
     def sample(self, f):
         try:
@@ -320,6 +306,7 @@ def execute(driver, token, types, log):
 
 def run_worlds(driver, feed, types, plan, log):
     from model import read
+    from mixed_sweep import map_order
     initial = read()
     if initial.world not in WORLDS:
         raise ValueError("请先进入新芽山谷或弗利斯城邦")
@@ -336,6 +323,8 @@ def run_worlds(driver, feed, types, plan, log):
                 log(f"{WORLDS[world]} · 没有勾选类型的奇波蛋")
                 continue
             preview, nodes = route(world, remote)
+            if getattr(getattr(driver, "mixed", None), "enabled", False) is True:
+                preview = map_order(preview)
             if preview:
                 goal, landed = preview[0].spot, preview[0].node
             else:
@@ -358,6 +347,8 @@ def run_worlds(driver, feed, types, plan, log):
         mixed = getattr(driver, "mixed", None)
         if getattr(mixed, "enabled", False) is True:
             from mixed_sweep import Stop, sections
+            legs = (mixed.order_pickups(world, legs, nodes, "e")
+                    if getattr(mixed, "pickup_runs_enabled", False) is True else map_order(legs))
             paths = sections([leg.spot for leg in legs], {
                 leg.spot.line: nodes[leg.node] for leg in legs if leg.node in nodes}, {})
             mixed.bind(world, paths, {i: f"{world}:e{i}" for i in paths})
@@ -367,6 +358,10 @@ def run_worlds(driver, feed, types, plan, log):
         log(f"{WORLDS[world]} · 奇波蛋扫荡 {len(legs)} 个 · 绕开 BOSS 区域 {len(active)-len(legs)} 个")
         previous = None
         for number, leg in enumerate(legs, 1):
+            if mixed and getattr(mixed, "pickup_side", None):
+                f, s = snapshot(driver, feed)
+                if mixed.between_pickups(driver, f, leg.spot.line):
+                    landed = None
             goal = driver.spot = leg.spot
             egg = active[goal.line]
             log(f"奇波蛋 {number}/{len(legs)} · {goal.name} · 距离 {egg.distance(f):.1f} 米")
@@ -433,5 +428,8 @@ def run_worlds(driver, feed, types, plan, log):
                 finally:
                     landed = None
                     mover.keys()
+        if mixed and getattr(mixed, "pickup_side", None):
+            f, _ = snapshot(driver, feed)
+            mixed.between_pickups(driver, f, None)
     driver.finish_summary = f"两图奇波蛋扫荡结束 · 已确认拾取 {done} 个 · 未确认或跳过 {skipped} 个"
     return done

@@ -9,6 +9,7 @@ import win32process
 from PySide6.QtCore import (
     QCoreApplication,
     QObject,
+    QSignalBlocker,
     QEvent,
     QLockFile,
     QRectF,
@@ -20,6 +21,7 @@ from PySide6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPixmap, QShort
 from PySide6.QtWidgets import (
     QAbstractButton,
     QAbstractItemView,
+    QAbstractSlider,
     QAbstractSpinBox,
     QComboBox,
     QScrollBar,
@@ -108,6 +110,8 @@ from theme import (
     paint_sky,
     sync_scroll_widgets,
 )
+from waypoint import Waypoint
+
 BOSS_SETTING = DATA / "routes" / "avoid-boss.json"
 
 
@@ -160,10 +164,12 @@ def fill(t, rows, selected=0):
             item = QTableWidgetItem(str(val))
             item.setTextAlignment(Qt.AlignCenter)
             t.setItem(i, j, item)
-    if rows:
+    if rows and selected >= 0:
         t.setCurrentCell(selected, 0)
         t.selectRow(selected)
         t.scrollToItem(t.item(selected, 0), QAbstractItemView.PositionAtCenter)
+    else:
+        t.selectionModel().clear()
     t.blockSignals(False)
 
 
@@ -205,6 +211,8 @@ class RunView(QObject):
 
     def start(self):
         QApplication.instance().installEventFilter(self)
+        # Let the window see outside clicks before locked controls consume them.
+        QApplication.instance().installEventFilter(self.host)
         for widget in self.host.stack.findChildren(QWidget):
             if isinstance(widget, self.controls):
                 self.lock(widget)
@@ -226,6 +234,8 @@ class RunView(QObject):
             return False
         if obj is host.overview.preview_check:
             return True  # Shared with the live log. Only controls visibility.
+        if isinstance(obj.parentWidget(), Chart) and obj is getattr(obj.parentWidget(), "cancel_pin", None):
+            return True
         if obj.objectName() in ("stop", "region", "group"):
             return True
         if host.run_owner == 2 and host.tasks and obj is host.tasks.run_button:
@@ -314,6 +324,7 @@ class App(QWidget):
         self.session = Session()
         self.isolation = background.RunIsolation()
         self.route_publisher = route_preview.Publisher()
+        self.waypoint = Waypoint()
         self.route_survey = sweep_network.Survey()
         self.connect_started = None
         self.frame = None
@@ -509,7 +520,6 @@ class App(QWidget):
         self.pets.horizontalHeader().setMinimumSectionSize(28)
         self.pets.verticalHeader().setDefaultSectionSize(100)
         self.pets.currentCellChanged.connect(self.choose_pet)
-        self.pets.viewport().installEventFilter(self)
         self.reflow = QTimer(self)
         self.reflow.setSingleShot(True)
         self.reflow.timeout.connect(self.fit_catalogue)
@@ -557,7 +567,7 @@ class App(QWidget):
         self.places = table(["类型", "数量", "刷新状态", "稀有度", "路径类型", "忽略"], StationHeader)
         style_station_table(self.places)
         self.places.setAccessibleName("扫荡点位")
-        self.places.setToolTip("点击行定位到地图 · 点击任意表头排序，再次点击反向排序")
+        self.places.setToolTip("点击行在助手和游戏中标记点位 · 点击任意表头排序，再次点击反向排序")
         self.ignore_drag = CheckDrag(self.places, self.apply_ignores)
         self.places.setWordWrap(False)
         type_width = max(96, self.places.fontMetrics().horizontalAdvance("日常BOSS888") + 14)
@@ -589,8 +599,9 @@ class App(QWidget):
         tools.setSpacing(5)
         tools.addWidget(label("地图", "sub"))
         tools.addStretch()
-        self.chart = Chart()
+        self.chart = Chart(self.waypoint)
         self.chart.picked.connect(self.pick)
+        self.waypoint.cleared.connect(self.clear_point_focus)
 
         def button(row, text, slot):
             b = QPushButton(text)
@@ -631,6 +642,7 @@ class App(QWidget):
         self.choose_world(self.frame.world if self.frame and self.frame.world in WORLDS else 100)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll)
+        QApplication.instance().installEventFilter(self)
         self.timer.start(225)
 
     def solve(self, heading, work):
@@ -803,7 +815,38 @@ class App(QWidget):
     def eventFilter(self, watched, event):
         if event.type() == QEvent.Resize and watched is self.pets.viewport():
             self.reflow.start(0)
+        elif (event.type() == QEvent.MouseButtonPress and event.button() == Qt.LeftButton
+              and isinstance(watched, QWidget)):
+            window = watched.window()
+            if window is self or getattr(window, "map_waypoint", None) is self.waypoint:
+                self.dismiss_outside_form(window, watched.mapTo(window, event.position().toPoint()))
         return super().eventFilter(watched, event)
+
+    def dismiss_outside_form(self, window, pos):
+        # The same click can propagate through several parents. Hit-test in
+        # window coordinates, including when embedded in the scaled view.
+        widget = window.childAt(pos)
+        while widget and widget is not window:
+            if isinstance(widget, (Chart, QHeaderView, QAbstractSlider, QTabBar, *RunView.controls)):
+                return  # Charts distinguish dragging from clicking on release.
+            if isinstance(widget, QAbstractItemView):
+                if widget.indexAt(widget.viewport().mapFrom(window, pos)).isValid():
+                    return
+                break
+            widget = widget.parentWidget()
+        if self.waypoint.spot or any(c.selected is not None for c in self.findChildren(Chart)):
+            self.waypoint.clear()
+        focus = window.focusWidget()
+        if focus and isinstance(focus, (QAbstractItemView, *RunView.controls)):
+            focus.clearFocus()
+
+    def clear_point_focus(self):
+        with QSignalBlocker(self.places):
+            self.places.selectionModel().clear()
+        self.spot = None
+        self.status_line.clear()
+        self.composition.clear()
+        self.sync_waypoint()
 
     def fit_catalogue(self):
         if not self.pets.isVisible() or not hasattr(self, "ids"):
@@ -952,7 +995,8 @@ class App(QWidget):
         self.transfers = [leg.node for leg in legs]
         self.chart.tracks = {}
         key = self.world, self.mode, self.pet
-        if getattr(self, "displayed_path", None) != key:
+        changed = getattr(self, "displayed_path", None) != key
+        if changed:
             self.displayed_path = key
             self.chart.reset()
             self.chart.fit_pending = True
@@ -1025,6 +1069,7 @@ class App(QWidget):
                 )
                 for s in self.chart.spots
             ],
+            selected=0 if changed or self.spot is not None else -1,
         )
         self.ignore_boxes = []
         for row, spot in enumerate(self.chart.spots):
@@ -1092,6 +1137,7 @@ class App(QWidget):
     def locate_spot(self, row, column):
         if column != 5 and 0 <= row < len(self.chart.spots):
             spot = self.chart.spots[row]
+            self.chart.pin_spot(row)
             self.chart.center_on(spot)
 
     def choose_spot(self):
@@ -1558,10 +1604,14 @@ class App(QWidget):
             return
         self.disconnect_pending = False
         self.isolation.close()
+        self.clear_waypoint()
         try:
             self.route_survey.cancel()
             self.route_publisher.close()
             DAILY_BOSSES.clear()
+            self.overview.close_feed()
+            if self.home_page:
+                self.home_page.stop_reader()
             if self.chest_page:
                 self.chest_page.disconnect_feed()
             if self.egg_page:
@@ -1751,6 +1801,16 @@ class App(QWidget):
             self.message.setText(f"无法保存路径显示设置 · {exc}")
         self.sync_preview()
 
+    def clear_waypoint(self):
+        self.waypoint.clear()
+        self.waypoint.observe(None)
+
+    def sync_waypoint(self):
+        try:
+            self.waypoint.sync(self.session.owned)
+        except OSError as exc:
+            self.message.setText(f"游戏内标记同步失败 · {exc}")
+
     def sync_preview(self):
         scheduled = self.tasks and self.tasks.active
         worker = self.tasks.worker if scheduled else self.worker
@@ -1850,6 +1910,9 @@ class App(QWidget):
             self.connect.setText("已连接")
             self.connect.setToolTip(f"{mode_name}模式 · 点击断开连接")
             self.state.setToolTip(f"游戏已连接 · PID {self.game_pid}")
+            if f.pin_error and self.waypoint.spot:
+                self.state.setText("●  点位标记异常")
+                self.state.setToolTip(f"游戏内标记未显示 · {f.pin_error}")
         except (ValueError, OSError, KeyError, IndexError) as e:
             self.frame = None
             self.live = {}
@@ -1880,6 +1943,8 @@ class App(QWidget):
                 self.connect.setEnabled(False)
                 self.connect.setText("重载中…")
                 self.state.setText("●  Lua 超时，正在恢复读取")
+        self.waypoint.observe(self.frame)
+        self.sync_waypoint()
         self.poll_home()
         self.sync_daily_bosses()
         self.kibo.observe(self.frame)
@@ -1986,6 +2051,8 @@ class App(QWidget):
             self.trick_page.disconnect_feed()
         self.timer.stop()
         self.preview_timer.stop()
+        QApplication.instance().removeEventFilter(self)
+        self.clear_waypoint()
         self.route_survey.cancel()
         self.route_publisher.close()
         QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)

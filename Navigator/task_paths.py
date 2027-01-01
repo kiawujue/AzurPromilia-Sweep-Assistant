@@ -9,7 +9,7 @@ from itertools import pairwise
 from types import SimpleNamespace
 
 from following import XYZ
-from mixed_sweep import connections, mixed_leg, timed_legs
+from mixed_sweep import boss_pickups, connections, map_order, mixed_leg, timed_legs
 from model import MAPS, NODE_LANDINGS, waypoints
 from system_path import Edge, Knot, Shape
 import terrain_routes
@@ -44,7 +44,7 @@ _legacy_starts = {key: NODE_LANDINGS[n.id] for key, n in _markers.items()}
 _marker_keys = {_coords(*xyz): key for key, xyz in _legacy_starts.items()}
 
 
-def split_links(primary, points, batches, node=None):
+def split_links(primary, points, batches, node=None, *, after=()):
     if not points or any(v.y is None for v in points):
         return
     world = primary.point.world
@@ -61,6 +61,11 @@ def split_links(primary, points, batches, node=None):
             start, path, node = dest, [extra.point], None
         path.append(end)
     yield Link(f"{world}:{base}:{start}>{base}", primary, path, node, bool(batches))
+    start, origin = base, primary.point
+    for extra in after:
+        dest = tag(extra)
+        yield Link(f"{world}:{base}:{start}>{dest}", extra, [origin, extra.point], None, True)
+        start, origin = dest, extra.point
 
 
 def base_key(key):
@@ -101,8 +106,9 @@ def validate_pins(pins):
 
 
 def assign(paths, candidates, radius, bases, pins):
+    air_only = {line for line, base in bases.items() if base.partition(":")[2].startswith(("c", "e"))}
     if not pins:
-        return connections(paths, candidates, radius)
+        return connections(paths, candidates, radius, air_only=air_only)
     by_tag = {f"{s.point.world}:{tag(s)}": s for s in candidates}
     reserved = set(pins)
     for base, batches in pins.items():
@@ -111,6 +117,7 @@ def assign(paths, candidates, radius, bases, pins):
         {k: v for k, v in paths.items() if bases[k] not in pins},
         [s for key, s in by_tag.items() if key not in reserved],
         radius,
+        air_only=air_only,
     )
     for line, base in bases.items():
         if line in paths and base in pins:
@@ -160,7 +167,10 @@ def _insertions(groups, radius, pins, snapshot, legacy=None):
                 for i, base in bases.items():
                     snapshot[base] = [[j, [tag(s) for s in batch]] for j, batch in insertions.get(i, ())]
         for i, leg in enumerate(legs):
-            for link in split_links(leg.stop, leg.points, insertions.get(i, ()), leg.node):
+            batches, after = insertions.get(i, ()), ()
+            if batches and leg.stop.kind == "BOSS 扫荡" and not pins:
+                batches, after = boss_pickups(leg.points, batches, radius)
+            for link in split_links(leg.stop, leg.points, batches, leg.node, after=after):
                 if i in prefixes:
                     prefix, departure = prefixes.pop(i)
                     path = [*prefix, *link.points[1:]]
@@ -307,7 +317,10 @@ def layout(groups, radius, pins=None, snapshot=None, *, single=False, nodes=None
     """A mixed optimization can create new pairs not in either original route."""
     enabled = not terrain_routes.DISABLED.is_file()
     eligible = {id(leg.stop) for group in groups for leg in group if getattr(leg, "automatic", False)}
-    for link in _layout(groups, radius, pins, snapshot, single=single, nodes=nodes, edits=edits):
+    links = _layout(groups, radius, pins, snapshot, single=single, nodes=nodes, edits=edits)
+    if single and radius and not edits and not pins:
+        links = map_order(links, lambda link: link.stop.point)
+    for link in links:
         if link.stop.kind == "奇波扫荡" or (single and link.stop.kind == "特殊奇波捕捉"):
             # Keep the supplied overview geometry for the editor. Workers
             # receive station identities only, never generated terrain bends.

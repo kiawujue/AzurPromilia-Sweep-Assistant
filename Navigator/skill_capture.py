@@ -4,67 +4,29 @@ import argparse
 from recovery import clock as time
 from datetime import datetime
 from pathlib import Path
-from uuid import uuid4
 
-from bridge import Endpoint
-from model import BASE, ROOT
-
-# A rapid lock recovery can reopen the module before the manager observes
-# its removal. The still-running reader must publish to the same destination.
-_DEFENSE_FILE = uuid4().hex + ".txt"
-
+from bridge import Endpoint, Session
+from model import BASE, ROOT, READER_ID
 
 class Feed(Endpoint):
-    manifest = """[mod]
-api=azlua1
-id=kibo.skillscan
-name=奇波技能采集 · 只读
-version=0.1.0
-description=记录附近奇波的技能和当前角色的受击时间
-entry=main.lua
-enabled=true
-""".encode()
-
-    def __init__(self, root=ROOT):
-        self.folder = root / "mods/kibo.skillscan"
-        self.source = None
-        self.file = root / "state/kibo.skillscan" / (uuid4().hex + ".txt")
-
     def start(self, *, capture=True, feedback=False):
-        if self.folder.exists():
-            raise ValueError("已有采集模块，未覆盖")
-        if not capture and not feedback:
-            self.file = self.file.with_name(_DEFENSE_FILE)
-        code = (BASE / "enemy_skill.lua").read_text("utf-8-sig")
-        code = (
-            f"local defenseFeedback={str(feedback).lower()}\nlocal captureTracks="
-            + str(capture).lower()
-            + "\n"
-            + code.replace("-- DAMAGE_DATA", (BASE / "skill_data.lua").read_text("utf-8-sig"))
-        )
-        body = (BASE / "skill_bridge.lua").read_text("utf-8-sig")
-        self.publish(
-            (
-                f"local keep={12 if capture else 2}\nlocal output='{self.file.name}'\nlocal script=[==[\n"
-                + code
-                + "\n]==]\n"
-                + body
-            ).encode()
-        )
-
-    def close(self):
-        super().close()
-        self.file.unlink(missing_ok=True)
+        if capture:
+            self.subscribe("recordfeedback" if feedback else "skills")
+        else:
+            self.subscribe("feedback" if feedback else "defense")
 
 
 def collect(seconds, directory):
     directory.mkdir(exist_ok=True, parents=True)
     path = directory / (datetime.now().strftime("session-%Y%m%d-%H%M%S") + ".log")
     print(path, flush=True)
+    session = Session()
     feed = Feed()
     start = time.monotonic()
     last = -1
     try:
+        if not (ROOT / "mods" / READER_ID / "mod.ini").is_file():
+            session.connect()
         feed.start()
         with path.open("x", encoding="utf8") as out:
             while time.monotonic() - start < seconds and not path.with_suffix(".stop").exists():
@@ -94,7 +56,10 @@ def collect(seconds, directory):
                     last = stamp
                 out.flush()
     finally:
-        feed.close()
+        try:
+            feed.close()
+        finally:
+            session.close()
         path.with_suffix(".stop").unlink(missing_ok=True)
     return path
 

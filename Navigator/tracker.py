@@ -62,7 +62,7 @@ from combat import (
     matches,
 )
 from following import XYZ
-from mixed_sweep import Passage, Stop, distance_to_leg, sections
+from mixed_sweep import Passage, Stop, boss_pickups, distance_to_leg, map_key, sections
 from records import special_hints
 from model import (
     BORDERS,
@@ -234,7 +234,8 @@ def same_map_icon(page, frame, node):
         and not frame.network_tip and not page.network_tip
         and frame.scene == page.scene and frame.world == page.world
         and (frame.width, frame.height) == (page.width, page.height)
-        and not frame.detail and not frame.selected
+        and not frame.detail and not frame.selected and not frame.button
+        and not frame.network_wait and not frame.capture_active
         and current is not None and current.screen is not None
         and math.dist(current.screen, node.screen) <= 3
     )
@@ -260,12 +261,16 @@ class TransferDisconnected(RuntimeError):
         self.frame = frame
 
 
-class MapIconUnresponsive(RuntimeError):
+class MapIconUnresponsive(DeferredStep):
     """The same visible icon ignored both clicks without opening any panel."""
 
     def __init__(self, message, page, node):
         super().__init__(message)
         self.page, self.node = page, node
+
+
+class MapOpenTimeout(MapPositionError):
+    """Map data may still arrive after the opening animation."""
 
 
 class SiteUnknown(RuntimeError):
@@ -2296,30 +2301,43 @@ class Driver:
         return finish_combat(self, plan, [], set(), frame, chest=True, mimic=mimic)
 
     def open_map(self):
-        f = self.wait(lambda f: f.mode != "busy" or f.top_page == "pageWorldAreaMap")
-        if f.top_page == "pageWorldAreaMap":
-            from world_map import select_world
-            return select_world(self, f, self.spot.world, log)
-        for attempt in range(3):
-            if f.mode != "play" or f.top_page not in ("", "pageMainCity"):
+        def known_page(f):
+            return not f.network_tip and (f.top_page == "pageWorldAreaMap"
+                or (f.mode == "map" and f.top_page == "pageBigMap")
+                or (f.mode == "play" and f.top_page == "pageMainCity"))
+
+        f = self.wait(known_page, timeout=8, timeout_error=MapOpenTimeout,
+                      msg="等待大世界或大地图就绪超时")
+        for attempt, delay in enumerate((4, 6, 8)):
+            if f.mode != "play" or f.top_page != "pageMainCity":
                 break
             log("按 M 打开大地图" if not attempt else "确认仍在大世界，重新按 M 打开地图")
             self.key(ord("M"))
+            last = f.seq
+
+            def changed(g):
+                nonlocal last
+                last = g.seq
+                return g.mode != "play" or g.top_page != "pageMainCity" or g.network_tip
+
             try:
-                f = self.wait(
-                    lambda g: g.mode != "play" or g.top_page not in ("", "pageMainCity"),
-                    2.2,
-                    after=f.seq,
-                    timeout_error=SiteUnknown,
-                )
+                f = self.wait(changed, delay, after=f.seq, timeout_error=SiteUnknown)
                 break
             except SiteUnknown:
-                f = self.wait()
+                # M is a toggle. Never retry from the last frame of a timeout.
+                f = self.wait(known_page, after=last, timeout_error=MapOpenTimeout,
+                              msg="按 M 后未能复核当前页面")
+                if attempt == 2 and f.mode == "play":
+                    raise DeferredStep("连续 3 次按 M 未打开大地图，请检查网络和按键绑定")
+        if f.top_page == "pageWorldAreaMap":
+            from world_map import select_world
+            return select_world(self, f, self.spot.world, log)
         page = self.wait(
-            lambda g: g.mode == "map" and g.nodes and g.scene in waypoints(),
+            lambda g: not g.network_tip and g.mode == "map" and g.top_page == "pageBigMap"
+            and g.nodes and g.scene in WORLDS,
             14,
             "未检测到大地图，请检查 M 键绑定和当前界面",
-            f.seq, timeout_error=MapPositionError,
+            f.seq, timeout_error=MapOpenTimeout,
         )
         if page.scene != self.spot.world:
             from world_map import select_world
@@ -2493,6 +2511,8 @@ class Driver:
                 planned = {s.line: planned[s.line] for s in spots[first:capture_stop + 1]}
             bases = {s.line: f"{world}:r{s.object_id}" for s in spots if s.line in planned} if capture_stop is not None else None
             self.mixed.bind(world, planned, bases)
+            if boss_target is not None:
+                self.mixed.boss_line = boss_target.line
             if capture_stop is None and (
                 self.mixed.config.get("approaches") or self.mixed.chains
             ):
@@ -3301,14 +3321,16 @@ class Driver:
                 # No recursive retry. A second disconnect propagates.
                 landed = self.transfer_from_map(s,ready,recorded)
             except MapIconUnresponsive as exc:
-                # An icon can remain visible but stop accepting input just
-                # after a zoom. Reopen once, only before any panel appeared.
-                if (not background.enabled or self.scanning_map or background.channel.held
+                # A slow map can ignore both clicks in either input mode.
+                # Reopen once only while the same unselected pin is still visible.
+                if (self.scanning_map or (background.enabled and background.channel.held)
                         or recorded != exc.node.id or first.mode != "play"
                         or first.world != s.world or first.in_battle is not False
                         or first.top_page != "pageMainCity" or first.capture_active):
                     raise
-                current = self.wait(after=exc.page.seq)
+                self.release_inputs()
+                current = self.wait(after=exc.page.seq, timeout_error=MapPositionError,
+                                    msg="节点未响应，未能复核当前地图")
                 if (not same_map_icon(exc.page, current, exc.node)
                         or current.world != first.world or current.scene != s.world
                         or current.button or current.capture_active):
@@ -3318,8 +3340,9 @@ class Driver:
                 ready = self.wait(
                     lambda r: r.world == first.world and r.mode == "play"
                     and r.top_page == "pageMainCity" and r.in_battle is False
-                    and not r.capture_active and not r.locked,
-                    timeout=5, after=current.seq,
+                    and not r.capture_active and not r.locked and not r.network_tip,
+                    timeout=10, after=current.seq, timeout_error=MapPositionError,
+                    msg="重开地图前未确认已回到大世界",
                 )
                 landed = self.transfer_from_map(s, ready, recorded)
             self.cleared_launch = None
@@ -3333,7 +3356,9 @@ class Driver:
 
     def select_map_icon(self, page, node):
         def confirmed(frame):
-            return (frame.mode == "map" and frame.scene == page.scene
+            return (frame.mode == "map" and frame.top_page == "pageBigMap"
+                    and frame.scene == page.scene and frame.world == page.world
+                    and not frame.network_tip and not frame.network_wait
                     and frame.selected == node.id and frame.detail and frame.button)
 
         self.click(page, node.screen)
@@ -3343,10 +3368,14 @@ class Driver:
         stable_icon = same_map_icon(page, page, node) and not page.button
         repeated = False
         previous = page
-        while time.monotonic() - started < 5:
+        limit = 5
+        while True:
             frame = self.wait(after=previous.seq)
             if confirmed(frame):
                 return frame
+            if (frame.mode == "play" and frame.top_page == "pageMainCity"
+                    and frame.world == page.world and not frame.network_tip):
+                raise MapPositionError("选择节点时大地图已收起")
             if frame.mode != "map" or frame.scene != page.scene:
                 raise RuntimeError(f"选择 #{node.id} 时地图已切换，取消点击")
             stable_icon = stable_icon and same_map_icon(page, frame, node) and not frame.button
@@ -3371,12 +3400,22 @@ class Driver:
                 else:
                     log("图标补点前界面已变化或数据不可用，取消补点")
             previous = frame
+            if time.monotonic() - started < limit:
+                continue
+            if limit == 5 and ((stable_icon and repeated) or frame.selected == node.id):
+                log(f"节点 #{node.id} 详情响应慢 · 继续等待 4 秒，不再补点")
+                limit = 9
+                retried = True
+            else:
+                break
         message = (
             f"未确认 {node.name} #{node.id} · 页面 {previous.top_page or previous.mode}"
             f" · 已选 #{previous.selected} · 详情 {int(previous.detail)} · 传送按钮 {previous.button or '未显示'}"
         )
         if stable_icon and repeated:
             raise MapIconUnresponsive(message, previous, node)
+        if previous.selected == node.id and not previous.network_tip and previous.top_page == "pageBigMap":
+            raise MapPositionError(message)
         raise RuntimeError(message)
 
     def transfer_from_map(self, s, first, recorded):
@@ -3391,7 +3430,10 @@ class Driver:
                 f = self.wait(lambda v: not v.network_tip and v.world == first.world and
                               ((v.mode == "map" and v.top_page == "pageBigMap")
                                or (v.mode == "play" and v.top_page == "pageMainCity")),
-                              timeout=5, timeout_error=MapPositionError, msg="未确认可重开地图的界面")
+                              timeout=8, timeout_error=MapPositionError, msg="未确认可重开地图的界面")
+                if isinstance(exc, MapOpenTimeout) and f.mode == "map" and f.nodes and f.scene in WORLDS:
+                    log("大地图已延迟打开 · 保留当前页面，重新读取节点")
+                    continue
                 if f.detail and f.mode == "map":
                     self.key(wc.VK_ESCAPE)
                     f = self.wait(lambda v: not v.network_tip and v.mode == "map"
@@ -3837,6 +3879,8 @@ class MixedSweep:
         self.candidates = []
         self.paths = {}
         self.assignments = {}
+        self.pickup_before, self.pickup_side = {}, {}
+        self.pickup_runs_enabled = bool(config.get("pickup_runs"))
         self.signature = None
         log(f"混合扫荡 · 途经距离 {config['radius']} 米")
 
@@ -3859,8 +3903,45 @@ class MixedSweep:
                         return True
         return False
 
+    def order_pickups(self, world, legs, nodes, prefix):
+        from mixed_sweep import pickup_order
+        runs = self.config.get("pickup_runs", {}).get(str(world), ())
+        ordered, self.pickup_before, self.pickup_side = pickup_order(legs, nodes, runs, prefix)
+        return ordered
+
+    def between_pickups(self, driver, frame, ident):
+        """Visit scheduled side runs before the next transfer, including the last suffix."""
+        moved = False
+        for pad, tags in self.pickup_side.pop(ident, ()):
+            if frame.world != self.path_world or frame.in_battle is not False:
+                break
+            for tag in tags:
+                if frame.world != self.path_world or frame.in_battle is not False:
+                    break
+                stop = next((s for s in self.available(frame) if task_paths.tag(s) == tag), None)
+                if not stop or stop.key in self.attempted:
+                    continue
+                driver.deadline = time.monotonic() + 180
+                if pad:
+                    driver.transfer(stop.point, frame, pad)
+                    pad = None
+                    frame = driver.wait(lambda v: v.world == self.path_world and v.mode == "play"
+                                        and v.mount >= 0 and v.groups_ready)
+                    moved = True
+                    stop = next((s for s in self.available(frame) if task_paths.tag(s) == tag), None)
+                    if not stop or frame.in_battle is not False:
+                        continue
+                self.attempted.add(stop.key)
+                frame = self.insert(driver, frame, stop, True)
+                moved = True
+        return moved
+
     def bind(self, world, paths, bases=None):
         self.paths = paths
+        if not bases or not any(base.startswith((f"{world}:c", f"{world}:e")) for base in bases.values()):
+            self.pickup_before, self.pickup_side = {}, {}
+        self.boss_line = None
+        self.after_boss = ()
         self.chains = {int(k): value for k, value in self.config.get("chains", {}).items()
                        if int(k) in paths and bases is None}
         self.reserved = {ident for spec in self.chains.values()
@@ -3882,10 +3963,38 @@ class MixedSweep:
         signature = tuple((s.key, s.point.x, s.point.y, s.point.z) for s in self.candidates)
         if self.paths and signature != self.signature:
             self.signature = signature
+            if self.pickup_before:
+                live = {task_paths.tag(s): s for s in self.candidates}
+                self.assignments = {}
+                for line, tags in self.pickup_before.items():
+                    batch = [live[tag] for tag in tags if tag in live]
+                    if batch and line in self.paths:
+                        self.assignments[line] = [(0, batch)]
+                return
             paths = {key: path for key, path in self.paths.items() if key not in self.chains}
             candidates = [s for s in self.candidates if s.kind != "奇波扫荡" or s.ident not in self.reserved]
             self.assignments = task_paths.assign(paths, candidates, self.config["radius"],
                                                  self.bases, self.config.get("pins"))
+            if self.boss_line in paths and not self.config.get("pins"):
+                line = self.boss_line
+                self.assignments[line], self.after_boss = boss_pickups(
+                    paths[line], self.assignments.get(line, ()), self.config["radius"])
+
+    def continue_after_boss(self, driver, frame, goal):
+        """Only after confirmed quota consumption and the post-combat home check."""
+        if goal.line != getattr(self, "boss_line", None) or frame.world != goal.world:
+            return
+        for planned in self.after_boss:
+            if frame.in_battle is not False or frame.world != goal.world:
+                break
+            if planned.key in self.attempted:
+                continue
+            stop = next((s for s in self.available(frame) if s.key == planned.key), None)
+            if not stop or stop.point.dist(goal) > self.config["radius"]:
+                continue
+            self.attempted.add(stop.key)
+            log(f"混合扫荡 · 从 {goal.name} 继续前往 {stop.point.name}")
+            frame = self.insert(driver, frame, stop, True)
 
     def order(self, spots, transfers, nodes):
         """Follow manual predecessor chains within this worker's ordinary sweep."""
@@ -4483,7 +4592,11 @@ def scan_maps(driver, *, daily=False, progress=DATA / "map-scan-daily.json", onl
     done = scanned_nodes(progress, day)
     mixed = getattr(driver, "mixed", None)
     mixed = mixed if isinstance(mixed, MixedSweep) else None
-    stops = [(w, n) for w in worlds for n in scan_order(transfer_nodes(w).values())
+    def ordered_nodes(world):
+        nodes = transfer_nodes(world).values()
+        return sorted(nodes, key=lambda n: map_key(Spot(world, 0, n.name, "扫图", n.id, n.x, n.y, n.z))) if mixed else scan_order(nodes)
+
+    stops = [(w, n) for w in worlds for n in ordered_nodes(w)
              if (only is None or only == (w, n.id))
              and (not daily or (w, n.id) not in done)
              and (not mixed or (w, n.id) not in mixed.scanned)]
@@ -4594,6 +4707,12 @@ def capture_world(driver, world, routes, catalog, options, *, hints=None):
     visited, completed = set(), set()
     landed = None
 
+    def next_station(frame, hints):
+        choices = special_stations(world, routes, catalog, frame, visited, hints)
+        if getattr(getattr(driver, "mixed", None), "enabled", False) is True:
+            return min(choices, key=lambda entry: map_key(entry[2]), default=None)
+        return next(choices, None)
+
     def fresh(previous):
         return driver.wait(
             lambda f: f.world == world and f.mode == "play" and f.scene in (0, world)
@@ -4608,7 +4727,7 @@ def capture_world(driver, world, routes, catalog, options, *, hints=None):
             # Pick the actual next leg before crossing worlds. Never use the
             # departing world's group masks to interpret destination markers.
             preview = replace(frame, world=world, groups={}, rarities={}, born={}, markers={})
-            destination = next(special_stations(world, routes, catalog, preview, visited, hints), None)
+            destination = next_station(preview, hints)
             if destination:
                 first, index, _ = destination
                 start, landed = capture_leg(first, index)
@@ -4618,7 +4737,7 @@ def capture_world(driver, world, routes, catalog, options, *, hints=None):
     previous_line = None
     while True:
         hints = special_hints(hints or {}, frame)
-        choice = next(special_stations(world, routes, catalog, frame, visited, hints), None)
+        choice = next_station(frame, hints)
         if not choice:
             break
         plan, index, station = choice

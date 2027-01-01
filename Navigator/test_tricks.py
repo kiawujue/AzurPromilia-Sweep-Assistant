@@ -155,11 +155,11 @@ class CatalogueTests(TestCase):
             self.assertEqual(feed.read().stamp, 120)
             self.assertIsNone(reader.read())
             self.assertIn(
-                "13081", (feed.endpoint.folder / "main.lua").read_text("utf8")
+                "tricks " + feed.endpoint.token, feed.endpoint.control.read_text()
             )
         finally:
             feed.close()
-        self.assertFalse(feed.endpoint.folder.exists())
+        self.assertFalse(feed.endpoint.control.exists())
         self.assertFalse(feed.file.exists())
 
     def test_only_single_team_and_three_heroes(self):
