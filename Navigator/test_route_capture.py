@@ -75,6 +75,31 @@ class RouteCaptureTests(TestCase):
             list(catching.field_specials(replace(legacy, local_rarities={mob.entity: 0}), ()))
         )
 
+    def test_task_only_rules_never_interrupt_travel_or_pause_for_rainbow(self):
+        normal = replace(OTHER, rarity=0)
+        row = catch_rules.Rule((normal.key, OTHER.key), (ODD,), rainbow=True)
+        settings = catch_rules.for_task(catch_rules.Rules([row]), [row.uid])
+        options = catch_rules.route_options(settings)
+        self.assertFalse(options)
+        self.assertIsNone(tracker.rainbow_monitor(catch_rules.active(settings), self.completed))
+        f = field(normal)
+        sightings = lambda frame: list(catching.field_specials(frame, (), options=options))
+        self.assertFalse(sightings(f))
+        self.assertFalse(sightings(self.f))
+        self.assertFalse(sightings(replace(f, monsters={}, markers={normal.obj: (normal.group, 0, 2)})))
+        self.assertFalse(list(catching.field_specials(f, (), {normal.obj}, options=options)))
+        self.assertEqual(catching.choose(None, options, scan(normal), f, set()), (None, None))
+        self.assertEqual(catching.choose(None, options, scan(OTHER), self.f, set()), (None, None))
+        self.assertFalse(row.enabled)
+
+    def test_route_uses_global_card_even_when_task_overrides_same_rarity(self):
+        local = catch_rules.Rule((OTHER.key,), (), rainbow=True)
+        settings = catch_rules.for_task(catch_rules.Rules([local], any_special=True), [local.uid])
+        options = catch_rules.route_options(settings)
+        self.assertIs(options[OTHER.key], catch_rules.SPECIAL)
+        self.assertEqual(catching.choose(None, options, scan(OTHER), self.f, set()), (OTHER, ODD))
+        self.assertIsNone(tracker.rainbow_monitor(catch_rules.active(settings), self.completed))
+
     def test_completed_actor_is_ignored_on_following_leg_only_while_slot_is_clear(self):
         f = replace(self.f, groups={OTHER.obj: (OTHER.group, "0", "C")})
         self.completed.add((OTHER.entity, OTHER.obj, OTHER.group, OTHER.slot))
@@ -206,6 +231,17 @@ class RouteCaptureTests(TestCase):
                 else:
                     catcher.run.assert_not_called()
                     self.check.move.assert_not_called()
+
+    def test_global_detour_rainbow_rule_stops_before_dismount_on_empty_stock(self):
+        row = catch_rules.Rule((OTHER.key,), (), rainbow=True, enabled=True)
+        self.check.options = catch_rules.active(catch_rules.Rules([row], any_special=True))
+        with patch.object(tracker, "Catcher") as factory:
+            catcher = factory.return_value.__enter__.return_value
+            self.simulate_detour(catcher, STOCK | {catch_rules.RAINBOW: 0})
+            with self.assertRaises(catching.RainbowEmpty):
+                self.check(self.mover, self.f)
+            self.mover.dismount.assert_not_called()
+            catcher.run.assert_not_called()
 
     def test_direct_and_recorded_leg_continue_after_interruption(self):
         for recorded in (True, False):

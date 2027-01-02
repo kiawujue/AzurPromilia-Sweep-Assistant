@@ -7,6 +7,8 @@ from uuid import uuid4
 
 import airpath
 import boss_avoid
+import path_cache
+from path_cache import preview_name
 import route_preview as view
 from fixed_sweep import WALK_LIMIT
 from following import XYZ
@@ -150,13 +152,28 @@ def clear_path(path, zones, departure=None):
                                 for a, b in zip(path, path[1:]) for z in zones)
 
 
+def persistent_leg(chart, index, start, end):
+    if hasattr(chart, "daily_legs") or not path_cache.fixed(end):
+        return False
+    if index is None:
+        return path_cache.fixed(start)
+    link = chart.links[index]
+    return path_cache.fixed_stop(link.stop) and (
+        link.node is not None or index > 0 and path_cache.fixed_stop(chart.links[index-1].stop)
+    )
+
+
 class Survey:
     """One bounded numeric request at a time. Never replace editor or worker queries."""
     def __init__(self):
         self.cache = {}
         self.pending = None
         self.selected = None
+        self.persistent = set()
         self.ready = 0.0
+        self.revision = None
+        self.cleared = dict(path_cache.cleared)
+        self.partial = set()
 
     def cancel(self):
         if self.pending:
@@ -169,14 +186,37 @@ class Survey:
     def invalidate(self, world):
         self.cancel()
         self.cache = {k: v for k, v in self.cache.items() if k[0] != world}
+        self.selected = None
         self.ready = 0.0
+
+    def restore(self, frame, keys):
+        self.revision = None
+        self.partial.clear()
+        if not keys:
+            return
+        names = {preview_name(key): key for key in keys if key not in self.cache}
+        with suppress(*path_cache.ERRORS):
+            self.revision, rows = path_cache.load(frame.world, names)
+            for name, records in rows.items():
+                key = names[name]
+                paths = {mode: path_cache.decode(text) for mode, text in records}
+                air, walk = paths.get("air", ()), paths.get("walk", ())
+                if (air or walk) and all(clear_path(p, key[2], key[3]) for p in (air, walk)):
+                    self.cache[key] = (air, walk, frame.x, frame.z)
+                    if not air or not walk:
+                        self.partial.add(key)
 
     def step(self, chart, frame):
         now = time.monotonic()
         if not frame or frame.mode != "play" or frame.world != chart.world or frame.mount < 0:
             self.cancel()
             return {}
-        legs = {}
+        if self.cleared != path_cache.cleared:
+            for world, revision in path_cache.cleared.items():
+                if self.cleared.get(world) != revision:
+                    self.invalidate(world)
+            self.cleared = dict(path_cache.cleared)
+        legs, persistent = {}, set()
         avoid = getattr(chart, "avoid_boss", False)
         pet = getattr(chart, "pet", None) if getattr(chart, "include_boss", False) else None
         for name, a, b in anchors(chart):
@@ -197,10 +237,17 @@ class Survey:
                     if departure:
                         zones = tuple(z for z in zones if z != departure)
             legs[name] = ((frame.world, frame.mounted, zones, departure, pair), math.dist((a.x,a.y,a.z),(b.x,b.y,b.z)) <= WALK_LIMIT)
+            if persistent_leg(chart, index, a, b):
+                persistent.add(legs[name][0])
         selection = tuple(legs.values())
-        if selection != self.selected:
+        if selection != self.selected or persistent != self.persistent:
             self.cancel()
+            for key, _ in selection:
+                if (key in persistent) != (key in self.persistent):
+                    self.cache.pop(key, None)
+            self.persistent = persistent
             self.selected, self.ready = selection, now+.18
+            self.restore(frame, persistent)
         if self.pending:
             token, batch, until = self.pending
             reply = frame.airpath
@@ -209,17 +256,26 @@ class Survey:
                     parsed = decode(reply[len(token)+1:], len(batch))
                 except ValueError:
                     parsed = [((), ())] * len(batch)
+                writes = []
                 for key, (air, walk) in zip(batch, parsed):
+                    self.partial.discard(key)
                     old = self.cache.get(key, ((), ()))
                     if not clear_path(air, key[2], key[3]):
                         air = ()
                     if not clear_path(walk, key[2], key[3]):
                         walk = ()
                     self.cache[key] = (air or old[0], walk or old[1], frame.x, frame.z)
+                    if key in persistent and self.revision is not None:
+                        writes.extend((preview_name(key), mode, path_cache.encode(points))
+                                      for mode, points in (("air",air), ("walk",walk)) if points)
+                if writes:
+                    with suppress(*path_cache.ERRORS):
+                        path_cache.store(frame.world, self.revision, writes)
                 self.cancel()
             elif now >= until:
                 self.cancel()
                 for key in batch:
+                    self.partial.discard(key)
                     old = self.cache.get(key, ((), ()))
                     self.cache[key] = (old[0], old[1], frame.x, frame.z)
         if len(self.cache)>2048:
@@ -234,7 +290,9 @@ class Survey:
                     self.cache[key] = saved = raw
             if saved:
                 air, walk, x, z = saved
-                if (not air or near and not walk) and math.hypot(x-frame.x,z-frame.z) >= 40:
+                if key in self.partial and (not air or near and not walk):
+                    queue[key] = None
+                elif (not air or near and not walk) and math.hypot(x-frame.x,z-frame.z) >= 40:
                     # Ground navigation tiles load as the player approaches.
                     coords = [float(n) for n in key[-1].split()]
                     if math.hypot(coords[0]-frame.x,coords[2]-frame.z) < 110:
@@ -247,6 +305,10 @@ class Survey:
             zones = next(iter(queue))[2]
             batch = tuple(k for k in queue if k[2] == zones)[:12]
             data = request_data(token, batch)
+            modes = "".join("W" if self.cache.get(k, ((), ()))[0] else
+                            "A" if self.cache.get(k, ((), ()))[1] else "B" for k in batch)
+            if modes.strip("B"):
+                data += " | " + modes
             with suppress(FileExistsError):
                 airpath.REQUEST.parent.mkdir(parents=True, exist_ok=True)
                 with airpath.REQUEST.open("x", encoding="utf8") as req:

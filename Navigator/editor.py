@@ -43,6 +43,7 @@ from PySide6.QtWidgets import (
     QListView,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QTableWidget,
     QVBoxLayout,
@@ -306,6 +307,8 @@ class Sequence(QTableWidget):
         self.editor = editor
         self.loop = loop
         self.rows = []
+        self.numbers = []
+        self.add_buttons = []
         self.controls = {}
         self.entry_drag = CheckDrag(self)
         self.horizontalHeader().hide()
@@ -326,28 +329,44 @@ class Sequence(QTableWidget):
         self.verticalHeader().setDefaultSectionSize(42)
         self.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.setShowGrid(False)
-        self.setMinimumHeight(76 if loop else 127)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         sync_scroll_widgets(self)
         self.currentCellChanged.connect(self.update_tools)
+        self.itemSelectionChanged.connect(self.activate_selection)
+
+    def wheelEvent(self, event):
+        # Both portions grow with their rows. The sequence owns the only scroll bar.
+        event.ignore()
 
     def tools(self, layout):
-        self.move_up = tool(layout, "up", "上移选中动作", lambda: self.move(-1))
-        self.move_down = tool(layout, "down", "下移选中动作", lambda: self.move(1))
-        if not self.loop:
-            self.switch = button(layout, "切换角色", self.add_switch)
-            self.switch.setIcon(icon("team"))
-            self.switch.setToolTip("在选中动作之后切入下一位编队成员，可在新行改选角色")
+        self.move_up = tool(layout, "up", "上移选中动作", lambda: self.editor.active_sequence.move(-1))
+        self.move_down = tool(layout, "down", "下移选中动作", lambda: self.editor.active_sequence.move(1))
+        self.switch = button(layout, "切换角色", self.add_switch)
+        self.switch.setIcon(icon("team"))
+        self.switch.setToolTip("在选中动作之后切入下一位编队成员，可在新行改选角色")
+
+    def activate_selection(self):
+        if self.selectedIndexes():
+            self.editor.active_sequence = self
+            other = self.editor.main if self.loop else self.editor.loop
+            other.clearSelection()
+            self.update_tools()
 
     def update_tools(self):
+        if self is not self.editor.active_sequence:
+            return
         i = self.index()
-        self.move_up.setEnabled(i > 0)
-        self.move_down.setEnabled(0 <= i < len(self.rows) - 1)
+        tools = self.editor.main
+        tools.move_up.setEnabled(i > 0)
+        tools.move_down.setEnabled(0 <= i < len(self.rows) - 1)
 
     def add_button(self, layout, i, *, footer=False):
         if footer:
             divider(layout)
         add = button(layout, "+", lambda: self.insert(i))
+        if i >= 0:
+            self.add_buttons.append(add)
         add.setObjectName("addStep")
         add.setFixedSize(68 if footer else 26, 23 if footer else 26)
         hint = "添加第一个动作" if i < 0 else f"在第 {i + 1} 步后添加同一角色的动作"
@@ -360,9 +379,14 @@ class Sequence(QTableWidget):
         if self.drag_idx is None:
             return
         y = self.drag_y
-        bar = self.verticalScrollBar()
-        if y < 18 or y > self.viewport().height() - 18:
-            bar.setValue(bar.value() + (-10 if y < 18 else 10))
+        scroll = self.editor.sequence_scroll
+        bar = scroll.verticalScrollBar()
+        top = self.viewport().mapTo(scroll.viewport(), self.viewport().rect().topLeft()).y()
+        pointer = top + y
+        if pointer < 18 or pointer > scroll.viewport().height() - 18:
+            previous = bar.value()
+            bar.setValue(previous + (-10 if pointer < 18 else 10))
+            self.drag_y = y = y + bar.value() - previous
         self.drop_idx = sum(
             self.rowViewportPosition(r) + self.rowHeight(r) // 2 < y for r in self.rows
         )
@@ -489,6 +513,7 @@ class Sequence(QTableWidget):
         handle = QLabel()
         handle.setPixmap(icon("grip", "#7f9cbe", 16).pixmap(16, 16))
         grip = QLabel(f"{i + 1:02d}")
+        self.numbers.append(grip)
         grip.setObjectName("number")
         grip.setFixedWidth(22)
         for label in (handle, grip):
@@ -561,14 +586,14 @@ class Sequence(QTableWidget):
         self.entry_drag.clear()
         self.controls.clear()
         self.rows.clear()
+        self.numbers.clear()
+        self.add_buttons.clear()
         self.fields = {}
         self.delays = {}
         self.entry_checks = {}
         self.transition_titles = []
-        self.verticalHeader().setStretchLastSection(not steps)
         self.setRowCount(0)
         if not self.loop:
-            self.editor.step_count.setText(f"{len(steps)} 步")
             self.switch.setEnabled(len(self.editor.roles) > 1 and bool(steps))
         if not steps:
             self.setRowCount(1)
@@ -578,7 +603,7 @@ class Sequence(QTableWidget):
             layout.setContentsMargins(8, 6, 8, 6)
             layout.addWidget(
                 self.editor.note(
-                    "添加循环动作" if self.loop else "添加起始动作，或直接进入末尾循环"
+                    "添加循环动作" if self.loop else "添加起始动作，或直接从下方循环开始"
                 ),
                 0,
                 Qt.AlignCenter,
@@ -590,20 +615,12 @@ class Sequence(QTableWidget):
                 self.add_transition(i, step)
             tail = i + 1 == len(steps) or (not self.loop and steps[i + 1].role != step.role)
             self.add_action(i, step, tail)
+        self.setFixedHeight(self.verticalHeader().length())
         if steps:
             row = self.rows[max(0, min(selected, len(steps) - 1))]
             self.selectRow(row)
-            self.scrollTo(self.model().index(row, 0))
-            if selected == 0:
-                self.scrollToTop()
         self.update_tools()
-        # A longer loop gets more space without adding an outer scrollbar.
-        panels = self.editor.content.layout()
-        if self.loop:
-            self.setMinimumHeight(116 if len(steps) > 1 else 76)
-            panels.setStretch(1, min(5, max(2, len(steps) + 1)))
-        else:
-            panels.setStretch(0, min(5, max(2, len(steps) + 1)))
+        self.editor.number_actions()
         self.editor.update_save()
 
     def steps(self):
@@ -656,6 +673,9 @@ class Sequence(QTableWidget):
                 steps[j] = replace(s, switch_delay=delay, entry_only=enabled)
         self.populate(steps, index)
         self.editor.update_loop()
+        scroll = self.editor.sequence_scroll
+        scroll.widget().layout().activate()
+        scroll.ensureWidgetVisible(self.cellWidget(max(0, self.currentRow()), 0), 0, 12)
 
     def insert(self, index=None):
         rows = self.steps()
@@ -674,7 +694,7 @@ class Sequence(QTableWidget):
 
     def add_switch(self):
         rows = self.steps()
-        i = self.index()
+        i = self.index() if self.editor.active_sequence is self else -1
         if i < 0:
             i = len(rows) - 1
         ids = list(self.editor.roles)
@@ -902,7 +922,7 @@ class Editor(QWidget):
         body = QVBoxLayout(self.content)
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(12)
-        main = card(body, stretch=5)
+        main = card(body, stretch=1)
         toolbar = bar(main)
         heading(toolbar, "list", "动作序列")
         self.step_count = QLabel()
@@ -911,11 +931,33 @@ class Editor(QWidget):
         toolbar.addStretch()
         toolbar.addWidget(self.note("拖动行号排序"))
         self.main = Sequence(self)
+        self.active_sequence = self.main
         self.main.tools(toolbar)
-        main.addWidget(self.main, 1)
-        loop = card(body, stretch=2)
-        loopbar = bar(loop)
-        heading(loopbar, "repeat", "末尾循环")
+        self.sequence_scroll = QScrollArea()
+        self.sequence_scroll.setFrameShape(QFrame.NoFrame)
+        self.sequence_scroll.setWidgetResizable(True)
+        self.sequence_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.sequence_scroll.setStyleSheet("QScrollArea {background:white}")
+        main.addWidget(self.sequence_scroll, 1)
+        timeline = QWidget()
+        timeline.setObjectName("timeline")
+        timeline.setStyleSheet("QWidget#timeline {background:white}")
+        rows = QVBoxLayout(timeline)
+        rows.setContentsMargins(0, 0, 0, 0)
+        rows.setSpacing(0)
+        rows.addWidget(self.main)
+        self.loop_start = QWidget()
+        self.loop_start.setObjectName("transition")
+        loopbar = QHBoxLayout(self.loop_start)
+        loopbar.setContentsMargins(10, 4, 7, 4)
+        loopbar.setSpacing(7)
+        mark = QLabel()
+        mark.setPixmap(icon("repeat", "#2462ce", 18).pixmap(18, 18))
+        loopbar.addWidget(mark)
+        repeat = QLabel("循环")
+        repeat.setObjectName("roleTitle")
+        loopbar.addWidget(repeat)
+        rows.addWidget(self.loop_start)
         self.loop_role = Choice(self.roles, rot.XIAOYU, True)
         self.loop_role.setFixedWidth(126)
         loopbar.addWidget(self.loop_role)
@@ -929,10 +971,10 @@ class Editor(QWidget):
         loopbar.addWidget(self.loop_entry)
         loopbar.addStretch()
         self.loop = Sequence(self, True)
-        self.loop.tools(loopbar)
-        loop.addWidget(self.loop, 1)
-        end = bar(loop)
-        end.addWidget(QLabel("结束条件"))
+        rows.addWidget(self.loop)
+        end = bar(rows)
+        end.setContentsMargins(10, 4, 10, 4)
+        end.addWidget(QLabel("循环结束条件"))
         self.kind = Choice({"timer": "倒计时（秒）", "cooldown": "星协技就绪"})
         self.kind.setFixedWidth(124)
         end.addWidget(self.kind)
@@ -944,6 +986,18 @@ class Editor(QWidget):
         end.addWidget(self.partner)
         end.addStretch()
         end.addWidget(self.note("满足条件后回到第一步"))
+        rows.addStretch()
+        self.sequence_scroll.setWidget(timeline)
+
+    def number_actions(self):
+        """Keep editor indices local to each phase and display one continuous sequence."""
+        start = len(self.main.rows)
+        for number, (label, add) in enumerate(zip(self.loop.numbers, self.loop.add_buttons), start + 1):
+            label.setText(f"{number:02d}")
+            hint = f"在第 {number} 步后添加同一角色的循环动作"
+            add.setToolTip(hint)
+            add.setAccessibleName(hint)
+        self.step_count.setText(f"{start + len(self.loop.rows)} 步")
 
     def build_footer(self, column):
         footer = card(column, padding=10)
@@ -1352,6 +1406,9 @@ class Editor(QWidget):
         self.loop_delay.setValue(plan.loop[0].switch_delay)
         self.loop_entry.setChecked(plan.loop[0].entry_only)
         self.loop.populate(plan.loop)
+        if self.main.rows:
+            self.main.selectRow(self.main.rows[0])
+        self.sequence_scroll.verticalScrollBar().setValue(0)
         self.update_loop()
         if plan.end.kind == "timer":
             self.timer.setValue(plan.end.value)
@@ -1376,7 +1433,7 @@ class Editor(QWidget):
 
     def cut(self, index):
         message = (
-            "切人不能单独删除。确定删除从此处开始的所有动作，包括末尾循环内的动作吗？循环框会保留。"
+            "切人不能单独删除。确定删除从此处开始的所有动作吗？循环动作也会删除，循环起点会保留。"
         )
         if (
             QMessageBox.question(

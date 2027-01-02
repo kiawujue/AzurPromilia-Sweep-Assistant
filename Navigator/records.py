@@ -92,6 +92,14 @@ def special_hints(previous, frame):
             bit == "0" or code == "0" for bit, code in zip(mask, codes)
         ):
             hints.pop(obj, None)
+    # Nearby actors can report their rarity one scan before the group row.
+    for entity, code in frame.local_rarities.items():
+        slot = frame.foes.get(entity)
+        if slot and code in range(1, 6):
+            obj, gid, index = slot
+            row = frame.groups.get(obj)
+            if row and row[0] == gid and 0 <= index < len(row[1]) and row[1][index] == "1":
+                hints[obj] = (gid, index, code)
     return hints
 
 
@@ -111,6 +119,42 @@ def saved_hints(data):
                   and type(value[1]) is int and value[1] >= 0 and _valid_id(value[2]) and value[2] <= 5):
                 result.setdefault(world, {})[obj] = tuple(value)
     return result
+
+
+class SpecialRoutes:
+    """Carry one schedule segment's discoveries across short-lived workers."""
+
+    def __init__(self, path=None, revision=None):
+        self.path, self.revision = path, revision
+        self.hints = {}
+        self.last = None
+        if path and path.is_file():
+            try:
+                data = json.loads(path.read_text("utf8"))
+            except (OSError, ValueError):
+                return
+            if isinstance(data, dict) and data.get("round") == revision:
+                self.hints = saved_hints(data.get("markers"))
+
+    def observe(self, frame):
+        if (frame.mode != "play" or frame.world not in WORLDS or frame.scene not in (0, frame.world)
+                or not frame.groups_ready):
+            return
+        sample = (frame.world, frame.group_start or frame.seq, frame.markers,
+                  {e: (frame.foes.get(e), code) for e, code in frame.local_rarities.items() if code})
+        if self.last == sample:
+            return
+        self.last = sample
+        old = self.hints.get(frame.world, {})
+        current = special_hints(old, frame)
+        if current == old:
+            return
+        self.hints[frame.world] = current
+        if self.path:
+            from sharing import write_json
+            rows = {f"{w}/{obj}": detail for w, hints in self.hints.items() for obj, detail in hints.items()}
+            write_json(self.path, {"round": self.revision, "markers": rows})
+        return current.keys() - old.keys()
 
 
 class LiveRarities:

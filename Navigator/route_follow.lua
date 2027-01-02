@@ -225,6 +225,7 @@ local function findLink(pos,p,i,ride,D)
     if lead.magnitude>2 then
         add(near+lead*math.min(1,4/lead.magnitude),i)
     end
+    if D.initialJoin then add(near,i) end
     local a,along=near,0
     for j=i,math.min(#p,i+9) do
         local d=p[j]-a
@@ -242,7 +243,14 @@ local function findLink(pos,p,i,ride,D)
         local function accept(path,c,native)
             if not path or #path<2 then return false end
             for k=2,#path do
-                if not FlightLane.clear(U,path[k-1],path[k],D.guard,D.pickupEnd,D.radius) then return false end
+                local a,b=path[k-1],path[k]
+                if not FlightLane.clear(U,a,b,D.guard,D.pickupEnd,D.radius) then
+                    -- Near a wall or floor the steering envelope can overlap
+                    -- scenery at rest. Only allow a measured vertical exit.
+                    if not D.initialJoin or k~=2 or flat(a,b)>.05 or b.y-a.y<1.1
+                            or D.guard and D.guard(a,b) or not liveClear(ride,a,b)
+                            or not FlightLane.clear(U,a+V(0,1.1,0),b,D.guard) then return false end
+                end
             end
             local result=test(path)
             if result~='CLEAR '..(#path-1) then
@@ -259,10 +267,23 @@ local function findLink(pos,p,i,ride,D)
         for _,c in ipairs(candidates) do
             if accept({pos,c.q},c) then return 'OK' end
         end
+        if D.initialJoin then
+            -- A nearby wall may block every forward chord. Check a short
+            -- vertical or side exit before asking for any local graph link.
+            for _,step in ipairs({V(0,3,0),V(0,6,0),V(3,0,0),V(-3,0,0),V(0,0,3),V(0,0,-3)}) do
+                local exit=pos+step
+                for j=1,math.min(3,#candidates) do
+                    local c=candidates[j]
+                    if accept({pos,exit,c.q},c) then return 'OK' end
+                end
+                coroutine.yield('WAIT')
+            end
+        end
         for _,j in ipairs({1,math.min(3,#candidates),#candidates}) do
             local c=candidates[j]
             if not c then break end
-            if accept(editAir(pos,c.q),c,true) then return 'OK' end
+            if (not D.initialJoin or ((c.q-pos).magnitude<=24 and (c.q-p[#p]).magnitude>1.25))
+                    and accept(editAir(pos,c.q),c,true) then return 'OK' end
             if j==#candidates then break end
         end
         return 'BLOCKED'
@@ -839,7 +860,70 @@ local function waitFor(reason,t)
     drive.waiting=drive.waiting or t
     if t-drive.waiting>(drive.search and 4.5 or 2.5) then drive.stop(reason..' · 已停止') end
 end
+-- A low hover after capturing can overlap the planning margin on every
+-- candidate. Fly back to the current edge in short measured steps instead
+-- of requiring a complete connector (or a new route to the destination).
+local function approachLine(D,pos,p,i,ride,t)
+    local r,w=D.pull,D.fly
+    local q=stationOnEdge(p[i-1],p[i],pos)
+    local gap=pos-q
+    if nearGate(gap) then
+        D.pull,D.scannedPath,D.best=nil,nil,nil
+        D.progress,D.lastPos=t,pos
+        w.watch,w.off,w.slip=nil,nil,nil
+        return true
+    end
+    if (pos-r.last).magnitude>.35 then r.last,r.moved=pos,t end
+    if t-r.start>8 or t-r.moved>3 then
+        D.brake()
+        D.hold('')
+        D.stop(string.format('主动接线受阻 · 水平 %.1f 米 · 高差 %+.1f 米',flat(pos,q),gap.y))
+        return
+    end
+    local function clear(b)
+        if flightClear(D,ride,pos,b) then return true end
+        -- Contact with the floor can invalidate the reverse cast. Only
+        -- trim the contact skin for a vertical departure, never a wall.
+        return b.y>pos.y+.1 and flat(b,pos)<.01 and not (D.guard and D.guard(pos,b))
+            and flightClear(D,ride,pos+V(0,.08,0),b)
+    end
+    local function steer(b,lift)
+        w.gap,w.heightFloor,w.offset,w.tight=0,nil,nil,true
+        flyControl(D,ride,pos,{pos,b},2,b,true,t,lift)
+    end
+    local function climb(rise)
+        local height=math.min(rise,math.max(2.5,w.vy*.35+1))
+        local up=pos+V(0,height,0)
+        if not clear(up) then return false end
+        steer(up,true)
+        return true
+    end
+    -- Gain the height lost during capture before accelerating horizontally.
+    if gap.y < -laneHigh and climb(-gap.y) then return end
+    if flat(pos,q)<=laneXZ and gap.y>laneHigh then
+        local down=pos-V(0,math.min(gap.y,math.max(2.5,-w.vy*.35+1)),0)
+        if clear(down) then steer(down,true);return end
+    end
+    local lead=p[i]-q
+    local aim=q+lead.normalized*math.min(2.5,lead.magnitude)
+    local delta=V(aim.x-pos.x,0,aim.z-pos.z)
+    if delta.magnitude>.25 then
+        local step=delta.normalized*math.min(delta.magnitude,math.max(2.5,w.speed*.35+1))
+        if clear(pos+step) then steer(pos+step,false);return end
+    end
+    -- Rise past a low obstruction, but never climb indefinitely under a roof.
+    if gap.y<6 and climb(2) then return end
+    D.brake()
+    D.hold('')
+end
+local function startApproach(D,pos,p,i,ride,t)
+    D.search,D.join,D.link,D.initialJoin,D.waiting=nil,nil,nil,nil,nil
+    D.best,D.boostCheck,D.fly.watch=nil,nil,nil
+    D.pull={start=t,last=pos,moved=t}
+    return approachLine(D,pos,p,i,ride,t)
+end
 local function rejoin(D,pos,p,i,ride,t)
+    if D.pull then return approachLine(D,pos,p,i,ride,t) end
     if not D.search then
         if not D.repairs or t-D.repairs.since>10 or (pos-D.repairs.pos).magnitude>6 then
             D.repairs={since=t,n=0,pos=pos}
@@ -847,13 +931,18 @@ local function rejoin(D,pos,p,i,ride,t)
         D.repairs.n=D.repairs.n+1
         if D.repairs.n>3 then D.stop('接入未完成 · 已停止');return end
         D.search=findLink(pos,p,i,ride,D)
+        D.search.since=t
         D.link=nil
     end
     local job=D.search
     stepJob(job)
+    if D.cachedFlight and not job.link and (job.result or t-job.since>=1) then
+        return startApproach(D,pos,p,i,ride,t)
+    end
     if not job.result then waitFor('正在查找飞行接入点',t);return end
     if not job.link then D.stop('附近无安全飞行接入点');return end
     D.link,D.search,D.join,D.best=job.link,nil,nil,nil
+    D.initialJoin=nil
     D.progress,D.waiting=t,nil
     return true
 end
@@ -1017,6 +1106,10 @@ local function guide(s,hero,ride,a,foot,air,walk,t)
     if D.path~=n.path then
         D.path=n.path
         D.index,D.join=acquire(n.path,pos,ride,D.pin~=nil)
+        if D.initialJoin then
+            local q=stationOnEdge(p[D.index-1],p[D.index],pos)
+            if (pos-q).magnitude<.5 then D.initialJoin=nil end
+        end
         D.search,D.link=nil,nil
         if D.pin then D.best=nil end
     end
@@ -1028,10 +1121,10 @@ local function guide(s,hero,ride,a,foot,air,walk,t)
     local flightPath,flightIndex,lift
     if ride then
         local w=motion(D,pos,t,hero,ride)
-        if wallRecovery(D,ride,pos,p,i,t) then return end
+        if not D.pull and wallRecovery(D,ride,pos,p,i,t) then return end
         if D.join and nearGate(pos-D.join) then D.join=nil end
         p=n.path
-        if not D.join and not D.link and not D.search then
+        if not D.initialJoin and not D.join and not D.link and not D.search and not D.pull then
             i=advanceFlight(p,i,pos,D.fly)
             if i~=D.index and D.pin then D.best=nil end
         end
@@ -1056,7 +1149,7 @@ local function guide(s,hero,ride,a,foot,air,walk,t)
         -- for measured braking. A sustained high speed after W-up indicates
         -- the game's auto-cruise mode. A fresh W tap cancels that mode.
         local aboveEnd=i==#p and flat(pos,endpoint)<=laneXZ and not D.link
-        if D.pin and miss>6 and w.speed>2 and not D.search and not aboveEnd then
+        if D.pin and miss>6 and w.speed>2 and not D.search and not D.pull and not aboveEnd then
             w.braking=w.braking or t
             if not w.cancelledCruise and D.wDown then D.brake();w.cancelledCruise=true end
             w.forward,w.tracking,w.moving=nil,false,nil
@@ -1073,8 +1166,9 @@ local function guide(s,hero,ride,a,foot,air,walk,t)
             D.progress=t
         end
         if D.link and miss>6.5 then D.link=nil end
-        if D.pin and not D.link and not aboveEnd and (D.join or D.search or miss>6.5) then
+        if D.pin and not D.link and (D.pull or D.initialJoin or not aboveEnd and (D.join or D.search or miss>6.5)) then
             if not rejoin(D,pos,p,i,ride,t) then return end
+            nextPoint=p[i]
         end
         local link=D.link
         if link then
@@ -1098,6 +1192,10 @@ local function guide(s,hero,ride,a,foot,air,walk,t)
         flightIndex=D.link and D.link.index or i
         local clear,updated=inspectLane(D,ride,pos,flightPath,flightIndex,t)
         if not clear then
+            if D.cachedFlight and D.link then
+                startApproach(D,pos,p,i,ride,t)
+                return
+            end
             D.brake()
             D.hold('')
             D.stop('collision')

@@ -17,6 +17,7 @@ from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -40,16 +41,18 @@ import sharing
 import sweep
 import task_paths
 from boss_settings import Policy
+from catch_page import TaskRulePicker
 from dialog_style import dialog_parent
 from game_connection import game_window
 from launch import CANCEL, LOG, finished, last_message, reset_log, start
 from model import DATA, WORLDS, located, same_site, target
-from mixed_sweep import map_key, map_order, seconds
+from mixed_sweep import departure_runs, map_order
 from catalogue_ui import rare_icon
 from task_cards import TaskCards
 from task_widgets import Queue, SavedTask, TargetGrid, avatar
 from theme import STYLE, ComboBox, icon
 from recovery import DEFERRED_SWEEP
+from records import SpecialRoutes, special_hints
 from tracker import EMPTY_SWEEP, SweepGroups, scan_nodes, scanned_nodes
 
 
@@ -128,49 +131,6 @@ def step_name(item):
     return TITLES.get(item[1]) or "扫荡" + target_label(item[2], item[1])
 
 
-def mixed_order(items, routes, player):
-    """Prefer the current world and its northwestern runs, keeping idle breaks in place."""
-    cursor = player
-    order = []
-    # Each job owns one or more maps. A cross-map worker visits its current
-    # world first. Use the final station on its last map for the next choice.
-    entries = {}
-    for world, groups in routes.items():
-        for index, legs in groups.items():
-            first = min((leg for leg in legs if getattr(leg, "node", None)),
-                        default=legs[0], key=lambda leg: map_key(leg.stop.point))
-            approach = sum(seconds(a, b) for a, b in zip(first.points, first.points[1:])
-                           if a is not None and b is not None)
-            entries.setdefault(index, {})[world] = (first.stop.point, approach, legs[-1].stop.point)
-
-    def rank(i):
-        maps = entries.get(i)
-        if not maps:
-            return (2, i)
-        local = cursor.world in maps
-        first, approach, _ = maps[cursor.world] if local else next(iter(maps.values()))
-        via = sweep.RECORDING_TRANSFER_SECONDS + approach
-        direct = seconds(cursor, first) if local else via
-        return (0 if local else 1, map_key(first), min(direct, via), direct, i)
-
-    pending = []
-    for index in range(len(items) + 1):
-        if index < len(items) and items[index][1] != IDLE:
-            pending.append(index)
-            continue
-        while pending:
-            i = min(pending, key=rank)
-            pending.remove(i)
-            order.append(i)
-            maps = entries.get(i, {})
-            worlds = sorted(maps, key=lambda w: w != cursor.world)
-            if worlds:
-                cursor = maps[worlds[-1]][2]
-        if index < len(items):
-            order.append(index)
-    return [items[i] for i in order]
-
-
 def card_summary(config):
     count = len(set(config.get("rainbow_families", [])))
     extra = f" · {count} 个种族幻彩抓闪光" if count else ""
@@ -206,6 +166,7 @@ def unpack_task(host, doc, names):
             or type(task.get("rounds", 0)) is not int or not 0 <= task.get("rounds", 0) <= 999999
             or type(task.get("mixed", False)) is not bool
             or type(task.get("single", False)) is not bool
+            or not catch_rules.valid_ids(task.get("capture_rules", []))
             or type(task.get("radius", 30)) is not int or not 1 <= task.get("radius", 30) <= MAX_MIXED_RADIUS
             or not isinstance(task["items"], list) or not task["items"]
             or not all(valid_step(item) for item in task["items"])
@@ -514,8 +475,8 @@ class Tasks(QWidget):
         self.data = []
         self.index = -1
         self.items = []
-        self._run_items = None
-        self._order_round = None
+        self._special_followup = None
+        self._special_seen = {}
         self.editing = None
         self.setStyleSheet(STYLES if host.styleSheet() else STYLE + STYLES)
         outer = column(self, gap=0)
@@ -578,6 +539,7 @@ class Tasks(QWidget):
                     or type(t.get("rounds", 0)) is not int or not 0 <= t.get("rounds", 0) <= 999999
                     or type(t.get("mixed", False)) != bool
                     or type(t.get("single", False)) is not bool
+                    or not catch_rules.valid_ids(t.get("capture_rules", []))
                     or type(t.get("radius", 30)) != int or not 1 <= t.get("radius", 30) <= MAX_MIXED_RADIUS
                     or not isinstance(t["items"], list)
                     or not all(valid_step(x) for x in t["items"])
@@ -649,8 +611,10 @@ class Tasks(QWidget):
         self.count = label("", "taskCount")
         tools.addWidget(self.count)
         tools.addStretch()
+        self.rule_button = button(tools, "应用捕捉规则", self.pick_capture_rules, "target", "taskCompact")
+        self.rule_button.setToolTip("勾选的规则只用于本任务的扫荡目标，优先于全局规则。其他奇波仍按全局设置处理。")
         self.mixed = QCheckBox("混合扫荡")
-        self.mixed.setToolTip("每轮按角色位置和路线自动安排扫荡顺序，顺路处理后续目标。挂机位置不变，关闭后按手动顺序执行。")
+        self.mixed.setToolTip("按手动任务顺序优先选择包含当前目标的路线，从传送点起依次处理沿途目标。挂机前后分开规划。")
         self.radius = QSpinBox()
         self.radius.setRange(1, MAX_MIXED_RADIUS)
         self.radius.setKeyboardTracking(False)
@@ -661,7 +625,6 @@ class Tasks(QWidget):
         self.radius.setStyleSheet("QSpinBox {padding: 0 4px;} QSpinBox::up-button,QSpinBox::down-button {width:0; height:0;}")
         self.radius.setAccessibleName("混合扫荡距离（米）")
         self.radius.setToolTip(f"点位到途经路线的水平距离上限（1–{MAX_MIXED_RADIUS} 米）\n飞行时高差只计入耗时，步行时高差不超过 10 米")
-        self.mixed.setToolTip("按地图从上到下逐行扫荡，每行从左到右。连续路线按首站排序。")
         self.radius_unit = QLabel("米")
         self.radius_unit.setBuddy(self.radius)
         self.mixed.toggled.connect(self.dirty)
@@ -946,8 +909,29 @@ class Tasks(QWidget):
             **({"rounds": self.rounds.value()} if self.rounds.value() else {}),
             **({"mixed": True} if self.mixed.isChecked() else {}),
             **({"radius": self.radius.value()} if self.radius.value() != 30 else {}),
+            **({"capture_rules": list(self.capture_ids)} if self.capture_ids else {}),
             "items": self.items,
         }
+
+    def pick_capture_rules(self):
+        try:
+            available = catch_rules.load()
+        except (OSError, ValueError) as exc:
+            self.status.setText(str(exc))
+            return
+        dialog = TaskRulePicker(self, available, self.capture_ids,
+                                stock_source=lambda: self.host.frame.cards if self.host.frame else {})
+        if dialog.exec() == QDialog.Accepted:
+            self.set_capture_rules(dialog.selected())
+            self.dirty()
+        dialog.deleteLater()
+
+    def set_capture_rules(self, ids):
+        self.capture_ids = list(ids)
+        self.rule_button.setText("应用捕捉规则" + (f" · {len(ids)}" if ids else ""))
+
+    def capture_args(self):
+        return {"capture_rules": self.capture_ids.copy()} if self.capture_ids else {}
 
     def can_leave(self):
         if self.draft() == self.original:
@@ -1019,6 +1003,7 @@ class Tasks(QWidget):
         self.list_status.setText("双击任务可编辑，右侧显示所选任务路线。" if i >= 0 else "新建任务或导入任务文件。")
         t = self.data[i] if i >= 0 else {"name": "", "repeat": False, "interval": 60, "items": []}
         self.items = normalize_steps(t["items"])
+        self.set_capture_rules(t.get("capture_rules", []))
         self.name.setText(t["name"])
         self.kind.setCurrentIndex(int(t["repeat"]))
         self.interval.setValue(t["interval"])
@@ -1468,9 +1453,11 @@ class Tasks(QWidget):
         if not self.save():
             return
         try:
+            if self.capture_ids:
+                catch_rules.for_task(catch_rules.load(), self.capture_ids)
             reset_log()
-        except OSError as exc:
-            self.status.setText(f"无法初始化运行日志 · {exc}")
+        except (OSError, ValueError) as exc:
+            self.status.setText(f"任务未启动 · {exc}")
             return
         self.active = True
         self.sidebar.setCurrentWidget(self.panel)
@@ -1490,6 +1477,8 @@ class Tasks(QWidget):
         self.deferred = 0
         self.dispatched = False
         self.task_started = time()
+        self._special_followup = None
+        self._special_seen = {}
         self.due = 0
         self.phase = "sweep"
         self.stopping = False
@@ -1545,9 +1534,6 @@ class Tasks(QWidget):
 
     def finish(self, text):
         self.active = False
-        if self._run_items is not None:
-            self._run_items = None
-            self.render()
         self.phase = "idle"
         self.left.setEnabled(True)
         self.back.setEnabled(True)
@@ -1569,13 +1555,20 @@ class Tasks(QWidget):
         finally:
             self.dispatching = False
 
+    def pause_roster(self):
+        # The pause worker has its own process. It cannot see the sweep's
+        # in-memory list of selected slots when a delayed attack lands.
+        rows = list(scheduled_stops(self.host, self.execution_items))
+        return {**self.capture_args(), **({"combat_targets": rows} if rows else {})}
+
     def idle_worker(self, phase):
         self.phase = phase
         self.status.setText("正在确认游戏暂停…" if phase == "idle_pause" else "挂机 · 正在处理家园…")
         self.launching = True
         try:
             self.worker = start(None, scheduled=True, task_started=self.task_started,
-                                idle_pause=phase=="idle_pause", idle_home=phase=="idle_home")
+                                idle_pause=phase=="idle_pause", idle_home=phase=="idle_home",
+                                **self.pause_roster())
             self.worker_started.emit()
             if self.stopping:
                 CANCEL.touch()
@@ -1614,7 +1607,8 @@ class Tasks(QWidget):
         self.launching = True
         try:
             if pause:
-                self.worker = start(None, pause_only=True, scheduled=True, task_started=self.task_started)
+                self.worker = start(None, pause_only=True, scheduled=True, task_started=self.task_started,
+                                    **self.pause_roster())
             else:
                 self.worker = start(None, resume_only=True, task_started=self.task_started)
             self.worker_started.emit()
@@ -1637,36 +1631,76 @@ class Tasks(QWidget):
 
     @property
     def execution_items(self):
-        return self._run_items if self._run_items is not None else self.items
+        return self.items
 
-    def prepare_order(self):
-        """Freeze one execution order per round, never rewrite the saved rows."""
-        if not self.mixed.isChecked() or (self._run_items is not None and self._order_round == self.round):
-            return
-        from route_overview import schedule
+    def special_scope(self):
+        items = self.execution_items
+        start = max((i + 1 for i in range(self.pos) if items[i][1] == IDLE), default=0)
+        end = next((i for i in range(self.pos, len(items)) if items[i][1] == IDLE), len(items))
+        return next((i for i in range(start, end) if items[i][1] == SPECIAL), None)
 
-        frame = self.host.frame
-        routes = {}
-        if frame and frame.world in WORLDS and sum(item[1] != IDLE for item in self.items) > 1:
-            for world in self.host.pools:
-                indexed = {}
-                schedule(self.host, self.items, world, mixed=True, indexed=indexed)
-                routes[world] = {i: legs for i, legs in indexed.items() if not self.done_today(self.items[i])}
-        self._run_items = mixed_order(self.items, routes, frame) if routes else self.items.copy()
-        self._order_round = self.round
-        self.render(0)
-        if hasattr(self.host, "overview"):
-            self.host.overview.queue()
-        names = [f"{WORLDS[item[0]]}·{step_name(item)}" if item[0] in WORLDS else step_name(item)
-                 for item in self._run_items]
-        message = f"第 {self.round} 轮 · 混合扫荡自动排序 · " + " → ".join(names)
+    def special_markers(self):
+        views = getattr(getattr(self.host, "kibo", None), "display", {})
+        radar = SpecialRoutes(self.file.parent / "special-routes.json", [self.task_started, self.round])
+        result = {}
+        for world in WORLDS:
+            hints = radar.hints.get(world, {})
+            view = views.get(world)
+            if view:
+                hints = special_hints(view.markers | hints, view)
+            result[str(world)] = hints
+        return result
+
+    def special_plan(self, config, markers):
+        return {
+            "cards": config, "markers": markers,
+            "routes": {str(w): capture_routes(self.host, w, self.execution_items, mixed=self.mixed.isChecked())
+                       for w in WORLDS},
+        }
+
+    def check_new_specials(self, empty):
+        """If the capture row already ran, finish newly discovered routes before advancing."""
+        index = self.special_scope()
+        if index is None or index > self.pos:
+            return False
+        markers = self.special_markers()
+        previous = self._special_seen
+        self._special_seen = markers
+        if index == self.pos:
+            return False
+        pending = {}
+        for world, rows in markers.items():
+            seen = previous.get(world, {})
+            new = {obj: data for obj, data in rows.items()
+                   if obj not in seen or (data and data != seen[obj])}
+            if new:
+                pending[world] = new
+        if not pending:
+            return False
+        config = self.execution_items[index][3]
+        plan = self.special_plan(config, pending)
+        plan["only_new"] = True
+        count = sum(map(len, pending.values()))
+        message = f"特殊奇波捕捉 · 追加复核本轮新发现的 {count} 处点位"
         self.record_event(message)
         self.run_message.emit("进度", message)
+        self.launching = True
+        try:
+            self.worker = start(None, scheduled=True, task_started=self.task_started, special_task=plan)
+            self._special_followup = empty
+            self.worker_started.emit()
+            if self.stopping:
+                CANCEL.touch()
+        finally:
+            self.launching = False
+        return True
 
     def round_paths(self):
-        """Freeze the scheduler's station pairs before dispatching its first worker."""
+        """Reuse generated paths until a discovery changes the itinerary."""
         from route_overview import schedule
         revision = self.task_started, self.round
+        if self.special_scope() is not None:
+            revision += (self.special_markers(),)
         if getattr(self, "_planned_round", None) != revision:
             mixed = self.mixed.isChecked()
             radius = self.radius.value() if mixed else None
@@ -1683,7 +1717,7 @@ class Tasks(QWidget):
         return self._round_paths
 
     def mixed_plan(self, current=()):
-        """Only later items in this round may interrupt the current task."""
+        """Special sightings stay eligible throughout the block between idle steps."""
         items = self.execution_items
         end = next((i for i in range(self.pos + 1, len(items)) if items[i][1] == IDLE), len(items))
         plan = {
@@ -1694,36 +1728,43 @@ class Tasks(QWidget):
             "avoid": self.host.boss_settings.avoid,
             "stops": [],
         }
+        special = self.special_scope()
+        if special is not None and special != self.pos:
+            plan["special"] = self.special_plan(items[special][3], self.special_markers())
+            if special < self.pos:
+                plan["special"]["seen"] = self._special_seen
         if items[self.pos][1] in (CHESTS, EGGS) and self.pos + 1 < end:
             from route_overview import schedule
 
             # Keep the exact, ordered departures from the map. Only identities
             # cross the process boundary. The worker must find each live object.
             plan["pickup_runs"] = {}
+            kind = "野生宝箱" if items[self.pos][1] == CHESTS else "奇波蛋扫荡"
             for w, nodes in self.host.pools.items():
                 groups, _ = schedule(self.host, items[self.pos:end], w, mixed=True)
-                runs = []
-                for link in task_paths.layout(groups, plan["radius"], single=True, nodes=nodes):
-                    if link.node:
-                        runs.append([link.node.id, []])
-                    if runs:
-                        runs[-1][1].append(task_paths.tag(link.stop))
-                plan["pickup_runs"][str(w)] = runs
+                links = task_paths.layout(groups, plan["radius"], single=True, nodes=nodes)
+                plan["pickup_runs"][str(w)] = [
+                    [run[0].node.id, [task_paths.tag(link.stop) for link in run]]
+                    for run in departure_runs(links) if run[0].node and any(l.stop.kind == kind for l in run)
+                ]
         if current:
             from route_overview import schedule
 
             plan["approaches"] = {}
-            for w in WORLDS:
-                if current and w != items[self.pos][0]:
-                    continue
-                start = max((i + 1 for i in range(self.pos) if items[i][1] == IDLE), default=0)
-                groups, _ = schedule(self.host, items[start:end], w, mixed=True)
-                links = list(task_paths.layout(groups, plan["radius"], single=True, nodes=self.host.pools[w]))
-                plan["visit_order"] = [
-                    links[i].stop.ident for i in task_paths.visit_order(links, None)
-                    if links[i].stop.kind == "奇波扫荡" and links[i].stop.ident in current
-                ]
-                plan["chains"] = task_paths.worker_chains(links, set(current), {}, None)
+            w = items[self.pos][0]
+            start = max((i + 1 for i in range(self.pos) if items[i][1] == IDLE), default=0)
+            groups, _ = schedule(self.host, items[start:end], w, mixed=True)
+            links = task_paths.layout(groups, plan["radius"], single=True, nodes=self.host.pools[w])
+            current = set(current)
+
+            def owned(link):
+                return link.stop.kind == "奇波扫荡" and link.stop.ident in current
+
+            # Select entire departures. Filtering individual links would lose
+            # stops between the pad and the first station owned by this row.
+            selected = [link for run in departure_runs(links) if any(map(owned, run)) for link in run]
+            plan["visit_order"] = [link.stop.ident for link in selected if owned(link)]
+            plan["chains"] = task_paths.worker_chains(selected, current, {})
         for item in items[self.pos + 1:end]:
             world, mode, pet, config = item
             if self.done_today(item):
@@ -1731,10 +1772,7 @@ class Tasks(QWidget):
             if mode == BOSS:
                 plan["boss_types"] = list(boss_sweep.validate(config))
             elif mode == SPECIAL:
-                plan["special"] = {
-                    "cards": config,
-                    "routes": {str(w): capture_routes(self.host, w, items, mixed=True) for w in WORLDS},
-                }
+                continue
             elif mode == EGGS:
                 plan["egg_types"] = list(eggs.validate(config))
             elif mode == CHESTS:
@@ -1817,6 +1855,7 @@ class Tasks(QWidget):
             self.worker = None
             background.reset_shortcut()
             if not self.stopping and self.phase == "sweep" and code == DEFERRED_SWEEP:
+                self._special_followup = None
                 message = f"第 {self.round} 轮第 {self.pos + 1} 项未完成 · {last_message()}"
                 self.record_event(message)
                 self.run_message.emit("跳过", message)
@@ -1854,6 +1893,15 @@ class Tasks(QWidget):
                 self.due = monotonic() + 8
                 return
             else:
+                if self._special_followup is not None:
+                    empty, self._special_followup = self._special_followup, None
+                else:
+                    try:
+                        if self.check_new_specials(empty):
+                            return
+                    except (OSError, ValueError, TypeError, KeyError, RuntimeError, pywintypes.error) as exc:
+                        self.finish(f"特殊奇波追加复核未启动 · {exc}")
+                        return
                 self.next_item(empty=empty)
                 if not self.active or self.worker is not None:
                     return
@@ -1916,7 +1964,6 @@ class Tasks(QWidget):
         # A single tick can discard consecutive empty tasks. End at the
         # current round boundary even if every task was empty.
         try:
-            self.prepare_order()
             items = self.execution_items
             while True:
                 item = items[self.pos]
@@ -1971,12 +2018,7 @@ class Tasks(QWidget):
             if world != self.host.world:
                 self.host.choose_world(world)
             if mode == SPECIAL:
-                args = {"special_task": {
-                    "cards": config,
-                    "markers": {str(w): view.markers for w, view in
-                                getattr(getattr(self.host, "kibo", None), "display", {}).items() if view},
-                    "routes": {str(w): capture_routes(self.host, w, items, mixed=self.mixed.isChecked()) for w in WORLDS},
-                }}
+                args = {"special_task": self.special_plan(config, self.special_markers())}
             elif mode == SCAN:
                 args = {"scan_maps": True, "daily_scan": config == "daily"}
             elif mode == BOSS:
@@ -1987,6 +2029,8 @@ class Tasks(QWidget):
                 args = {"chest_route": "scheduled", "avoid_boss": self.host.boss_settings.avoid}
             if hasattr(self.host, "kibo") and hasattr(self.host, "catalog"):
                 args["itinerary"] = self.round_paths()
+                if self.special_scope() is not None:
+                    args["itinerary"] = dict(args["itinerary"], special_round=[self.task_started, self.round])
             if self.mixed.isChecked():
                 args["mixed"] = self.mixed_plan(args.get("sweep", ()))
                 if mode in TITLES and args["mixed"]["stops"]:
@@ -2000,6 +2044,8 @@ class Tasks(QWidget):
                 message = f"第 {self.round} 轮 · {self.pos + 1}/{len(self.items)} · {step_name(item)}"
                 self.record_event(message)
                 self.run_message.emit("进度", message)
+                if mode != SPECIAL or self.mixed.isChecked():
+                    args.update(self.capture_args())
                 self.worker = start(first, scheduled=True, task_started=self.task_started, **args)
                 self.worker_started.emit()
                 self.dispatched = True

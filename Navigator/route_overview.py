@@ -42,6 +42,7 @@ class Leg:
     transit_to: tuple | None = None
     automatic: bool = False
     source: object = None
+    block: int = 0
 
 
 def ordinary(host, item, plan, world, *, mixed=False):
@@ -126,13 +127,21 @@ def chest_legs(host, world, *, mixed=False, boards=None):
 
 
 def special_legs(host, items, world, *, mixed=False):
-    frame = host.kibo.by_world.get(world) or host.kibo.display.get(world)
+    view = getattr(host.kibo, "display", {}).get(world)
+    frame = host.kibo.by_world.get(world) or view
     if not frame:
         raise ValueError("等待特殊奇波数据")
+    # A one-frame marker can vanish from the live slice after the next warp.
+    # Keep it for routing only, without replacing live masks or coordinates.
+    hints = view.markers if view else {}
+    queue = getattr(host, "tasks", None)
+    if queue and queue.active and hasattr(queue, "task_started"):
+        hints = queue.special_markers()[str(world)]
+    hints = tracker.special_hints(hints, frame)
     plans = tasks.capture_routes(host, world, items, mixed=mixed)
     nodes = host.pools[world]
     result = []
-    for plan, index, station in tracker.special_stations(world, plans, host.catalog, frame, set()):
+    for plan, index, station in tracker.special_stations(world, plans, host.catalog, frame, set(), hints):
         first, _ = tracker.capture_leg(plan, index)
         route = sweep.resolve(plan["drawing"], [target(i, host.catalog) for i in plan["sweep"]])
         spots = [s for s in route if isinstance(s, Spot)]
@@ -166,10 +175,14 @@ def special_legs(host, items, world, *, mixed=False):
     return result
 
 
-def schedule(host, items, world, *, mixed=False, boards=None, indexed=None):
+def schedule(host, items, world, *, mixed=False, boards=None):
     groups, notes = [], []
-    for index, item in enumerate(items):
+    block = 0
+    for item in items:
         w, mode, _, config = item
+        if mode == tasks.IDLE:
+            block += 1
+            continue
         try:
             if mode == tasks.BOSS:
                 legs = boss_legs(host, world, config)
@@ -200,9 +213,10 @@ def schedule(host, items, world, *, mixed=False, boards=None, indexed=None):
             else:
                 continue
             if legs:
+                if block and mixed:
+                    for leg in legs:
+                        leg.block = block
                 groups.append(legs)
-                if indexed is not None:
-                    indexed[index] = legs
         except (ValueError, KeyError, OSError, IndexError, TypeError, RuntimeError) as exc:
             notes.append(str(exc))
     return groups, notes
@@ -297,6 +311,8 @@ class Overview(QFrame):
         self.preview_check = QCheckBox("游戏内显示路径")
         bar.addWidget(self.preview_check)
         bar.addStretch()
+        self.chart = Chart(host.waypoint)
+        bar.addWidget(self.chart.cache_button())
         self.expand = QPushButton("放大")
         bar.addWidget(self.expand)
         self.mixing = QFrame()
@@ -305,7 +321,6 @@ class Overview(QFrame):
         self.mix_tools.addStretch()
         layout.addWidget(self.mixing)
         self.mixing.hide()
-        self.chart = Chart(host.waypoint)
         host.waypoint.cleared.connect(self.clear_selection)
         self.chart.labels = {}
         self.chart.picked.connect(self.select)
@@ -508,6 +523,22 @@ class Overview(QFrame):
             self.delay.start()
 
     def observe(self, frame):
+        queue = getattr(self.host, "tasks", None)
+        if (queue and frame and frame.world in WORLDS and frame.groups_ready
+                and any(item[1] == tasks.SPECIAL for item in queue.items)):
+            view = self.host.kibo.display.get(frame.world)
+            markers = view.markers if view else frame.markers
+            version = None
+            if queue.active:
+                try:
+                    version = queue.file.with_name("special-routes.json").stat().st_mtime_ns
+                except OSError:
+                    pass
+            key = (frame.world, version, markers.copy(),
+                   {obj: (view.groups.get(obj), view.born.get(obj)) for obj in markers} if view else {})
+            if key != getattr(self, "rare_key", None):
+                self.rare_key = key
+                self.queue()
         if self.page not in (2, LOG_PAGE) or (self.isHidden() and not self.preview_check.isChecked()):
             return
         self.chart.hero = frame if frame and frame.world == self.chart.world else None
@@ -566,11 +597,6 @@ class Overview(QFrame):
                     self.queue()
             except OSError:
                 pass
-        if frame and (frame.world == self.chart.world or self.preview_check.isChecked()) and any(item[1] == tasks.SPECIAL for item in items):
-            key = (frame.world, frame.markers.copy(), frame.rarities.copy())
-            if key != getattr(self, "rare_key", None):
-                self.rare_key = key
-                self.queue()
 
     def refresh(self):
         if self.isHidden() or self.page not in (2, LOG_PAGE):

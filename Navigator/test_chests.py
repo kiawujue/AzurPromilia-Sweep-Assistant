@@ -1041,14 +1041,45 @@ class ChestTests(TestCase):
         self.mover.retry_pickup.assert_not_called()
         self.mover.d.key.assert_called_once_with(ord('F'))
 
+    def test_daily_chest_on_foot_with_live_prompt_does_not_remount(self):
+        foot = replace(self.frame, foot_sweep=True)
+        self.feed.sample.side_effect = [self.sample, replace(self.sample, ms=1200, complete={5})]
+        self.assertTrue(self.collector.collect(self.mover, foot, self.box, ()))
+        self.mover.d.key.assert_called_once_with(ord("F"))
+        self.mover.board.assert_not_called()
+
+    def test_daily_chest_after_two_unconfirmed_presses_lands_and_reselects(self):
+        frame = replace(self.riding, mount_feet=(0,102.6,-.5), foot_sweep=True,
+                        grounded=False, mount_speed=0, motion_ms=1000)
+        stopped = replace(frame, motion_ms=2900)
+        foot = replace(self.frame, foot_sweep=True, motion_ms=3100)
+        self.mover.next.side_effect = [replace(frame, motion_ms=1900), replace(frame, motion_ms=2600), foot, foot]
+        self.mover.d.wait.return_value = stopped
+        self.mover.fixed_pickup = True
+        self.mover.pickup_perch.return_value = (stopped, chests.XYZ(*frame.mount_feet))
+        self.mover.dismount.return_value = foot
+        self.feed.sample.side_effect = [
+            replace(self.sample, ms=t) for t in (1000, 1900, 2600, 2900, 2900, 2900, 3200)
+        ] + [replace(self.sample, ms=3400, complete={5})]
+        pressed = []
+        self.mover.d.key.side_effect = lambda key: pressed.append((key,self.feed.sample.call_count))
+        pickup = chests.PickupInput(self.box, 7)
+        self.assertTrue(self.collector.collect(self.mover, frame, self.box, (), pickup))
+        self.assertEqual(pressed, [(ord("F"),1), (ord("F"),2), (ord("F"),7)])
+        self.assertIsNone(pickup.mimic)
+        self.mover.dismount.assert_called_once()
+        self.mover.board.assert_not_called()
+
     def test_no_transfer_from_unconfirmed_nearby_chest(self):
         f = replace(self.riding,mount_feet=(0,100.33,-2),foot_sweep=True,mount_speed=0)
         self.mover.fixed_pickup = True
         self.mover.retry_pickup.return_value = (f,False)
         self.feed.sample.side_effect = [replace(self.sample,ms=t,ready=0)
                                         for t in range(1000,3000,110)]
-        with self.assertRaisesRegex(RuntimeError,"停在原地"):
+        with (patch.object(chests.PickupInput, "land", side_effect=chests.RetrySegment("落脚位置不可用")) as land,
+              self.assertRaisesRegex(RuntimeError,"停在原地")):
             self.collector.collect(self.mover,f,self.box,())
+        land.assert_called_once()
         self.mover.d.transfer.assert_not_called()
         self.assertFalse(self.daily.read())
 

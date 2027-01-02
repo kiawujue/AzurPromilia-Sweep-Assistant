@@ -71,6 +71,7 @@ def start(
     family=False,
     shared=None,
     combat_targets=None,
+    capture_rules=None,
     itinerary=None,
     mixed=None,
     system=False,
@@ -181,7 +182,13 @@ def start(
     mix_file = None
     combat_file = None
     plan_file = None
+    rules_file = None
     try:
+        if scheduled and capture_rules:
+            token = uuid4().hex
+            rules_file = DATA / f"rules-{token}.json"
+            rules_file.write_text(json.dumps(capture_rules), "utf8")
+            args.extend(["--capture-rules", token])
         if itinerary:
             token = uuid4().hex
             plan_file = DATA / f"itinerary-{token}.json"
@@ -212,6 +219,8 @@ def start(
         )
         return result["hProcess"]
     except Exception:
+        if rules_file:
+            rules_file.unlink(missing_ok=True)
         if plan_file:
             plan_file.unlink(missing_ok=True)
         if combat_file:

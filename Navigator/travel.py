@@ -2374,10 +2374,10 @@ class Travel:
             return raw
         self.replay_speed(raw,set(),0.,time.monotonic())
         if self.keep_for_capture or getattr(self.d, "capture_only", False) is True:
-            # The full live group, including filtered siblings, is checked
+            # The live sweep roster, including other approach groups, is checked
             # by prepare_station_capture after the approach. A radius match
             # must never spend T before that decision.
-            self.log("已到达奇波点位上方 · 保留骑乘，等待核对全站捕捉目标")
+            self.log("已到达奇波点位上方 · 保持骑乘，核对本站扫荡目标")
             return raw
         self.used_forward = False
         if not self.route_test and self.transit:
@@ -2771,6 +2771,7 @@ class Travel:
 
     def settle_capture(self, f, goal):
         """A single frame inside the arrival radius can be a fly-through."""
+        from fixed_sweep import inside_kibo
         for attempt in range(3):
             self.keys()
             start = time.monotonic()
@@ -2782,7 +2783,7 @@ class Travel:
                 if math.hypot(f.x - anchor.x, f.z - anchor.z) > 0.45:
                     anchor, since = f, now
                 if now - since >= 0.2:
-                    if goal.dist(f) <= 5:
+                    if inside_kibo(f, goal):
                         return f
                     break
                 if now - start >= 1.5:
@@ -3753,6 +3754,8 @@ class Travel:
                     raise RetrySegment("复查通道时战斗或水面状态变化")
                 answer = probe.check(raw)
                 if answer is not None:
+                    if kind == "BESIDE" and not answer and getattr(probe, "landing_rejections", ""):
+                        self.log(f"宝箱怪 · 周边落点检查 · {probe.landing_rejections}")
                     return raw, answer
                 elapsed = time.monotonic() - started
                 if elapsed >= .65 and not waiting:

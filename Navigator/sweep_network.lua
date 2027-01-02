@@ -2,6 +2,8 @@
 -- Nearby anchors also get a World query, regardless of the current mount.
 local function nativeNetwork(world,coords,zoned)
     local V=U.Vector3
+    local params,modes=coords:match('^(.-) | ([AWB]+)$')
+    coords=params or coords
     local args={}
     for word in coords:gmatch('%S+') do
         local x=tonumber(word)
@@ -34,7 +36,7 @@ local function nativeNetwork(world,coords,zoned)
             end
         end
     end
-    assert(#pairs>0)
+    assert(#pairs>0 and (not modes or #modes==#pairs))
     local function encode(p)
         if not p or #p<2 then return '-' end
         local out={}
@@ -53,8 +55,10 @@ local function nativeNetwork(world,coords,zoned)
         local function solve(i)
             local a,b=pairs[i][1],pairs[i][2]
             local air,walk,best
+            local mode=modes and modes:sub(i,i)
             local base=V(0,3.2,0)
             for _,height in ipairs({3.2,5.5,10,18}) do
+                if mode=='W' then break end
                 local up=V(0,height,0)
                 local path=editAir(a+up,b+up,pairs[i].via)
                 if path and #path>=2 then
@@ -63,7 +67,7 @@ local function nativeNetwork(world,coords,zoned)
                     if not detour then break end
                 end
             end
-            if (b-a).magnitude<=args[1] then
+            if mode~='A' and (b-a).magnitude<=args[1] then
                 local path=graph(a,b,true,true)
                 -- Warp markers can float above their true floor. Preserve the
                 -- game's ground vertex, never attach a straight fake connector.

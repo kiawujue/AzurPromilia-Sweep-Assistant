@@ -30,6 +30,16 @@ def default_plan_book():
     )
 
 
+# These combat replays were recorded against the original seven-step rotation.
+# Pin their timings independently of the preset shipped with fresh installs.
+CLASSIC = rot.Plan((
+    rot.Step(rot.METSA, "q"), rot.Step(rot.METSA, "heavy", delay=.65),
+    rot.Step(rot.METSA, "e", delay=.65), rot.Step(rot.MAPLE, "q"),
+    rot.Step(rot.MAPLE, "e", delay=.65), rot.Step(rot.XIAOYU, "q", delay=.65),
+    rot.Step(rot.XIAOYU, "e", delay=.65),
+), (rot.Step(rot.XIAOYU, "heavy", delay=.35),), rot.End("cooldown", rot.METSA))
+
+
 def state(order=(rot.XIAOYU, rot.METSA, rot.MAPLE)):
     entries = [
         model.Hero(i, k, 100 + i, 9000, 1, 1, 1, 1, -1, 0, 0, 1, 1) for i, k in enumerate(order, 1)
@@ -122,6 +132,7 @@ class CombatTests(TestCase):
         )
 
     def setUp(self):
+        self.enterContext(patch.object(rot, "DEFAULT", CLASSIC))
         self.enterContext(patch("tracker.catch_rules.load", return_value=[]))
         self.sim = Sim(self.nearby())
         self.driver = Mock(spot=self.spot)

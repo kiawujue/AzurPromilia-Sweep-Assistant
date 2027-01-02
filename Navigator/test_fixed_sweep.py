@@ -124,6 +124,18 @@ class FixedSweepTests(TestCase):
         self.driver.transfer.assert_called_once_with(goal, self.f, 23)
         self.assertFalse(airpath.SWEEP.exists())
 
+    def test_blocked_walk_back_renews_deadline_before_transfer(self):
+        from travel import SectionBlocked
+        goal = self.launch_case(29.3)
+        self.driver.deadline = 106  # Only six seconds left to open the map and load.
+        self.mover.walk_back_to_launch = Mock(side_effect=SectionBlocked("回靠步行路线不完整或受阻"))
+        deadlines = []
+        self.driver.transfer.side_effect = lambda *_: deadlines.append(self.driver.deadline)
+        with patch("fixed_sweep.time.monotonic", return_value=100):
+            self.mover.go(self.f, goal)
+        self.mover.walk_back_to_launch.assert_called_once()
+        self.assertEqual(deadlines, [280])
+
     def test_failed_double_jump_returns_to_transfer_not_mount_at_wall(self):
         from travel import RetrySegment
         goal = self.launch_case(13)
@@ -199,8 +211,8 @@ class FixedSweepTests(TestCase):
             self.mover.go(self.f, XYZ(35,0,0))
         watch.assert_called_once()
 
-    def test_fixed_world_until_six_meters(self):
-        self.stream((1, "WAIT"), (2, "MOVE 1 -3 W 0 - 0"), (29, "DONE"))
+    def test_fixed_world_until_seven_meters(self):
+        self.stream((1, "WAIT"), (2, "MOVE 1 -3 W 0 - 0"), (28, "DONE"))
         self.mover.go(self.f, XYZ(35, 0, 0))
         self.assertEqual({mode for _, mode in self.requests}, {"FIXEDW"})
         self.assertEqual(len(set(self.requests)), 1)
@@ -300,7 +312,8 @@ class FixedSweepTests(TestCase):
 
     def test_live_engagement_uses_foot_cylinder(self):
         from fixed_sweep import inside_kibo
-        for x,y,expected in ((6,10,True),(6.01,5,False),(0,10.01,False),(0,-.01,False),(0,0,True)):
+        for x,y,expected in ((7,10,True),(7.01,5,False),(0,10.01,False),(7,-2,True),
+                             (0,-2.01,False),(7.01,-2,False),(0,0,True)):
             f = replace(self.f, mount=6, mount_feet=(x,y,SPOT.z))
             self.assertEqual(inside_kibo(f, SPOT), expected)
         f = replace(self.f, mount=6, mount_feet=(6,10,SPOT.z))
@@ -377,7 +390,109 @@ class FixedSweepTests(TestCase):
         f.groups[child.object_id] = (child.group_id, "0" * child.capacity, "L")
         self.assertFalse(mixed.pending_chain([host], f))
 
-    def test_live_mask_at_six_meters_preempts_flight_and_capture(self):
+    def test_capture_keeps_mount_instead_of_short_walk_or_radius_dismount(self):
+        self.mover.keep_for_capture = True
+        f = replace(self.f, mount=6)
+        self.stream((14, "DONE"))
+        self.assertTrue(self.mover.go(f, XYZ(20, 0, 0)).mounted)
+        self.mover.walk_state, self.mover.station_state = self.mover.station_state, None
+        self.stream((17, "DONE"))
+        self.assertTrue(self.mover.go(f, XYZ(20, 0, 0)).mounted)
+        self.assertEqual([m for _, m in self.requests], ["FIXEDA", "FIXEDA"])
+        self.assertNotIn("T", self.events)
+
+    def test_capture_does_not_override_empty_station(self):
+        self.mover.keep_for_capture = True
+        self.mover.station_state = lambda f: False
+        self.assertTrue(self.mover.go(replace(self.f, mount=6), XYZ(6, 0, 0)).mounted)
+        self.assertTrue(self.mover.flown_past)
+        self.assertNotIn("T", self.events)
+
+    def test_failed_connector_does_not_rebuild_or_discard_preview(self):
+        import path_cache
+        from travel import SectionBlocked
+        self.mover.cache_route = self.mover.keep_for_capture = True
+        origin = self.mover.cache_origin = replace(SPOT, kind="固定", x=3, y=0, z=0)
+        goal = replace(origin, x=20)
+        name = path_cache.preview_name((100, True, (), None, "3.000 0.000 0.000 20.000 0.000 0.000"))
+        path_cache.store(100, 0, [(name, "air", "3 3.2 0 20 3.2 0")])
+        f = replace(self.f, mount=6)
+        self.stream((0, "ERR join"))
+        with self.assertRaisesRegex(SectionBlocked, "接入"):
+            self.mover.go(f, goal)
+        self.assertEqual(len(self.requests), 1)
+        req = Request(f, goal, 7, (), cache=True, anchor=origin)
+        self.assertIn(" | J 3.000 3.200", airpath.SWEEP.read_text())
+        req.close()
+        self.stream((0, "MOVE 0 0 Space 0 - 0 JOIN"), (4, "MOVE 0 0 W 0 - 0 JOIN"), (13, "DONE"))
+        self.assertTrue(self.mover.go(f, goal).mounted)
+        self.assertEqual(len(set(self.requests[1:])), 1)
+        self.assertIn((vk.VK_SPACE,), self.events)
+        self.assertEqual(sum("主动接线" in call.args[0] for call in self.mover.log.call_args_list), 1)
+        self.assertNotIn("T", self.events)
+
+    def test_cache_completed_air_and_walk_then_replan_a_rejected_route_once(self):
+        self.mover.cache_route = True
+        self.mover.keep_for_capture = True
+        for mount, end in ((6, 3.2), (0, 0)):
+            goal = replace(SPOT, kind="固定", x=20, y=0, z=0)
+            f = replace(self.f, mount=mount)
+            sample = f"0 0 0 9 {end} 0 20 {end} 0"
+            self.stream((1, "MOVE 0 0 W 0 - 0 | "+sample), (15, "DONE"))
+            self.mover.go(f, goal)
+            req = Request(f, goal, 7, (), cache=True)
+            self.assertIn(" | 0.000 0.000 0.000 9.000", airpath.SWEEP.read_text())
+            req.close()
+            self.stream((0, "ERR cache"), (1, "MOVE 0 0 W 0 - 0 | "+sample.replace("9 ", "8 ")), (15, "DONE"))
+            self.mover.go(f, goal)
+            req = Request(f, goal, 7, (), cache=True)
+            self.assertIn("8.000", req.leg.hit)
+            req.close()
+        self.assertNotIn("T", self.events)
+
+    def test_scheduler_reuses_mixed_flight_and_excludes_dynamic_endpoints(self):
+        from itertools import product
+        from task_paths import Link
+        mix = self.driver.mixed = object.__new__(tracker.MixedSweep)
+        mix.config, mix.by_line = {}, {}
+        mix.insert = Mock(return_value=self.f)
+        mix.empty_before_departure = Mock(return_value=False)
+        self.enterContext(patch.object(tracker, "zones_for", return_value=()))
+        self.enterContext(patch.object(tracker, "capture_settings", return_value=[]))
+        self.enterContext(patch.object(tracker, "station_status", return_value=lambda f: True))
+        self.enterContext(patch.object(tracker, "log"))
+        self.driver.capture_only = False
+        start = replace(self.f, mount=6)
+        self.driver.wait.return_value = start
+        self.enterContext(patch.object(FixedTravel, "dismount", return_value=self.f))
+        fixed = ("固定", "精英BOSS")
+        for src, dest in product((*fixed, "日常BOSS"), repeat=2):
+            a = replace(SPOT, kind=src, x=0, y=0, z=0)
+            b = replace(SPOT, kind=dest, x=60, y=0, z=0)
+            stop = tracker.Stop("奇波扫荡" if dest == "固定" else "BOSS 扫荡", b, 2, None, False)
+            link = Link("mixed", stop, [a,b], None, True)
+            seen = []
+            def next_frame(mover, f):
+                text = airpath.SWEEP.read_text()
+                token = text.split()[0]
+                if f.seq == 1:
+                    seen.append(text.partition(" | ")[2])
+                    reply = " MOVE 0 0 - 0 - 0"
+                    if seen[-1] == "-":
+                        reply += " | 0 0 0 60 3.2 0"
+                    return replace(f, seq=2, x=1, airpath=token+reply)
+                return replace(f, seq=3, x=55, airpath=token+" DONE")
+            with patch.object(FixedTravel, "next", next_frame):
+                for _ in range(2):
+                    mix.previous_point, mix.previous_dynamic = a, src == "日常BOSS"
+                    mix.attempted = set()
+                    mix.fly_links(self.mover, start, [link], None, False)
+            if src in fixed and dest in fixed:
+                self.assertIn("60.000", seen[-1], (src,dest))
+            else:
+                self.assertEqual(seen, ["", ""], (src,dest))
+
+    def test_live_mask_at_six_meters_without_capture_still_dismounts(self):
         f = replace(self.f, world=SPOT.world, mount=6,
                     groups={SPOT.object_id: (SPOT.group_id, "1" * SPOT.capacity, "L")})
         self.mover.station_state = tracker.station_status(SPOT)
@@ -417,9 +532,9 @@ class FixedSweepTests(TestCase):
         from eggs import Egg
         f = replace(self.f,mount=6)
         goal = XYZ(25,17,-3)
-        station = Request(f,goal,6,(),mixed=True)
+        station = Request(f,goal,7,(),mixed=True)
         self.assertIn("G fixed\nQ mixed\n",station.overlay)
-        self.assertIn("Z C 25.000 17.000 -3.000 6 10",station.overlay)
+        self.assertIn("Z C 25.000 17.000 -3.000 7 10",station.overlay)
         station.close()
         for box in (Egg(100,7,"EggPlain",25,17,-3), Chest(100,7,"ChestEnemies",25,17,-3),
                     Chest(100,7,"ChestSilver",25,17,-3)):

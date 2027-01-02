@@ -91,6 +91,32 @@ def icon(name, color="#315b88", size=18):
     return QIcon(pix)
 
 
+@lru_cache(maxsize=4)
+def spawn_icon(mode):
+    """A slash separates different schedules. Two arcs mark all-day spawns."""
+    sun = ('<circle cx="12" cy="12" r="5.6" fill="#ffb72f"/>'
+           '<path d="M12 1v3m0 16v3M1 12h3m16 0h3M4.2 4.2l2.1 2.1m11.4 11.4 2.1 2.1'
+           'M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1" stroke="#e88b0a" stroke-width="2" stroke-linecap="round"/>')
+    moon = ('<path fill="#5965cb" d="M13 2A10 10 0 1 0 22 15A9 9 0 0 1 13 2Z"/>'
+            '<path fill="#5596fc" d="M18 1l1.4 4.6L24 7l-4.6 1.4L18 13l-1.4-4.6L12 7l4.6-1.4Z"/>')
+    if mode in (3, "mixed"):
+        orbit = ('<path d="M10 3Q20 1 22 12M14 21Q4 23 2 12" stroke-width="1.8" '
+                 'stroke="#6b92c7" stroke-linecap="round" fill="none"/>' if mode == 3 else
+                 '<path d="M3 21L21 3" stroke="#829cbd" stroke-width="1.6" stroke-linecap="round"/>')
+        art = (orbit + '<g transform="scale(.56)">' + sun + '</g>'
+               '<g transform="translate(10 10) scale(.58)">' + moon + '</g>')
+    else:
+        art = {1: sun, 2: moon}[mode]
+    svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">' + art + '</svg>'
+    pix = QPixmap(44, 44)
+    pix.fill(Qt.transparent)
+    painter = QPainter(pix)
+    QSvgRenderer(svg.encode()).render(painter)
+    painter.end()
+    pix.setDevicePixelRatio(2)
+    return pix
+
+
 ASSETS = Path(__file__).resolve().parent / "assets" / "theme"
 
 

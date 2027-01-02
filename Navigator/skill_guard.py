@@ -4,6 +4,7 @@ import math
 from recovery import clock as time
 from dataclasses import dataclass
 
+import amalthea
 from skill_book import Sample, decode
 from skill_capture import Feed
 
@@ -102,6 +103,7 @@ class Predictor:
         self.used = {}
         self.pending = []
         self.reason = ""
+        self.tide = amalthea.Tide()
 
     def update(self, s):
         old = self.previous
@@ -109,15 +111,29 @@ class Predictor:
         self.pending = []
         if old and (s.world != old.world or s.ms < old.ms):
             self.used.clear()
+            self.tide = amalthea.Tide()
         if old and (s.world != old.world or s.hero != old.hero or not 0 < s.ms - old.ms <= 200):
             old = None
+        prior_boss = self.tide.boss
+        self.tide.update(s)
+        boss = self.tide.boss
+        for eta, kind, event in self.tide.hazards:
+            if -.06 <= eta <= amalthea.DODGE_LEAD:
+                self.pending.append((eta, "dodge", ("mob", boss.entity, kind, event),
+                                     f"阿玛尔蒂亚 · {kind} · 第 {boss.frame} 帧 · 预计 {max(eta, 0):.2f} 秒"))
         enemies = {m.entity: m for m in old.enemies} if old else {}
         shots = {b.entity: b for b in old.shots} if old else {}
         keep = set()
         for m in s.enemies:
             last = enemies.get(m.entity)
+            # The emitter survives a party switch. Do not spend another
+            # dodge on the same wave just because the hero id changed.
+            if m is boss and prior_boss and prior_boss.entity == m.entity:
+                last = prior_boss
             if last and last.skill == m.skill and last.frame <= m.frame:
                 keep.add(("mob", m.entity))
+            if m is boss:
+                continue
             if (
                 m.skill <= 0
                 or not 0 <= m.distance <= attack_range(m)
@@ -137,6 +153,10 @@ class Predictor:
             if key[:2] in keep or (key[0] == "shot" and s.ms - seen <= SHOT_MEMORY_MS)
         }
         for b in s.shots:
+            # Stationary wave/beam emitters only look inbound when the player
+            # runs toward them. Their danger is handled by the radial model.
+            if self.tide.emitter(b):
+                continue
             key = ("shot", b.entity, b.owner, b.skill)
             if key in self.used:
                 self.used[key] = s.ms

@@ -53,10 +53,10 @@ class SpecialCaptureTests(TestCase):
         self.frames.append((delay, mask, replace(s, result=result, active=active)))
 
     def ready(self, *targets, **kwargs):
-        # Two separate reticle readings are required before each throw.
+        # Two separate reticle readings spanning the stationary interval.
         targets = tuple(replace(m, screen_offset=0.003) for m in targets)
         self.push(*targets, **kwargs)
-        self.push(*targets, **kwargs)
+        self.push(*targets, delay=.12, **kwargs)
 
     def popup(self, *remaining, mask="00", stock=STOCK):
         # Use the real result dismissal loop, including its second hint check.
@@ -116,13 +116,13 @@ class SpecialCaptureTests(TestCase):
         self.assertEqual(self.runner.select(self.f, scan(FIRST, ordinary)), (None, None))
         self.assertEqual(self.runner.select(self.f, scan(far)), (None, None))
 
-    def test_special_overrides_rainbow_but_normal_still_uses_its_own_cards(self):
+    def test_rainbow_overrides_global_but_normal_still_uses_its_own_cards(self):
         row = rules.Rule((FIRST.key, SHINY.key), (COMMON, ODD), rainbow=True, enabled=True)
         options = rules.active(rules.Rules([row], any_special=True))
         for targets, expected in [
             ((FIRST,), (FIRST, COMMON)),
             ((FIRST, OTHER), (OTHER, ODD)),
-            ((FIRST, SHINY), (SHINY, ODD)),
+            ((FIRST, SHINY), (SHINY, rules.RAINBOW)),
         ]:
             self.assertEqual(c.choose(SPOT, options, scan(*targets), self.f, set()), expected)
         old = rules.active([row])
@@ -137,6 +137,42 @@ class SpecialCaptureTests(TestCase):
         with self.assertRaisesRegex(RuntimeError, "用完"):
             self.runner.capture_all()
         self.assertEqual(self.throws, [])
+
+    def test_task_rules_merge_by_exact_key_and_leave_global_switches_alone(self):
+        base = rules.Rule((FIRST.key, SHINY.key), (ODD,), enabled=True)
+        normal = rules.Rule((FIRST.key,), (COMMON,))
+        shiny = rules.Rule((SHINY.key,), (), rainbow=True)
+        saved = rules.Rules([base, normal, shiny], any_special=True)
+        task = rules.for_task(saved, [normal.uid, shiny.uid])
+        options = rules.active(task)
+        self.assertEqual(c.choose(SPOT, options, scan(FIRST), self.f, set()), (FIRST, COMMON))
+        self.assertEqual(c.choose(PAIR, options, scan(SHINY), self.f, set()), (SHINY, rules.RAINBOW))
+        # Slot 1 is not part of the single-slot task. Its global special rule survives.
+        self.assertEqual(c.choose(SPOT, options, scan(SHINY), self.f, set()), (SHINY, ODD))
+        self.assertEqual(c.choose(SPOT, options, scan(OTHER), self.f, set()), (OTHER, ODD))
+        self.assertFalse(normal.enabled or shiny.enabled)
+        self.assertEqual(rules.active(saved)[FIRST.key].card_for(0, STOCK), ODD)
+        self.assertIs(rules.active(saved)[SHINY.key], rules.SPECIAL)
+        with self.assertRaisesRegex(ValueError, "重复"):
+            rules.for_task(saved, [base.uid, normal.uid])
+        with patch.object(rules, "load", return_value=saved):
+            station = rules.StationRules(rules.task_cards())
+            self.assertEqual(c.choose(PAIR, station, scan(SHINY), self.f, set()), (SHINY, COMMON))
+
+    def test_legacy_ids_survive_rule_edits_and_removal_never_retargets(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / "rules.json"
+        rules.save([rules.Rule((FIRST.key,)), rules.Rule((SHINY.key,))], path)
+        obj = json.loads(path.read_text("utf8"))
+        for r in obj["rules"]:
+            del r["uid"]
+        path.write_text(json.dumps(obj), "utf8")
+        old = rules.load(path)[1]
+        self.assertEqual(old.uid, rules.load(path)[1].uid)
+        rules.save([replace(old, name="改名")], path)
+        self.assertEqual(rules.for_task(rules.load(path), [old.uid]).local[SHINY.key].name, "改名")
+        rules.save([rules.Rule((SHINY.key,))], path)
+        with self.assertRaisesRegex(ValueError, "已删除"):
+            rules.for_task(rules.load(path), [old.uid])
 
     def test_battle_interrupts_and_protects_a_different_species_across_scan_gaps(self):
         self.runner.feed.read.return_value = replace(scan(FIRST), active=0)

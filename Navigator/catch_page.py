@@ -3,7 +3,7 @@
 from dataclasses import replace
 from functools import lru_cache
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import (
     QColor,
     QIcon,
@@ -88,7 +88,7 @@ QPushButton:checked {background:#dfedff;color:#174fa9}
 QPushButton#primary {background:#2462ce;color:white}
 QPushButton#primary:hover,QPushButton#primary:focus {background:#184faa}
 QPushButton:disabled,QPushButton#primary:disabled {background:#eef3f8;color:#8398b0}
-QPushButton#capturePick {background:#f5f9ff;border:1px solid #e3edf8;padding:0}
+QPushButton#capturePick, QFrame#capturePreview {background:#f5f9ff;border:1px solid #e3edf8;border-radius:8px;padding:0}
 QPushButton#capturePick:hover,QPushButton#capturePick:focus {background:#eaf3ff;border-color:#98bdf2}
 QPushButton#capturePick:pressed {background:#dfedff}
 QPushButton#captureRemove {color:#b04c38;background:transparent;padding:7px}
@@ -447,7 +447,7 @@ class Cards(QDialog):
             c.toggled.connect(self.update_count)
         box.addWidget(
             label(
-                "全局捕捉已开启，此处选卡仅用于普通奇波。"
+                "全局捕捉已开启。单项常规卡用于普通奇波，任务选中的规则按此处选卡。"
                 if parent.any_special
                 else "勾选「幻彩抓闪光」后，纯闪光只用幻彩卡，缺卡按 Esc 暂停。"
             )
@@ -527,7 +527,11 @@ class PickLabel(QLabel):
 
 
 def pick_button(title, detail, graphic, tooltip, slot):
-    btn = button("", slot, "capturePick")
+    if slot is None:
+        btn = QFrame()
+        btn.setObjectName("capturePreview")
+    else:
+        btn = button("", slot, "capturePick")
     btn.setToolTip(tooltip)
     btn.setAccessibleName(tooltip.replace("\n", "，"))
     btn.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
@@ -540,7 +544,8 @@ def pick_button(title, detail, graphic, tooltip, slot):
     lines.addWidget(PickLabel(title, "captureStrong"))
     lines.addWidget(PickLabel(detail, "captureSub"))
     row.addLayout(lines, 1)
-    row.addWidget(picture(icon("edit", "#587ca9", 15).pixmap(15, 15)))
+    if slot is not None:
+        row.addWidget(picture(icon("edit", "#587ca9", 15).pixmap(15, 15)))
     for child in btn.findChildren(QLabel):
         child.setAttribute(Qt.WA_TransparentForMouseEvents)
     return centered(btn, fill=True)
@@ -549,10 +554,10 @@ def pick_button(title, detail, graphic, tooltip, slot):
 def target_cell(rule, slot):
     if not rule.targets:
         return pick_button(
-            rule.name or "选择种族",
-            "点击选择目标",
+            rule.name or ("未命名规则" if slot is None else "选择种族"),
+            "尚未设置目标" if slot is None else "点击选择目标",
             icon("target", size=29).pixmap(29, 29),
-            (rule.name + "\n" if rule.name else "") + "编辑规则名称和捕捉目标",
+            (rule.name + "\n" if rule.name else "") + ("尚未设置目标" if slot is None else "编辑规则名称和捕捉目标"),
             slot,
         )
     families = list(dict.fromkeys(k for k, _ in rule.targets))
@@ -579,23 +584,27 @@ def card_cell(rule, stock, any_special, slot):
     card = next((k for k in chosen if stock.get(k)), None)
     tooltip = " → ".join(rules.CARDS[k] for k in chosen)
     kinds = {kind for _, kind in rule.targets}
-    if any_special and kinds and 0 not in kinds:
+    protect_shiny = rules.SHINY in kinds and rule.rainbow
+    if any_special and kinds and 0 not in kinds and not (protect_shiny and kinds == {rules.SHINY}):
         best = rules.best_card(stock)
         detail = f"先用{rules.CARDS[best]}卡" if best else "缺少常规卡" if stock else "等待库存"
         graphic = card_image(best) if best else icon("star", size=25).pixmap(25, 25)
         return pick_button(
-            "跟随全局设置", detail, graphic, "原选卡顺序 · " + (tooltip or "未选择"), slot
+            "纯闪光用幻彩卡" if protect_shiny else "跟随全局设置",
+            ("其他特殊 · " if protect_shiny else "") + detail, graphic, "原选卡顺序 · " + (tooltip or "未选择"), slot
         )
-    protect_shiny = not any_special and rules.SHINY in kinds and rule.rainbow
     if protect_shiny and kinds == {rules.SHINY}:
         return pick_button(
             "仅用幻彩卡",
             "缺卡按 Esc 暂停",
             card_image(rules.RAINBOW),
-            "纯闪光只用幻彩卡，缺卡按 Esc 暂停游戏。点击可配置其他目标使用的常规卡。",
+            "纯闪光只用幻彩卡，缺卡按 Esc 暂停游戏。" + ("" if slot is None else "点击可配置其他目标使用的常规卡。"),
             slot,
         )
     if not chosen:
+        if slot is None:
+            return pick_button("未选常规卡", "暂无常规卡", icon("star", size=25).pixmap(25, 25),
+                               "请在自动捕捉中配置星结卡", None)
         return pick_button(
             "选择星结卡", "暂无常规卡", icon("plus", size=25).pixmap(25, 25), "选择常规星结卡", slot
         )
@@ -607,6 +616,9 @@ def card_cell(rule, stock, any_special, slot):
     if 2 < len(chosen) < len(rules.CARDS):
         title = f"已选 {len(chosen)} 种卡"
     detail = f"先用{rules.CARDS[card]}卡" if card else "所选卡已用完" if stock else "等待库存"
+    if slot is None and protect_shiny and 0 not in kinds:
+        return pick_button("纯闪光用幻彩卡", "其他特殊 · " + detail, card_image(card or chosen[0]),
+                           "纯闪光只用幻彩卡，其他特殊按下列顺序用卡\n" + tooltip, None)
     if any_special and kinds - {0}:
         detail = "仅普通奇波使用"
     elif protect_shiny:
@@ -615,23 +627,25 @@ def card_cell(rule, stock, any_special, slot):
     return pick_button(title, detail, card_image(card or chosen[0]), tooltip, slot)
 
 
-def rainbow_cell(rule, stock, any_special, index):
+def rainbow_cell(rule, stock, index, *, read_only=False):
     """Pure shiny protection stays selectable even when every card is depleted."""
     box = QCheckBox()
     box.setAccessibleName(f"第 {index + 1} 项使用幻彩卡抓闪光")
     box.setChecked(rule.rainbow)
     shiny = any(k == rules.SHINY for _, k in rule.targets)
-    box.setEnabled(not any_special and (rule.rainbow or shiny))
-    if any_special:
-        text, tip = "全局优先", "全局捕捉仅用常规卡。关闭「抓任意特殊奇波」后恢复单项设置。"
-    elif not shiny:
-        text, tip = "先选特殊", "请在稀有度中选择「特殊」。幻彩卡仅用于纯闪光。"
+    box.setEnabled(not read_only and (rule.rainbow or shiny))
+    if read_only:
+        box.setFocusPolicy(Qt.NoFocus)
+        box.setStyleSheet("QCheckBox::indicator:disabled {background:white;border-color:#9db6d2}"
+                          "QCheckBox::indicator:checked:disabled {background:#2462ce;border-color:#2462ce}")
+    if not shiny:
+        text, tip = ("不适用" if read_only else "先选特殊"), "幻彩卡仅用于纯闪光。"
     else:
         count = stock.get(rules.RAINBOW)
         text = "等待库存" if count is None else f"剩余 {count} 张"
         if count == 0:
-            text = "缺卡按 Esc 暂停" if rule.rainbow else "0 张 · 可预选"
-        tip = "勾选后，遇到纯闪光只用幻彩卡，缺卡按 Esc 暂停游戏。闪光异色和闪光星彩仍用常规卡。"
+            text = "缺卡按 Esc 暂停" if rule.rainbow else ("剩余 0 张" if read_only else "0 张 · 可预选")
+        tip = "启用本规则后，纯闪光优先于全局设置，只用幻彩卡，缺卡按 Esc 暂停。其他特殊仍用常规卡。"
     cell = QWidget()
     layout = QVBoxLayout(cell)
     layout.setContentsMargins(2, 4, 2, 4)
@@ -644,6 +658,90 @@ def rainbow_cell(rule, stock, any_special, index):
     cell.setToolTip(tip)
     box.setToolTip(tip)
     return cell, box
+
+
+class TaskRulePicker(QDialog):
+    """Select references only. Editing or enabling global rows stays on CatchPage."""
+
+    def __init__(self, parent, available, selected, *, stock_source=None):
+        super().__init__(dialog_parent(parent))
+        self.setStyleSheet(STYLE)
+        self.setWindowTitle("应用捕捉规则")
+        area = self.screen().availableGeometry()
+        height = max(300, min(640, 190 + 72 * len(available)))
+        self.resize(min(1060, area.width() - 32), min(height, area.height() - 64))
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 18, 18, 16)
+        layout.setSpacing(12)
+        layout.addWidget(label("应用捕捉规则", "captureTitle"))
+        help_text = label("勾选的规则只对本任务的扫荡目标优先生效，全局未开启也可选。其他奇波仍按全局设置处理。「特殊奇波捕捉」单独寻路和用卡。")
+        help_text.setWordWrap(True)
+        layout.addWidget(help_text)
+        self.available = available
+        self.checks = {}
+        self.grid = table(["应用", "规则名称与目标", "星结卡优先级", "幻彩抓闪光", "全局状态"])
+        layout.addWidget(self.grid, 1)
+        self.grid.verticalHeader().setDefaultSectionSize(72)
+        header = self.grid.horizontalHeader()
+        for i in (1, 2):
+            header.setSectionResizeMode(i, QHeaderView.Stretch)
+        for i, width in ((0, 54), (3, 116), (4, 84)):
+            header.setSectionResizeMode(i, QHeaderView.Fixed)
+            self.grid.setColumnWidth(i, width)
+        for i, rule in enumerate(available):
+            self.grid.insertRow(i)
+            box = QCheckBox()
+            box.setAccessibleName(rule.name or f"规则 {i + 1}")
+            box.setChecked(rule.uid in selected)
+            self.checks[rule.uid] = box
+            self.grid.setCellWidget(i, 0, centered(box, check=True))
+            self.grid.setCellWidget(i, 1, target_cell(rule, None))
+            state = label("已开启" if rule.enabled else "未开启", "captureGood" if rule.enabled else "captureHint")
+            self.grid.setCellWidget(i, 4, centered(state))
+            box.toggled.connect(self.update_count)
+        self.stock_source = stock_source
+        self.stock = None
+        self.refresh_stock()
+        if stock_source and available:
+            timer = QTimer(self)
+            timer.timeout.connect(self.refresh_stock)
+            timer.start(500)
+        self.grid.setVisible(bool(available))
+        if not available:
+            empty = label("请先在「自动捕捉」中创建捕捉规则，无需开启。")
+            empty.setAlignment(Qt.AlignCenter)
+            layout.addWidget(empty, 1)
+        if set(selected) - self.checks.keys():
+            layout.addWidget(label("部分规则已删除或不在本机，确定后将移除失效的引用。", "captureNote"))
+        self.status = label("")
+        self.status.setWordWrap(True)
+        footer(self, layout, self.status)
+        self.update_count()
+
+    def refresh_stock(self):
+        stock = self.stock_source() if self.stock_source else {}
+        if self.stock == stock:
+            return
+        self.stock = stock.copy()
+        for i, rule in enumerate(self.available):
+            # Selected task rows have their own priority even when global specials are on.
+            self.grid.setCellWidget(i, 2, card_cell(rule, self.stock, False, None))
+            cell, _ = rainbow_cell(rule, self.stock, i, read_only=True)
+            self.grid.setCellWidget(i, 3, cell)
+
+    def selected(self):
+        return [uid for uid, check in self.checks.items() if check.isChecked()]
+
+    def update_count(self):
+        self.status.setText(f"本任务已选 {len(self.selected())} 条" if self.selected() else "仅使用全局设置")
+
+    def accept(self):
+        try:
+            rules.for_task(self.available, self.selected())
+        except ValueError as exc:
+            self.status.setText(str(exc))
+            return
+        super().accept()
 
 
 class CatchPage(QWidget):
@@ -660,7 +758,7 @@ class CatchPage(QWidget):
         main = QVBoxLayout()
         main.setSpacing(12)
         panes.addLayout(main, 4)
-        scope = label("<b>自动捕捉适用于奇波和 BOSS 扫荡。</b> 如需全图捕捉，请在「定时任务」中添加「特殊奇波捕捉」。")
+        scope = label("<b>自动捕捉适用于奇波、BOSS 和宝箱扫荡。</b> 勾选宝箱怪后，匹配的宝箱会保持骑乘，开箱后捕捉。全图捕捉请在「定时任务」中添加「特殊奇波捕捉」。")
         scope.setWordWrap(True)
         main.addWidget(scope)
         self.special_check = Switch("抓任意特殊奇波")
@@ -672,7 +770,7 @@ class CatchPage(QWidget):
         description = QVBoxLayout()
         description.setSpacing(4)
         description.addWidget(label("抓任意特殊奇波", "captureTitle"))
-        subtitle = label("用最高级常规卡捕捉附近的非普通奇波，不使用幻彩卡。确认捕获后继续扫荡。")
+        subtitle = label("附近特殊奇波默认用最高级常规卡。已启用的「幻彩抓闪光」优先。")
         subtitle.setWordWrap(True)
         description.addWidget(subtitle)
         row.addLayout(description, 1)
@@ -749,7 +847,7 @@ class CatchPage(QWidget):
             "达到该 BOSS 的捕捉线后停手瞄准。无法读取捕捉线时停止压血与投卡。\n"
             "狂暴期间不投卡。仅在狂暴中连续三次锁定失败后，暂停锁定，只格挡、闪避，不反击。\n"
             "捕捉时不反击。技能或狂暴禁捕时等待解除，已发出的技能仍可能造成伤害。\n"
-            "单项的幻彩卡仅用于纯闪光。开启「抓任意特殊奇波」后不使用幻彩卡。"
+            "单项的幻彩卡仅用于纯闪光，优先于「抓任意特殊奇波」。"
         )
         hint.setWordWrap(True)
         help_row.addWidget(hint, 1)
@@ -918,12 +1016,9 @@ class CatchPage(QWidget):
             Qt.PointingHandCursor if self.special_check.isEnabled() else Qt.ArrowCursor
         )
         self.special_bar.setToolTip(
-            "所有特殊奇波都将使用最高级常规卡，不使用幻彩卡。开启需要背包内有常规星结卡。"
+            "开启需要背包内有常规星结卡。纯闪光优先按已启用的幻彩规则捕捉，缺幻彩卡时暂停。"
         )
         set_flag(self.special_bar, "active", self.any_special)
-        self.grid.horizontalHeaderItem(2).setText(
-            "幻彩已暂停" if self.any_special else "幻彩抓闪光"
-        )
         self.special_card.setText(
             f"首选 · {rules.CARDS[card]}卡"
             if card is not None
@@ -949,7 +1044,7 @@ class CatchPage(QWidget):
                 1,
                 card_cell(r, self.stock, self.any_special, lambda _, j=i: self.pick(j, "cards")),
             )
-            cell, rainbow = rainbow_cell(r, self.stock, self.any_special, i)
+            cell, rainbow = rainbow_cell(r, self.stock, i)
             rainbow.clicked.connect(lambda checked, j=i: self.update_item(j, rainbow=checked))
             self.grid.setCellWidget(i, 2, cell)
             self.drag.add(rainbow, cell, (i, "rainbow"))
@@ -976,13 +1071,13 @@ class CatchPage(QWidget):
         if not self.stock:
             status = "等待游戏背包数据"
         elif self.any_special and card is None:
-            status = "常规卡已用完，遇到特殊奇波将暂停扫荡"
+            status = "常规卡已用完，遇到需要常规卡的目标将暂停扫荡"
             warning = warning or status
         elif reasons:
             status = ("单项设置 · " if self.any_special else "") + reasons[0]
             warning = warning or status
         elif self.any_special:
-            status = "全局捕捉已开启 · 特殊奇波不使用幻彩卡，单项选卡仅对普通奇波生效"
+            status = "全局捕捉已开启 · 纯闪光优先按幻彩规则捕捉，其他特殊奇波默认使用最高级常规卡"
         elif not self.items:
             status = "可直接开启「抓任意特殊奇波」，无需新建捕捉项。"
         else:

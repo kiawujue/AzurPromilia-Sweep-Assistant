@@ -64,6 +64,26 @@ local function interact(boxes)
     return ids[selected+1],selected,ids
 end
 
+local function mimicRarity(state)
+    local sync=get(state,'_syncData')
+    if not sync then return -1 end
+    if sync.HaveSpecial==false then return 0 end
+    if sync.HaveSpecial and sync.SpecialIndex==0 then
+        local code=S.Convert.ToInt32(sync.SpecialType)
+        if code>=1 and code<=5 then return code end
+    end
+    return -1
+end
+
+local function objectRow(id,name,p,status,state)
+    local row={id,name,p.x,p.y,p.z,status}
+    if not source and name=='ChestEnemies' then
+        local ok,v=pcall(mimicRarity,state)
+        row[7]=ok and v or -1
+    end
+    return table.concat(row,',')
+end
+
 local function remote(m,world)
     local other=world==100 and 101 or 100
     if not m:HasRemoteDynamicData(other) then return '' end
@@ -80,7 +100,7 @@ local function remote(m,world)
                     local status=state.complete and 0 or (state.active and 1 or -1)
                     local category=name
                     if source then category=kind(data.spawnerId) end
-                    if category then rows[#rows+1]=table.concat({id,category,p.x,p.y,p.z,status},',') end
+                    if category then rows[#rows+1]=objectRow(id,category,p,status,state) end
                 end
             end
         end
@@ -109,7 +129,7 @@ return function()
                     local p=data.pos
                     local status=state.complete and 0 or (state.active and 1 or -1)
                     if status==1 then boxes[id]=p end
-                    rows[#rows+1]=table.concat({id,name,p.x,p.y,p.z,status},',')
+                    rows[#rows+1]=objectRow(id,name,p,status,state)
                 end
             end
         end

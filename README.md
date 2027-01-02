@@ -7,7 +7,7 @@
 
 在《蓝色星原》的新芽山谷和弗利斯城邦，选择奇波、BOSS、宝箱或奇波蛋，预览路线后单独扫荡，也可以把四类目标排进同一个定时任务。
 
-**[下载 v1.5.3 · Windows x64](https://github.com/kiawujue/AzurPromilia-Sweep-Assistant/releases/download/v1.5.3/AzurPromilia-Sweep-Assistant-v1.5.3.exe) · [详细使用手册](Navigator/README.md) · [奇波进化与捕捉索引](Navigator/奇波进化与捕捉.md)**
+**[下载 v1.5.6 · Windows x64](https://github.com/kiawujue/AzurPromilia-Sweep-Assistant/releases/download/v1.5.6/AzurPromilia-Sweep-Assistant-v1.5.6.exe) · [详细使用手册](Navigator/README.md) · [奇波进化与捕捉索引](Navigator/奇波进化与捕捉.md)**
 
 **QQ 群 1121961344**　有什么问题，欢迎进群反馈。
 
@@ -15,18 +15,18 @@
 >
 > 游戏需要已加载 **AzurLua**。可[下载 AzurModToolbox v1.1.0（Windows x64）](https://github.com/kiawujue/AzurModToolbox/releases/download/v1.1.0/AzurModToolbox-v1.1.0-win-x64.zip)，按[管理器说明](https://github.com/kiawujue/AzurModToolbox#首次使用)在「设置 → 游戏与路径」中检查或安装 AzurLua，再启动游戏。管理器无需常驻。
 
-## v1.5.3 更新
+## v1.5.6 更新
 
-- 修复混合扫荡清完本站后，接续下一段路线时因 `capture_only` 未初始化而暂停的问题。普通扫荡继续按战斗方案执行，特殊奇波捕捉保持仅捕捉模式。
-- 宝箱怪和奇波蛋在最后约 12 米减速，检查地面支撑、下降空间和墙体遮挡。脚下悬空或隔墙时，从周围 16 个方向、3 个高度寻找安全落点，贴墙时尝试侧移脱困。
-- 宝箱怪仅在水平距离大于 0.8 米、且不超过 2 米时降落。奇波蛋降落半径为 1.8 米。两者均在停稳后复查，落地后面向目标直接靠近，出现匹配的提示再按 F。靠近奇波蛋时若被鸟巢挡住约 2 秒，会尝试跳一次。
-- 寻找安全落点限时 20 秒，落地后的步行交互限时 12 秒。超时后进入任务重试流程。
-- 修复切换区域时反复打开世界地图和按 Esc 的问题。
-- 任务执行期间，连续 120 秒没有进展时会松键并停止当前任务。网络重连单独限时 180 秒。详见[异常恢复与停止条件](Navigator/README.md#异常恢复与停止条件)。
+- 定时任务中的「应用捕捉规则」仅对选中的扫荡目标生效。其他点位的任务目标参战时也可捕捉，非任务奇波仍按全局设置处理。「特殊奇波捕捉」继续独立寻路。
+- 骑乘捕捉进入点位水平 7 米范围后开始核对目标，下降并停稳再投卡。未命中时，松开投卡键 0.4 秒后重新瞄准。水平距离超过 12 米才触发回位，修复群居点切换分组时反复折返的问题。
+- 宝箱扫荡可按普通或特殊稀有度捕捉宝箱怪。匹配规则时保持骑乘，开箱后捕捉。改进周围可用落点的搜索和交互。
+- 混合扫荡按手动任务顺序优先规划路线，保留途经目标。固定奇波、非日常 BOSS 及其混合路段可复用飞行与步行路径缓存，各地图均可清空缓存。
+- 奇波图鉴显示昼夜刷新条件，改进未刷新和已清空点位的跳过逻辑。运行日志可在重启后继续查看，战斗方案的末尾循环并入动作序列。
+- 改进月卡弹窗处理和日常 BOSS 结束后的战斗收尾，减少扫荡中断。
 
 ## 第一次使用
 
-1. 下载 [AzurPromilia-Sweep-Assistant-v1.5.3.exe](https://github.com/kiawujue/AzurPromilia-Sweep-Assistant/releases/download/v1.5.3/AzurPromilia-Sweep-Assistant-v1.5.3.exe)，放进有写入权限的文件夹。程序已包含 Python 运行环境。升级前请退出旧版并备份同目录的 `UserData`，再把新版 EXE 放到原目录。
+1. 下载 [AzurPromilia-Sweep-Assistant-v1.5.6.exe](https://github.com/kiawujue/AzurPromilia-Sweep-Assistant/releases/download/v1.5.6/AzurPromilia-Sweep-Assistant-v1.5.6.exe)，放进有写入权限的文件夹。程序已包含 Python 运行环境。升级前请退出旧版并备份同目录的 `UserData`，再把新版 EXE 放到原目录。
 2. 确认游戏已加载 AzurLua，进入大世界并关闭游戏地图。启动助手，按系统提示允许管理员权限，点击「连接游戏」选择前台或后台模式。
 3. 如果没有自动识别游戏，选择对应窗口。若提示找不到 AzurLua，点击「选择运行目录」，指定 AzurLua、游戏或管理器所在文件夹。
 4. 在「战斗方案」确认编队、动作和召唤坐骑的方式并保存。选择扫荡页面、地图和目标，勾选「游戏内显示路径」检查路线，再点「一键扫荡」。
@@ -63,7 +63,7 @@
 
 ### 定时任务与混合扫荡
 
-点击「新建」添加任务，选择执行一次或循环。勾选「混合扫荡」后，助手按地图位置和路线自动排序，默认混合距离为 30 米，最大可设为 500 米。关闭后按手动顺序执行。若奇波和 BOSS 两个步骤选中了同一首领，由 BOSS 步骤统一处理。
+点击「新建」添加任务，选择执行一次或循环。勾选「混合扫荡」后，助手按手动任务顺序优先规划路线，依次处理沿途目标，默认混合距离为 30 米，最大可设为 500 米。关闭后按手动顺序执行。若奇波和 BOSS 两个步骤选中了同一首领，由 BOSS 步骤统一处理。
 
 ![在定时任务编辑器中组合四类扫荡、特殊捕捉和挂机](Navigator/validation/new-task-edit.png)
 
@@ -88,7 +88,7 @@
 <details>
 <summary>战斗方案</summary>
 
-套用当前编队，配置动作序列、末尾循环、防御和坐骑。可导出当前编辑内容，同名方案导入时会自动编号。
+套用当前编队，配置动作序列、防御和坐骑。末尾循环在动作序列尾部设置。可导出当前编辑内容，同名方案导入时会自动编号。
 
 ![战斗方案页面](Navigator/validation/new-editor.png)
 
@@ -115,7 +115,7 @@
 <details>
 <summary>运行日志</summary>
 
-查看传送、战斗、拾取和停止原因。需要反馈时，请在下次运行前复制日志。
+查看传送、战斗、拾取和停止原因。重启后仍可查看之前的运行记录。
 
 ![运行日志页面](Navigator/validation/new-log.png)
 

@@ -59,7 +59,7 @@ class SweepSafety(TestCase):
         near = self.pools.path([a, XYZ(0, 0, 0)], ())
         self.assertFalse(boss_avoid.contains(near[-1], self.pools.zones[0]))
 
-    def test_all_slots_including_filtered_and_unknown(self):
+    def test_only_live_sweep_slots_count_even_when_same_group_has_bystanders(self):
         s = scan(FIRST, SHINY)
         self.assertTrue(self.c.all_targets(self.f, s))
         self.assertFalse(self.c.all_targets(replace(self.f, mount=0), s))
@@ -68,8 +68,56 @@ class SweepSafety(TestCase):
         self.c.options.pop(SHINY.key)
         self.assertFalse(self.c.all_targets(self.f, s))
         self.c.encounter = PAIR.sites[0]
-        self.assertFalse(self.c.all_targets(self.f, s))
+        self.assertTrue(self.c.all_targets(self.f, s))
+        self.assertTrue(self.c.all_targets(replace(self.f, groups={FIRST.obj: (FIRST.group, "1?", "L")}), s))
+        self.assertFalse(self.c.all_targets(replace(self.f, groups={FIRST.obj: (FIRST.group, "01", "L")}), s))
         self.assertTrue(self.c.all_targets(replace(self.f, groups={FIRST.obj: (FIRST.group, "10", "L")}), scan(FIRST)))
+
+    def test_split_approach_does_not_omit_another_sweep_target(self):
+        self.d.spot = PAIR.sites[0]
+        rule = catch_rules.Rule((FIRST.key,), enabled=True)
+        c = catching.Catcher(self.d, catch_rules.active([rule]), Mock(), monitor=True, station=PAIR)
+        self.assertFalse(c.all_targets(self.f, scan(FIRST)))
+        self.assertTrue(c.all_targets(replace(self.f, rarities={FIRST.obj: "00"}), scan(FIRST)))
+
+    def test_fixed_arrival_at_blue_spike_with_local_rule_and_bystanders(self):
+        group = next(p for p in model.spawn_groups().values() if p.world == 101 and p.object_id == 6600148)
+        # The single-form sweep leaves two members of this same pack out.
+        station = self.d.spot = model.encounter(group, 500714, [])
+        self.assertEqual(len(station.sites), 1)
+        rule = catch_rules.Rule(((500715, 0),), enabled=False)
+        settings = catch_rules.for_task(catch_rules.Rules([rule]), [rule.uid])
+        options = catch_rules.for_station(settings, station)
+        actors = [replace(FIRST, entity=FIRST.entity+p.slot, pet=p.pet, obj=p.object_id,
+                          group=p.group_id, slot=p.slot, x=p.x, y=p.y, z=p.z,
+                          rarity=0 if p.pet == 500714 else 2) for p in group.sites]
+        nearby = replace(SHINY, x=group.x, y=group.y, z=group.z, entity=99999)
+        actors.append(nearby)
+        f = replace(self.f, world=101, scene=101, x=group.x+6, y=group.y, z=group.z,
+                    forward=(1, 0, 0), in_battle=False, mount_feet=None,
+                    groups={group.object_id: (group.group_id, "111", "L")},
+                    rarities={group.object_id: "022"},
+                    foes={m.entity: (m.obj, m.group, m.slot) for m in actors})
+        self.d.wait.return_value = f
+        mover = tracker.Travel(self.d, Mock(), transit=True)
+        mover.station_state = tracker.station_status(station)
+        mover.keep_for_capture = tracker.may_capture_mounted(station, options)
+        mover.settle_capture = Mock(return_value=f)
+        c = catching.Catcher(self.d, options, Mock(), monitor=True)
+        wrong_form = replace(actors[0], pet=500715, rarity=0)
+        unrelated = replace(wrong_form, entity=99921, obj=777)
+        battle = replace(f, in_battle=True, attackers={wrong_form.entity, unrelated.entity})
+        self.assertIsNone(c.select(battle, scan(wrong_form, unrelated))[0])
+        self.assertFalse(c.all_targets(battle, scan(wrong_form)))
+        c.monitor = False
+        c.sample = Mock(return_value=(f, replace(scan(*actors), world=101, active=False)))
+        c.run = Mock()
+        arrived = mover.go(f, station)
+        _, pending, riding = tracker.prepare_station_capture(mover, arrived, station, c, rotation.DEFAULT, False)
+        self.assertTrue(pending and riding)
+        c.run.assert_called_once_with(rotation.DEFAULT, mounted=True)
+        self.d.key.assert_not_called()
+        self.assertFalse(tracker.may_capture_mounted(station, catch_rules.active([self.rule])))
 
     def arrival(self, *, distance=3., height=100., clear=True):
         p = XYZ(PAIR.x, PAIR.y, PAIR.z)
@@ -234,6 +282,22 @@ class SweepSafety(TestCase):
             mover.report(replace(self.f, mount=0))
             self.d.pause.assert_called_once_with(0.1)
             self.d.key.assert_called_once_with(ord("W"))
+
+    def test_mounted_capture_at_seven_metres_on_uphill_edge(self):
+        frame = replace(self.f, x=7, z=PAIR.z, mount_feet=(7,-2,PAIR.z), in_battle=False)
+        mover = tracker.Travel(self.d, Mock(), transit=True)
+        mover.next = Mock(return_value=frame)
+        mover.follow_leg = mover.descend = Mock(side_effect=AssertionError("already inside"))
+        catcher = Mock(can_ride=True)
+        with patch.object(travel.time, "monotonic", side_effect=[0, .21]):
+            _, _, captured = tracker.prepare_station_capture(
+                mover, frame, PAIR, catcher, rotation.DEFAULT, False)
+        self.assertTrue(captured)
+        catcher.run.assert_called_once_with(rotation.DEFAULT, mounted=True)
+        outside = replace(frame, mount_feet=(7.01,-2,PAIR.z), in_battle=True)
+        with self.assertRaises(travel.RetrySegment):
+            tracker.prepare_station_capture(mover, outside, PAIR, catcher, rotation.DEFAULT, False)
+        self.assertEqual(catcher.run.call_count, 1)
 
     def test_mounted_capture_waits_for_coast_and_correction(self):
         near = replace(self.f, x=2.2, z=PAIR.z, in_battle=False)

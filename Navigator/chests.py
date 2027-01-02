@@ -2,6 +2,7 @@
 
 import json
 import math
+from contextlib import nullcontext
 from recovery import clock as time, wait_data
 from dataclasses import dataclass, field, replace
 from datetime import date
@@ -10,6 +11,7 @@ from pathlib import Path
 import win32con as vk
 
 import airpath
+import catch_rules
 import rotation
 import route_preview
 from userdata import DEFAULT_STRICT_HEIGHT
@@ -23,7 +25,7 @@ from bridge import Endpoint
 from chest_navigation import ChestNavigation
 from fixed_sweep import FixedController, FixedTravel, landing_radius, LAND_HEIGHT, MIMIC_INNER_RADIUS, landing_preview, remember_station
 from following import PLUNGE_HEIGHT, XYZ
-from model import BOSSES, DATA, WORLDS, Spot, transfer_nodes
+from model import BOSSES, DATA, RARITIES, WORLDS, Spot, transfer_nodes
 from travel import (
     ChestFlightStalled,
     DailyReplay,
@@ -63,6 +65,7 @@ class Chest:
     x: float
     y: float
     z: float
+    rarity: int | None = field(default=None, compare=False)
 
     @property
     def point(self):
@@ -113,7 +116,10 @@ def decode(line, f, *, kinds=TARGET_KINDS, factory=Chest):
 def parse_boxes(world, rows, collected=None, kinds=TARGET_KINDS, factory=Chest):
     active, complete = {}, set()
     for row in rows:
-        ident, kind, x, y, z, status = row.split(",")
+        ident, kind, x, y, z, status, *extra = row.split(",")
+        if extra and (kind != "ChestEnemies" or factory is not Chest or len(extra) != 1
+                      or not -1 <= int(extra[0]) < len(RARITIES)):
+            raise ValueError("宝箱稀有度数据无效")
         ident = int(ident)
         if kind not in kinds or ident <= 0:
             continue
@@ -121,6 +127,8 @@ def parse_boxes(world, rows, collected=None, kinds=TARGET_KINDS, factory=Chest):
             complete.add(ident)
         if status == "1" or (status == "0" and collected is not None):
             box = factory(world, ident, kind, float(x), float(y), float(z))
+            if extra and int(extra[0]) >= 0:
+                box = replace(box, rarity=int(extra[0]))
             if all(math.isfinite(v) for v in (box.x, box.y, box.z)):
                 if status == "1":
                     active[ident] = box
@@ -144,7 +152,9 @@ class ChestFeed(Endpoint):
         try:
             if 0 <= time.time() - self.file.stat().st_mtime < 0.4:
                 sample = decode(self.file.read_text("utf-8-sig"), f)
-                signature = (date.today(), f.world, sample.active, sample.remote, sample.collected)
+                rarities = tuple((b.world, b.id, b.rarity) for boxes in (sample.active, sample.remote)
+                                 for b in (boxes or {}).values() if b.kind == "ChestEnemies")
+                signature = (date.today(), f.world, sample.active, sample.remote, sample.collected, rarities)
                 if signature != getattr(self, "_overview", None):
                     self._overview = signature
                     try:
@@ -415,11 +425,20 @@ class PickupInput:
     hover: tuple | None = None
     mimic: MimicTargets | None = None
     tried_angles: set = field(default_factory=set)
+    tried_perches: list[XYZ] = field(default_factory=list)
     slid: bool = False
     landing_until: float | None = None
     surveys: int = 0
+    beside: bool = False
+    walk_silver: bool = False
+    capture: dict = field(default_factory=dict)
+    press_seq: int = -1
 
     def observe(self, sample):
+        if self.capture and self.last_press is None:
+            fresh = sample.active.get(self.box.id)
+            if fresh == self.box and fresh.rarity is not None:
+                self.box = fresh
         if (self.last_press is not None and sample.ms > self.last_press
                 and sample.ready != self.box.id and self.box.id not in sample.choices
                 and sample.ready >= 0 and sample.active.get(self.box.id) == self.box):
@@ -430,20 +449,70 @@ class PickupInput:
         return landing_radius(self.box)
 
     @property
-    def on_foot(self):
-        return self.box.kind == "ChestEnemies"
+    def wants_capture(self):
+        return (bool(self.capture) and self.box.kind == "ChestEnemies"
+                and (self.box.rarity is None or (catch_rules.MIMIC, self.box.rarity) in self.capture))
 
-    def can_land(self, frame, sample):
+    @property
+    def awaiting_mimic(self):
+        return self.wants_capture and self.mimic is not None and not self.mimic.cleared
+
+    def spawned(self, frame):
+        if (frame.seq <= self.press_seq or frame.world != self.box.world or not frame.scanned
+                or frame.mode != "play" or frame.top_page != "pageMainCity"):
+            return None
+        for entity, (owner, group, slot) in frame.foes.items():
+            mob = frame.monsters.get(entity)
+            if (owner == self.box.id and group > 0 and slot >= 0 and mob and mob.pet == catch_rules.MIMIC
+                    and frame.enemy_hp.get(entity) != 0 and frame.target_hp != (entity, 0)
+                    and frame.local_rarities.get(entity) in range(len(RARITIES))):
+                return entity
+        return None
+
+    def capture_spawn(self, mover, frame=None):
+        """A receipt or aggro may arrive first. Neither identifies the actor."""
+        from catching import capture_mimic
+
+        mover.keys()
+        driver = mover.d
+        if frame is None or not self.spawned(frame):
+            frame = driver.wait(self.spawned, after=self.press_seq, timeout=4,
+                                msg=f"{self.label} · 未能核实宝箱怪归属和稀有度，暂停以保护目标")
+        entity = self.spawned(frame)
+        rarity = frame.local_rarities[entity]
+        key = (catch_rules.MIMIC, rarity)
+        if key not in self.capture:
+            mover.log(f"{self.label} · 开箱后确认为{RARITIES[rarity]}，未选择此稀有度，沿用战斗方案")
+            self.capture = {}
+            return frame
+        if not frame.mounted:
+            raise RuntimeError(f"{self.label} · 骑乘已中断，暂停以保护宝箱怪")
+        mover.log(f"{self.label} · 已确认{RARITIES[rarity]}宝箱怪 #{entity}，保持骑乘捕捉")
+        capture_mimic(driver, self.box, frame, entity, {key: self.capture[key]}, mover.log)
+        self.mimic.cleared = True
+        return driver.wait(lambda f: f.world == self.box.world and f.mode == "play"
+                           and f.top_page == "pageMainCity", after=frame.seq)
+
+    @property
+    def on_foot(self):
+        return (self.box.kind == "ChestEnemies" and not self.wants_capture) or self.walk_silver
+
+    def can_land(self, frame, sample, *, verified=None):
         if (not self.on_foot or not frame.mounted or frame.world != self.box.world
                 or self.box.id in sample.complete or sample.active.get(self.box.id) != self.box):
             return False
         foot = flight_feet(frame)
         gap = self.box.distance(foot)
+        if self.beside and verified is not None and self.box.kind == "ChestEnemies":
+            return (1.2 <= gap <= 3.5 and -3 <= foot.y - self.box.y <= 7
+                    and bool(frame.mount_feet) and verified.distance(XYZ(*frame.mount_feet)) <= .12)
+        if self.walk_silver and gap < .8:
+            return False
         return (gap <= self.radius and 0 <= foot.y - self.box.y <= self.height
                 and not self.inside_mimic_core(gap))
 
     def inside_mimic_core(self, gap):
-        return self.box.kind == "ChestEnemies" and gap <= MIMIC_INNER_RADIUS + 1e-9
+        return self.on_foot and self.box.kind == "ChestEnemies" and gap <= MIMIC_INNER_RADIUS + 1e-9
 
     def settled_for_landing(self, frame, sample):
         # Braking can carry the rider across the whole annulus before T takes effect.
@@ -497,7 +566,7 @@ class PickupInput:
             self.hover = None
             return frame
         fresh = mover.pickup_feed.sample(frame)
-        if not fresh or not self.can_land(frame, fresh) or (frame.mount_speed or 0) > .5:
+        if not fresh or not self.can_land(frame, fresh, verified=verified) or (frame.mount_speed or 0) > .5:
             return frame
         return self.approach_landing(mover, frame, fresh, verified=verified)
 
@@ -508,13 +577,13 @@ class PickupInput:
         gap = self.box.distance(foot)
         height = foot.y - self.box.y
         mimic = self.box.kind == "ChestEnemies"
-        if self.can_land(frame, sample):
+        if self.can_land(frame, sample, verified=verified):
             if verified is None and mimic and (sample.ms < self.settle_until or not self.settled_for_landing(frame, sample)):
                 return mover.d.wait(after=frame.seq, timeout=.5, msg="等待宝箱怪上方坐骑停稳时位置没有更新")
             mover.log(f"{self.label} · 下坐骑 · 水平 {gap:.2f} 米，高差 {height:+.2f} 米")
             self.dismount_ms = sample.ms
             f = mover.dismount(arrival=frame, only_if=lambda a: (
-                exploring(a) and self.can_land(a, sample)
+                exploring(a) and self.can_land(a, sample, verified=verified)
                 and (not mimic or (a.mount_speed or 0) <= .5)
                 and (verified is None or (a.mount_feet and (a.mount_speed or 0) <= .5
                      and verified.distance(XYZ(*a.mount_feet)) <= .12))))
@@ -558,6 +627,7 @@ class PickupInput:
     def press(self, mover, sample, frame=None):
         if frame is None or not exploring(frame) or frame.world != self.box.world:
             return
+        self.observe(sample)
         if self.on_foot:
             if not self.ready_on_foot(frame, sample):
                 return
@@ -566,7 +636,6 @@ class PickupInput:
         target = self.box.id
         if sample.active.get(target) != self.box or target in sample.complete:
             return
-        self.observe(sample)
         # A newly reacquired prompt has its own short window. Keep the
         # ordinary repeat delay for a continuously visible selection.
         interval = 160 if self.prompt_lost else PICKUP_INTERVAL_MS
@@ -600,8 +669,12 @@ class PickupInput:
             mover.pickup_motion = PickupMotion()
             mover.pickup_motion.observe(frame, time.monotonic())
         mover.d.key(ord("F"))
+        self.press_seq = frame.seq
         if self.box.kind == "ChestEnemies" and self.mimic is None:
             self.mimic = MimicTargets(self.box)
+            if self.wants_capture:
+                name = "稀有度待同步" if self.box.rarity is None else RARITIES[self.box.rarity]
+                mover.log(f"{self.label} · {name}，保持骑乘等待宝箱怪现身")
         self.prompt_lost = False
         self.last_press = sample.ms
         self.presses += 1
@@ -1145,6 +1218,10 @@ class ChestTravel(FixedController, ChestNavigation):
             frame = self.d.wait(lambda v: v.in_battle is not None and v.mount >= 0)
         if not frame.in_battle:
             return frame
+        if self.pickup and self.pickup.awaiting_mimic:
+            frame = self.pickup.capture_spawn(self, frame)
+            if self.pickup.mimic.cleared or not frame.in_battle:
+                return frame
         self.log("宝箱扫荡 · 进入战斗，暂停拾取并执行当前战斗方案")
         if frame.mounted:
             frame = self.dismount(for_combat=True, only_if=lambda v: v.in_battle is True)
@@ -1626,16 +1703,24 @@ class Touchdown:
 class Collector:
     """Follow the chart's fixed legs; live state only controls pickup eligibility."""
 
-    def __init__(self, feed, avoid, log, daily=None, *, plan=rotation.DEFAULT):
+    def __init__(self, feed, avoid, log, daily=None, *, plan=rotation.DEFAULT, task_ids=()):
         self.daily = daily or Daily()
         self.feed = feed
         self.avoid = avoid
         self.log = log
         self.plan = plan
+        self.task_ids = task_ids
         self.strict = True
         self.strict_height = DEFAULT_STRICT_HEIGHT
         self.layouts = {}
         self.visits = {}
+
+    def pickup_input(self, box, number, **kwargs):
+        pickup = PickupInput(box, number, **kwargs)
+        if box.kind == "ChestEnemies":
+            settings = catch_rules.for_task(catch_rules.load(), self.task_ids)
+            pickup.capture = catch_rules.mimic_options(settings)
+        return pickup
 
     def number_for(self, box):
         # Mixed detours may be discovered one at a time.
@@ -1658,6 +1743,8 @@ class Collector:
 
     def after_pickup(self, mover):
         mimic = bool(mover.pickup and mover.pickup.box.kind == "ChestEnemies")
+        if mimic and mover.pickup.awaiting_mimic:
+            mover.pickup.capture_spawn(mover)
         if mimic and mover.pickup.mimic and mover.pickup.mimic.cleared:
             mover.pickup_motion = None
             return
@@ -1777,13 +1864,15 @@ class Collector:
             if sample.active.get(ident) != box or (world, ident) in self.daily.read():
                 checkpoint(driver, f"宝箱扫荡 #{i} 跳过")
                 continue
+            box = sample.active[ident]
             number = numbers[ident]
             node, pending_node = pending_node, None
             section = tracks[ident]
             just_landed = arrival_node
             arrival_node = None
             join_from, previous_pickup = previous_pickup, None
-            self.log(f"宝箱 {i}/{len(pending)} · #{number} · 距离 {box.distance(f):.1f} 米")
+            self.log(f"宝箱 {i}/{len(pending)} · #{number} · 距离 {box.distance(f):.1f} 米"
+                     f" · {box.point.name} ID {ident} · X {box.x:.2f} Y {box.y:.2f} Z {box.z:.2f}")
             # A skipped or failed pickup cannot provide the departure
             # position for the next chest-to-chest recording.
             # A transfer inherited from a skipped stop belongs to that stop,
@@ -1807,7 +1896,7 @@ class Collector:
                 mixed = getattr(driver, "mixed", None)
                 if mixed is not None and getattr(mixed, "enabled", False) is True:
                     mover.capture_check = mixed.monitor(None, self.avoid, ident)
-                pickup = PickupInput(box, number)
+                pickup = self.pickup_input(box, number)
                 mover.navigation = route_preview.Navigation.for_chest(
                     ident, section, spot=goal, number=number, transfer=node is not None or just_landed is not None)
                 mover.zones = zones
@@ -1817,7 +1906,9 @@ class Collector:
                     local_pickup = (f.mounted and f.foot_sweep and f.mount_feet and not f.swimming
                                     and box.distance(flight_feet(f)) <= 5.5
                                     and -2 <= flight_feet(f).y-box.y <= 6.5)
-                    if (not (recovery and pickup.on_foot) and (f.mounted or box.kind == "ChestEnemies" and f.mount == 0 and not f.swimming)
+                    if (not (recovery and pickup.on_foot) and (f.mounted or f.mount == 0 and not f.swimming
+                            and (box.kind == "ChestEnemies" or box.kind == "ChestSilver" and f.foot_sweep
+                                 and f.grounded is True and box.distance(f) <= 4 and abs(f.y-box.y) <= 2))
                             and exploring(f) and (local_pickup or sample.ready == ident or ident in sample.choices)):
                         fresh = self.feed.sample(f)
                         if (fresh and fresh.active.get(ident) == box
@@ -2032,8 +2123,8 @@ class Collector:
 
     def collect(self, mover, f, box, zones, pickup=None):
         number = pickup.number if pickup else self.number_for(box)
-        pickup = pickup or PickupInput(box, number)
-        with landing_preview(box, number):
+        pickup = pickup or self.pickup_input(box, number)
+        with nullcontext() if pickup.wants_capture else landing_preview(box, number):
             collected = self._collect(mover, f, box, zones, pickup, number)
             if collected:
                 mover.d.mark_progress()
@@ -2074,6 +2165,11 @@ class Collector:
                 break
             # A stale camera lock must not hide the receipt. A live fight
             # still takes precedence until all actors from this chest are gone.
+            if pickup.awaiting_mimic and not f.in_battle and pickup.spawned(f):
+                started = time.monotonic()
+                f = pickup.capture_spawn(mover, f)
+                end += time.monotonic() - started
+                continue
             cleared = pickup.mimic is not None and pickup.mimic.cleared
             if f.in_battle is True and not cleared:
                 if not mover.needs_battle(f):
@@ -2153,9 +2249,29 @@ class Collector:
             # it in the meantime. A confirmed pickup returns immediately.
             pending = (pickup.last_press is not None and (not f.mounted or in_key_range(box, f))
                        and 0 <= sample.ms - pickup.last_press < PICKUP_RECEIPT_MS)
-            if box.kind == "ChestEnemies":
+            if box.kind == "ChestSilver" and not pickup.walk_silver and f.foot_sweep and not f.swimming:
+                # A prompt on foot at the destination is usable without
+                # remounting. In flight, allow the normal receipt window first.
+                on_ground = (f.mount == 0 and f.grounded is True and prompt
+                             and dist <= 4 and abs(foot.y - box.y) <= 2)
+                retry = (f.mounted and f.mount_feet and not pending and dist <= 5.5
+                         and -2 <= foot.y-box.y <= 6.5 and getattr(mover, "fixed_pickup", False) is True
+                         and (pickup.presses >= 2 or retries >= 4 or stalled_steps >= 2))
+                if on_ground or retry:
+                    mover.keys()
+                    pickup.walk_silver = True
+                    walk = PickupWalk(pickup)
+                    self.log(f"{pickup.label} · 日常宝箱改为步行领取，复核落脚位置和交互提示")
+            if pickup.on_foot:
+                if walk is None:
+                    walk = PickupWalk(pickup)
                 if f.mounted:
-                    f = pickup.land(mover, f, sample)
+                    try:
+                        f = pickup.land(mover, f, sample)
+                    except RetrySegment as exc:
+                        if not pickup.walk_silver:
+                            raise
+                        raise RuntimeError(f"{exc} · 日常宝箱未确认领取，停在原地") from exc
                     aim.reset()
                     continue
                 if not f.mounted and (dist <= 8 or prompt or pickup.dismount_ms is not None or pending):
@@ -2438,7 +2554,7 @@ def run_path_test(driver, layouts, avoid, log):
     log(driver.finish_summary)
 
 
-def execute(driver, token, avoid, log, *, test_path=False):
+def execute(driver, token, avoid, log, *, test_path=False, task_ids=()):
     if (
         not isinstance(token, str)
         or len(token) != 32
@@ -2455,7 +2571,7 @@ def execute(driver, token, avoid, log, *, test_path=False):
         return run_path_test(driver, layouts, avoid, log)
     plan = rotation.load()
     driver.mount_mode = plan.mount_mode
-    collector = Collector(feed, avoid, log, plan=plan)
+    collector = Collector(feed, avoid, log, plan=plan, task_ids=task_ids)
     collector.layouts = layouts
     run_worlds(driver, collector)
 

@@ -28,21 +28,80 @@ class HomePageTimeout(TimeoutError):
     """UI confirmation expired. Do not replay a possibly submitted order."""
 
 
-def pause_game(driver):
-    driver.focus_game()
-    frame = driver.wait(
-        lambda f: f.in_battle is False and f.top_page in (MENU, WORLD),
-        timeout=60,
-        any_world=True,
-        msg="未确认脱战或暂停菜单，未开始挂机",
+def play_ui_ready(frame):
+    return (frame.mode == "play" and not frame.capture_active
+            and not frame.network_tip and not frame.network_wait)
+
+
+def paused_menu(frame):
+    # The world behind a paused menu can retain its last combat flag.
+    return frame.top_page == MENU and play_ui_ready(frame)
+
+
+class EntryBattle(Exception):
+    """Raised only before the home button has been clicked."""
+    def __init__(self, frame):
+        self.frame = frame
+
+
+def check_entry(frame):
+    if frame.top_page in (WORLD, MENU) and play_ui_ready(frame) and frame.in_battle is True:
+        raise EntryBattle(frame)
+    return menu_ready(frame)
+
+
+class QuietWorld:
+    """Require fresh, consecutive idle samples after a fight or a character swap."""
+    def __init__(self):
+        self.since = self.last = self.seq = self.world = None
+        self.skills = {}
+
+    def ready(self, frame):
+        now = time.monotonic()
+        if frame.seq == self.seq:
+            return False
+        if self.world != frame.world or self.last is None or now - self.last > .65:
+            self.since = None
+            self.skills.clear()
+        self.last, self.seq, self.world = now, frame.seq, frame.world
+        active = False
+        skills = {}
+        for hero in frame.team:
+            # A benched caster can still deal damage after the opener returns.
+            # Frozen skill IDs alone aren't evidence of an ongoing cast.
+            if hero.skill > 0:
+                skills[hero.entity] = (hero.skill, hero.skill_frame)
+                active |= self.skills.get(hero.entity) != skills[hero.entity]
+            active |= bool(hero.q_active or hero.switching)
+        self.skills = skills
+        if (active or not frame.team or frame.in_battle is not False or frame.top_page != WORLD
+                or not play_ui_ready(frame) or frame.scene not in (0, frame.world) or frame.mount < 0):
+            self.since = None
+            return False
+        if self.since is None:
+            self.since = now
+        return now - self.since >= 1.2
+
+
+def pause_ready(frame):
+    return paused_menu(frame) or (
+        frame.top_page == WORLD and frame.in_battle is False and play_ui_ready(frame)
     )
-    if frame.top_page == WORLD:
-        escape_page(driver, frame, menu_ready, "挂机 · 打开暂停菜单", driver.log)
 
 
 def menu_ready(frame):
-    return (frame.top_page == MENU and frame.in_battle is False and not frame.capture_active
-            and not frame.network_tip and not frame.network_wait)
+    return paused_menu(frame) and frame.in_battle is False
+
+
+def pause_game(driver):
+    driver.focus_game()
+    frame = driver.wait(
+        pause_ready, timeout=60, any_world=True,
+        msg="未确认脱战或暂停菜单，未开始挂机",
+    )
+    if frame.top_page == WORLD:
+        return escape_page(driver, frame, paused_menu, "挂机 · 打开暂停菜单", driver.log)
+    return frame
 
 
 def button(rows, key):
@@ -115,7 +174,7 @@ class Visit:
             self.driver.key(win32con.VK_ESCAPE)
         self.driver.pause(0.45)
 
-    def observe(self, accept, timeout=6, *, stable=None, first=False):
+    def observe(self, accept, timeout=6, *, stable=None, first=False, entry=False):
         end = time.monotonic() + timeout
         last = None
         top = ""
@@ -141,7 +200,11 @@ class Visit:
                 frame = read()
             except (OSError, ValueError):
                 continue
+            if entry:
+                check_entry(frame)
             if frame.in_battle is not False:
+                if entry:
+                    raise HomePageTimeout("家园入口未确认脱战，取消进入")
                 raise RuntimeError("家园操作中未能确认脱战，停止输入")
             if frame.top_page != top:
                 last = None
@@ -203,12 +266,19 @@ class Visit:
 
     def enter(self):
         frame, rows = self.observe(
-            lambda top, rows: top == MENU and any(n == "家园中枢" for n, _, _ in rows)
+            lambda top, rows: top == MENU and any(n == "家园中枢" for n, _, _ in rows),
+            entry=True,
         )
         points = {(x, y) for n, x, y in rows if n == "家园中枢"}
         if len(points) != 1:
             raise RuntimeError("家园中枢入口不唯一，未点击")
-        self.click(frame, points.pop())
+        # Driver.click reads again after moving the pointer, just before button down.
+        def verify(current):
+            return (current.world == frame.world and check_entry(current)
+                    and (current.width, current.height) == (frame.width, frame.height))
+        if not self.driver.click(frame, points.pop(), verify=verify):
+            raise HomePageTimeout("家园入口状态变化，取消点击")
+        self.driver.pause(.55)
         self.hub()
         self.log("家园 · 已确认进入中枢")
 
@@ -277,10 +347,10 @@ class Visit:
             return updated
         return inv
 
-    def leave(self):
+    def leave(self, *, idle=False):
         before, _ = self.hub()
         frame = escape_page(
-            self.driver, before, lambda f: f.in_battle is False and f.top_page in (WORLD, MENU),
+            self.driver, before, lambda f: pause_ready(f) and (idle or f.in_battle is False),
             "家园 · 离开中枢", self.log, timeout_error=HomePageTimeout,
         )
         if frame.top_page == WORLD:
@@ -343,6 +413,21 @@ class HomeCheck:
         self.visit.close()
 
     def check(self, reason, *, idle=False):
+        result = None
+        for attempt in range(2):
+            try:
+                return self._check(reason, idle=idle) or result
+            except EntryBattle as exc:
+                self.log("家园 · 打开中枢前重新进入战斗，取消点击，先处理参战敌人")
+                result = self.driver.finish_before_pause(exc.frame)
+                if idle:
+                    pause_game(self.driver)
+                    result = None
+                if attempt:
+                    self.log("家园 · 再次遇敌，已脱战，本次不再尝试进入中枢")
+        return result
+
+    def _check(self, reason, *, idle):
         if self.retry_after and time.monotonic() < self.retry_after:
             return
         path = DATA / "home_preview.json"
@@ -352,18 +437,15 @@ class HomeCheck:
         expected = MENU if idle else WORLD
 
         def safe(frame):
-            return (
-                frame.in_battle is False
-                and frame.top_page == expected
-                and not frame.network_tip and not frame.network_wait
-                and frame.mode == "play"
-                and not frame.capture_active
-            )
+            return frame.in_battle is False and frame.top_page == expected and play_ui_ready(frame)
 
         try:
             raw = path.read_bytes()
             cfg = json.loads(raw)
-            if not cfg.get("master") or not safe(read()):
+            if not cfg.get("master"):
+                return
+            initial = read()
+            if not safe(initial):
                 return
             if self.visit.reader is None:
                 driver.focus_game()
@@ -375,8 +457,29 @@ class HomeCheck:
             if not work:
                 self.log(f"家园 · {reason} · 收获后仍无可执行任务，跳过中枢")
                 return
-            if not safe(read()) or path.read_bytes() != raw:
+            before = read()
+            if before.world != initial.world:
                 return
+            check_entry(before)
+            if not safe(before) or path.read_bytes() != raw:
+                return
+            if not idle:
+                quiet = QuietWorld()
+                # Do not open the menu while a delayed hit can start a new fight.
+                # Return immediately to the sweep when combat actually resumes.
+                def settled(f):
+                    if f.world == before.world:
+                        check_entry(f)
+                    return not safe(f) or f.world != before.world or quiet.ready(f)
+                driver.wait(settled, after=before.seq, timeout=8, any_world=True,
+                            timeout_error=TimeoutError, msg="等待技能结束和稳定脱战超时")
+                current = read()
+                if current.world != before.world:
+                    return
+                check_entry(current)
+                if not safe(current) or path.read_bytes() != raw:
+                    self.log("家园 · 状态变化，跳过本次检查，交回扫荡复核")
+                    return
         except (OSError, ValueError, KeyError, TimeoutError) as exc:
             self.log(f"家园 · {reason} · 未能复核，跳过本次检查 · {exc}")
             return
@@ -402,8 +505,8 @@ class HomeCheck:
             page = current.top_page
             if origin is not None and current.world != origin:
                 raise RuntimeError("家园 · 恢复时地图已变化，停止输入")
-            if (current.in_battle is not False or current.mode != "play"
-                    or current.capture_active or current.network_wait or current.network_tip or not page):
+            if (not page or not play_ui_ready(current)
+                    or (current.in_battle is not False and not (idle and page == MENU))):
                 last = None
                 continue
             if last is None or page != last.top_page or current.seq == last.seq:
@@ -413,7 +516,7 @@ class HomeCheck:
                 if idle:
                     pause_game(driver)
                     return
-                self.log("家园 · 已确认返回大世界，继续原扫荡路线")
+                self.log("家园 · 已确认返回大世界，交回扫荡复核战斗状态")
                 return current
             if page == MENU:
                 return None if idle else driver.resume_menu(current)
@@ -436,6 +539,7 @@ class HomeCheck:
         try:
             if not idle:
                 frame = read()
+                check_entry(frame)
                 if (
                     frame.in_battle is not False
                     or frame.top_page != WORLD or frame.network_tip or frame.network_wait
@@ -444,7 +548,7 @@ class HomeCheck:
                 ):
                     return
                 origin = frame.world
-                escape_page(driver, frame, menu_ready, "家园 · 打开暂停菜单",
+                escape_page(driver, frame, check_entry, "家园 · 打开暂停菜单",
                             self.log, timeout_error=HomePageTimeout)
             with closing(HomeLabels()) as labels:
                 labels.start()
@@ -458,7 +562,7 @@ class HomeCheck:
                 from home_production import produce
 
                 produce(self.visit, self.visit.collect(), cycle=cycle)
-                self.visit.leave()
+                self.visit.leave(idle=idle)
             if not idle:
                 return driver.resume_menu(read())
         except HomePageTimeout as exc:
@@ -480,8 +584,18 @@ def checkpoint(driver, reason):
 
 def run(driver, home, log):
     try:
-        pause_game(driver)
+        if driver.pause_targets is not None:
+            driver.focus_game()
+            driver.finish_before_pause()
+        frame = pause_game(driver)
+        if frame.in_battle is True:
+            # A hit may land between the final world sample and the menu.
+            driver.finish_before_pause(frame)
+            frame = pause_game(driver)
         log("挂机 · 已确认游戏暂停")
+        if home and not menu_ready(frame):
+            log("挂机 · 暂停菜单仍未确认脱战，跳过本次家园检查，继续计时")
+            return
         if home:
             with closing(HomeCheck(driver, log)) as check:
                 check.check("定时检测", idle=True)

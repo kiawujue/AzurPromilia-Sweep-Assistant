@@ -54,16 +54,23 @@ class Plan:
 
 DEFAULT = Plan(
     (
-        Step(METSA, "q"),
-        Step(METSA, "heavy", delay=0.65),
-        Step(METSA, "e", delay=0.65),
-        Step(MAPLE, "q"),
-        Step(MAPLE, "e", delay=0.65),
-        Step(XIAOYU, "q", delay=0.65),
-        Step(XIAOYU, "e", delay=0.65),
+        Step(METSA, "heavy", hold=1.75, delay=0),
+        Step(METSA, "q", delay=0),
+        Step(METSA, "e", delay=0.5),
+        Step(MAPLE, "q", delay=0),
+        Step(MAPLE, "e"),
+        Step(XIAOYU, "q", switch_delay=0.7, entry_only=True),
+        Step(XIAOYU, "r", delay=4),
+        Step(XIAOYU, "e", delay=0.8),
     ),
-    (Step(XIAOYU, "heavy", delay=0.35),),
+    (
+        Step(XIAOYU, "q"),
+        Step(XIAOYU, "r", delay=4),
+        Step(XIAOYU, "e", delay=0.5),
+        Step(XIAOYU, "heavy", hold=1.3, delay=0),
+    ),
     End("cooldown", METSA),
+    defend=True, counter_time=1.2, auto_break=True, mount_mode="repeat", break_time=0.5,
 )
 
 
@@ -225,12 +232,12 @@ def _decode_plan(data):
         tuple(Step(**v) for v in data["steps"]),
         tuple(Step(**v) for v in data["loop"]),
         End(**data["end"]),
-        data.get("defend", DEFAULT.defend),
-        data.get("counter_time", DEFAULT.counter_time),
-        data.get("auto_break", DEFAULT.auto_break),
+        data.get("defend", Plan.defend),
+        data.get("counter_time", Plan.counter_time),
+        data.get("auto_break", Plan.auto_break),
         tuple(party),
-        data.get("mount_mode", DEFAULT.mount_mode),
-        data.get("break_time", DEFAULT.break_time),
+        data.get("mount_mode", Plan.mount_mode),
+        data.get("break_time", Plan.break_time),
     )
 
 

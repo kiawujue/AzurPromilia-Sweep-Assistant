@@ -34,6 +34,10 @@ class FakeDriver:
     def release_inputs(self):
         pass
 
+    def finish_before_pause(self, frame, *, reason):
+        assert frame.top_page == "pageMainCity" and frame.in_battle is False
+        return frame
+
     def pause(self, delay):
         self.delays.append(delay)
         self.clock += delay
@@ -98,15 +102,45 @@ class BossTests(TestCase):
         checks = []
         def wait_for_exit(predicate, *args, **kwargs):
             if kwargs.get("timeout") == 90:
-                for combat, page in [(True,"pageMainCity"),(False,"pageGetPet")]:
-                    frame.in_battle, frame.top_page = combat, page
-                    self.assertFalse(predicate(frame))
-                frame.in_battle, frame.top_page = False, "pageMainCity"
+                frame.top_page = "pageGetPet"
+                self.assertFalse(predicate(frame))
+                frame.in_battle, frame.top_page = True, "pageMainCity"
             return FakeDriver.wait(d, predicate, *args, **kwargs)
+        def settle(f, *, reason):
+            self.assertTrue(f.in_battle)
+            f.in_battle = False
+            checks.append("combat")
+            return f
         d.wait = wait_for_exit
+        d.finish_before_pause = settle
         with patch.object(bs.home_idle, "checkpoint", side_effect=lambda _, reason: checks.append(reason)):
             self.run_fake(d, ["elite"])
-        self.assertEqual(checks, ["BOSS 扫荡 · 角斗蜥 脱战"]*2)
+        self.assertEqual(checks, ["combat", "BOSS 扫荡 · 角斗蜥 脱战"]*2)
+
+    def test_aggro_interrupts_quota_wait_without_counting_an_unconfirmed_kill(self):
+        boss = next(bs.selected(100, ["elite"]))
+        for spent in (False, True):
+            d = FakeDriver({boss.object_id: 1})
+            d.frame.in_battle = True
+            def settle(f, *, reason):
+                f.in_battle = False
+                if spent:
+                    d.remaining[boss.object_id] = 0
+                return f
+            d.finish_before_pause = Mock(side_effect=settle)
+            visit = bs.Visit(boss, 1)
+            self.assertEqual(bs.confirm(d, visit, 1), spent)
+            d.finish_before_pause.assert_called_once()
+            self.assertEqual(visit.left, 0 if spent else 1)
+
+    def test_unresolved_combat_prevents_home_check(self):
+        d = FakeDriver({})
+        d.frame.in_battle = True
+        d.finish_before_pause = Mock(return_value=d.frame)
+        with (patch.object(bs.home_idle, "checkpoint") as check,
+              self.assertRaisesRegex(RuntimeError, "安全脱战")):
+            bs.home_after_boss(d, next(bs.selected(100, ["elite"])))
+        check.assert_not_called()
 
     def test_lua_protocol_rejects_overflow_missing_or_bad_values(self):
         def read(value):

@@ -1,4 +1,4 @@
-"""One in-memory run, including all of a schedule's short-lived workers."""
+"""Live run summary and read-only replay of the last run on startup."""
 
 import re
 from collections import deque
@@ -19,6 +19,9 @@ from PySide6.QtWidgets import (
 
 from launch import LOG
 from theme import icon
+
+REPLAY_BYTES = 2 * 1024 * 1024
+REPLAY_EVENTS = 1000
 
 COLORS = {
     "任务": "#235fb7", "进度": "#235fb7", "传送": "#235fb7", "战斗": "#235fb7",
@@ -76,6 +79,8 @@ def important(text):
         return ("提醒" if not text.endswith("未确认或跳过 0 个") else "成功", text)
     if text.startswith("未确认宝箱 #"):
         return "错误", text.split("，")[0]
+    if text.startswith("宝箱 #") and "宝箱怪" in text:
+        return "捕捉", text
     if text.startswith("已确认宝箱 #") or re.match(r"宝箱 #\d+ 按 F 后已从", text):
         return "成功", text.split(" · ")[0]
     if text.startswith(("途中发现", "捕捉 ")):
@@ -178,6 +183,37 @@ class RunLog(QFrame):
         self.footer = QLabel("仅保留本次运行的消息，下次启动任务时自动清空。")
         self.footer.setObjectName("hint")
         outer.addWidget(self.footer)
+        self.restore()
+
+    def restore(self):
+        # Never feed past commands to the scheduler, home monitor or live status bar.
+        try:
+            with LOG.open("rb") as source:
+                start = max(0, source.seek(0, 2) - REPLAY_BYTES)
+                source.seek(start)
+                data = source.read(REPLAY_BYTES)
+        except OSError:
+            return
+        if start:
+            data = data.partition(b"\n")[2]
+        events = deque(maxlen=REPLAY_EVENTS)
+        for row in data.decode("utf-8-sig", errors="replace").splitlines():
+            prefix, sep, text = row.partition("  ·  ")
+            if not sep or not re.fullmatch(r"\d{2}:\d{2}:\d{2}  .+", prefix):
+                continue
+            text = text.strip()
+            if not text or text.startswith("@"):
+                continue
+            event = important(text)
+            if not event and prefix.endswith("定时任务"):
+                event = ("任务", text)
+            if event:
+                events.append((*event, prefix[:8]))
+        if events:
+            for event in events:
+                self.add(*event)
+            self.state.setText("上次运行")
+            self.footer.setText(f"已恢复上次运行的最近 {self.count} 条重要消息  ·  新任务开始时自动清空")
 
     def begin(self, title, *, worker=True):
         self.ignores_changed = False
@@ -253,7 +289,7 @@ class RunLog(QFrame):
         )
         bar.setValue(bar.maximum() if self.follow.isChecked() else position)
         self.copy.setEnabled(True)
-        self.footer.setText(f"共 {self.count} 条重要消息  ·  下次启动任务时自动清空")
+        self.footer.setText(f"共 {self.count} 条重要消息  ·  重启后可查看上次运行记录")
 
     def finish(self, message=None, failed=False):
         self.drain(final=True)

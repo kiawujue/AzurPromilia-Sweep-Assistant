@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 import catch_rules as rules
-from catch_page import Cards, CatchPage, Targets
+from catch_page import Cards, CatchPage, Targets, TaskRulePicker
 from scaled_window import ScaledWindow
 
 
@@ -42,6 +42,42 @@ class SpecialCapturePageTests(TestCase):
 
         self.addCleanup(dispose)
         return page
+
+    def test_task_preview_shows_read_only_targets_cards_and_live_rainbow_stock(self):
+        targets = tuple((rules.MIMIC, k) for k in range(1, 6))
+        rule = rules.Rule(targets, (rules.FLAWLESS,), rainbow=True, name="特殊宝箱怪")
+        normal = rules.Rule(((500206, 0),), enabled=True)
+        rows = rules.Rules([rule, normal], any_special=True)
+        stock = {rules.FLAWLESS: 2, rules.RAINBOW: 4}
+        dialog = TaskRulePicker(None, rows, [], stock_source=lambda: stock)
+        self.addCleanup(dialog.close)
+        self.addCleanup(dialog.deleteLater)
+        grid = dialog.grid
+        self.assertEqual([grid.horizontalHeaderItem(i).text() for i in (1, 2, 3)],
+                         ["规则名称与目标", "星结卡优先级", "幻彩抓闪光"])
+        self.assertFalse(grid.findChildren(QPushButton))
+        for col in (1, 2):
+            labels = grid.cellWidget(0, col).findChildren(QLabel)
+            self.assertEqual(sum(not w.pixmap().isNull() for w in labels), 1)
+        def texts(col):
+            return [w.text() for w in grid.cellWidget(0, col).findChildren(QLabel)]
+        self.assertIn("特殊宝箱怪", texts(1))
+        self.assertIn("宝箱怪 · 特殊", texts(1))
+        self.assertIn("纯闪光用幻彩卡", texts(2))
+        self.assertIn("其他特殊 · 先用无瑕卡", texts(2))
+        self.assertIn("剩余 4 张", texts(3))
+        for i in range(2):
+            preview = grid.cellWidget(i, 3).findChild(QCheckBox)
+            self.assertFalse(preview.isEnabled())
+            preview.click()
+            self.assertEqual(preview.isChecked(), rows[i].rainbow)
+        dialog.checks[rule.uid].click()
+        stock[rules.RAINBOW] = 0
+        dialog.refresh_stock()
+        self.assertIn("缺卡按 Esc 暂停", texts(3))
+        self.assertEqual(dialog.selected(), [rule.uid])
+        self.assertFalse(rule.enabled)
+        self.assertTrue(normal.enabled)
 
     def test_editors_are_modal_windows_outside_the_scaled_scene(self):
         host = QWidget()
@@ -164,7 +200,7 @@ class SpecialCapturePageTests(TestCase):
         page.update_item(0, targets=(key,), cards=(1000001,), rainbow=True, enabled=True)
         saved = rules.load(self.path)
         self.assertTrue(saved.any_special)
-        self.assertEqual(rules.active(saved)[key].card_for(key[1], page.stock), 1000009)
+        self.assertEqual(rules.active(saved)[key].card_for(key[1], page.stock), rules.RAINBOW)
         page.special_check.click()
         self.assertEqual(rules.load(self.path), saved)
         original = rules.active(rules.load(self.path))[key]
@@ -200,7 +236,8 @@ class SpecialCapturePageTests(TestCase):
         for rarity in (3, 5):
             self.assertEqual(saved.card_for(rarity, stock), 1000005)
         page.special_check.click()
-        self.assertFalse(rainbow().isEnabled())
+        self.assertTrue(rainbow().isEnabled())
+        self.assertTrue(rainbow().isChecked())
         page.special_check.click()
         self.assertTrue(rainbow().isChecked())
         stock[rules.RAINBOW] = 0
@@ -215,7 +252,7 @@ class SpecialCapturePageTests(TestCase):
         self.assertTrue(rules.load(self.path)[0].rainbow)
         self.assertFalse(page.grid.cellWidget(0, 4).findChild(QCheckBox).isEnabled())
 
-    def test_pure_shiny_protection_needs_no_card_and_yields_to_global_capture(self):
+    def test_pure_shiny_protection_needs_no_card_and_overrides_global_capture(self):
         page = self.page()
         stock = dict.fromkeys(rules.NAMES, 0)
         page.set_frame(SimpleNamespace(cards=stock))
@@ -241,9 +278,9 @@ class SpecialCapturePageTests(TestCase):
         page.set_frame(SimpleNamespace(cards=stock))
         self.assertEqual(card_text("captureStrong"), "仅用幻彩卡")
         page.special_check.click()
-        self.assertFalse(box(2).isEnabled())
-        self.assertEqual(card_text("captureStrong"), "跟随全局设置")
-        self.assertIn("无瑕", card_text("captureSub"))
+        self.assertTrue(box(2).isEnabled())
+        self.assertEqual(card_text("captureStrong"), "仅用幻彩卡")
+        self.assertIn("缺卡按 Esc 暂停", card_text("captureSub"))
         page.special_check.click()
         self.assertTrue(box(2).isChecked())
         self.assertTrue(box(4).isChecked())

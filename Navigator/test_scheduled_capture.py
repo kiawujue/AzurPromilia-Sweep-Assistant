@@ -161,6 +161,34 @@ class ScheduledCaptureTests(TestCase):
             fight.assert_not_called()
             driver.prepare_opener.assert_not_called()
 
+    def test_ordinary_transfer_checks_the_first_complete_destination_scan(self):
+        driver = tracker.Driver.__new__(tracker.Driver)
+        driver.special_routes = tracker.SpecialRoutes()
+        driver.release_inputs = Mock()
+        start = replace(self.frame, seq=70)
+        landing = replace(start, seq=72, group_start=65, rarities={})
+        radar = replace(landing, seq=85, group_start=73, markers={999: None},
+                        groups={999: (self.b.group_id, "1", "C")})
+        driver.transfer_from_map = Mock(return_value=landing)
+        def wait(predicate, **kw):
+            self.assertFalse(predicate(landing))
+            self.assertTrue(predicate(radar))
+            return radar
+        driver.wait = wait
+        self.assertIs(driver.transfer(self.b, start, self.node), radar)
+        self.assertEqual(driver.special_routes.hints, {100: {999: None}})
+
+    def test_late_job_visits_only_new_objects_in_the_marked_world(self):
+        driver = Mock()
+        driver.wait.return_value = self.frame
+        task = dict(cards=rules.task_cards(), routes={"100": [self.plan]},
+                    markers={"100": {"888": None}}, only_new=True)
+        with patch("tracker.capture_station") as capture, patch("home_idle.checkpoint", return_value=None):
+            tracker.run_special_task(driver, task)
+        driver.transfer.assert_not_called()
+        driver.run_sweep.assert_called_once()
+        self.assertEqual(capture.call_args.args[1].object_id, 888)
+
     def test_all_maps_start_here_and_transfer_even_if_first_map_empty(self):
         driver = Mock()
         other = replace(self.b, world=101, line=4)

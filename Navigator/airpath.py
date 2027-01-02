@@ -715,7 +715,7 @@ class Passage:
         if not frame.foot_sweep or frame.mode != "play" or not 2 <= len(self.points) <= (128 if kind=="ROUTES" else 98):
             raise QueryError("query")
         if kind not in ("SWEEP", "CROSS", "FINISH", "STRIDE", "MEND", "OPTIONS", "AHEAD", "GLIDE", "BOARD",
-                        "LAND", "HYBRID", "EXIT", "WALKTO", "SHORTCUT", "PREFIX", "NOSE", "PADS", "PERCH", "REJOIN", "ROUTES"):
+                        "LAND", "HYBRID", "EXIT", "WALKTO", "SHORTCUT", "PREFIX", "NOSE", "PADS", "PERCH", "BESIDE", "REJOIN", "ROUTES"):
             raise QueryError("request")
         if kind == "ROUTES":
             if len(self.points) % 2:
@@ -723,6 +723,10 @@ class Passage:
             return
         if kind == "PERCH" and (not 3 <= len(self.points) <= 51 or any(
                 p.flat(self.points[-1]) > 2.001 or not 0 <= p.y-self.points[-1].y <= 5.001
+                for p in self.points[1:-1])):
+            raise QueryError("request")
+        if kind == "BESIDE" and (not 3 <= len(self.points) <= 51 or any(
+                not 1.2 <= p.flat(self.points[-1]) <= 3.5 or not -3 <= p.y-self.points[-1].y <= 7
                 for p in self.points[1:-1])):
             raise QueryError("request")
         if kind=="NOSE" and len(self.points)!=2:
@@ -758,7 +762,7 @@ class Passage:
         coords += "".join(f" {z.x:.3f} {z.z:.3f} {z.top:.3f} {z.radius:.3f}" for z in self.zones
                           if pts[0].flat(z) <= (225 if self.kind == "SHORTCUT" else 150)+z.radius)
         route_preview.write(SWEEP, f"{self.token} {self.world} {self.kind} {coords}")
-        self.deadline = time.monotonic() + (4 if self.kind in ("SHORTCUT","SWEEP","PREFIX","ROUTES","PERCH") else 10)
+        self.deadline = time.monotonic() + (4 if self.kind in ("SHORTCUT","SWEEP","PREFIX","ROUTES","PERCH","BESIDE") else 10)
 
     def close(self):
         with suppress(OSError):
@@ -824,11 +828,16 @@ class Passage:
                     or any(crosses(p, q, zone) for p, q in pairwise(pts) for zone in self.zones)):
                 raise QueryError("changed")
             return fields[1], pts
-        if self.kind in ("PADS", "PERCH"):
+        if self.kind in ("PADS", "PERCH", "BESIDE"):
             tag, _, bits = data.partition(" ")
-            candidates = self.points[1:-1] if self.kind == "PERCH" else self.points[1:]
-            if tag != self.kind or len(bits) != len(candidates) or set(bits)-{"0", "1"}:
+            candidates = self.points[1:] if self.kind == "PADS" else self.points[1:-1]
+            reasons = {"G":"无地面", "H":"高差", "Z":"避让区", "D":"下降受阻",
+                       "W":"水面", "B":"侧面受阻", "M":"坐骑空间不足"} if self.kind == "BESIDE" else {}
+            if tag != self.kind or len(bits) != len(candidates) or set(bits)-{"0", "1"}-reasons.keys():
                 raise QueryError("query")
+            if reasons and "1" not in bits and len(bits)>1:
+                self.landing_rejections = "、".join(f"{name} {bits.count(key)}" for key,name in reasons.items()
+                                                    if key in bits)
             return [p for p, bit in zip(candidates, bits) if bit == "1"]
         if self.kind=="NOSE":
             fields=data.split()

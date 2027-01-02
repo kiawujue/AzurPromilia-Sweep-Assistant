@@ -3253,29 +3253,56 @@ local function inspectPassage()
         end
         return result
     end
-    if mode=='PERCH' then
+    if mode=='PERCH' or mode=='BESIDE' then
         -- The prompt reaches through walls. Require real support on the
         -- item's level, a clear release column and an open approach on foot.
         if not mounted or #path<3 or #path>51 then return 'ERR request' end
+        local beside=mode=='BESIDE'
         local function usable(p)
-            if (p.x-dockB.x)^2+(p.z-dockB.z)^2>2.001^2
-                or p.y<dockB.y or p.y>dockB.y+5.001 then return false end
+            local gap=(p.x-dockB.x)^2+(p.z-dockB.z)^2
+            if gap>(beside and 3.501^2 or 2.001^2) or (beside and gap<1.199^2)
+                or p.y<dockB.y-(beside and 3.001 or 0)
+                or p.y>dockB.y+(beside and 7.001 or 5.001) then return false,'H' end
             local floor=groundAt(V(p.x,dockB.y,p.z))
-            if not floor or math.abs(floor.y-dockB.y)>.75 or protected(p,floor)
-                or not onFootDrop(p,floor) then return false end
+            if not floor and beside then floor=groundAt(V(p.x,dockB.y-2,p.z)) end
+            if not floor and beside then floor=groundAt(V(p.x,dockB.y-3.1,p.z)) end
+            if not floor then return false,'G' end
+            local drop=dockB.y-floor.y
+            if beside then
+                if drop<-.75 or drop>3.75 or p.y<floor.y then return false,'H' end
+            elseif math.abs(drop)>.75 then return false end
+            if protected(p,floor) then return false,'Z' end
+            if not onFootDrop(p,floor) then return false,'D' end
             budget()
-            if P.Raycast(floor+V(0,1,0),V(0,-1,0),1.05,16,ignore) then return false end
+            if P.Raycast(floor+V(0,1,0),V(0,-1,0),1.05,16,ignore) then return false,'W' end
+            if beside and drop>.75 then
+                -- Check the landing footprint independently of the chest.
+                -- Its own lid and the cart below it can occupy the centre.
+                local dir=V(p.x-dockB.x,0,p.z-dockB.z).normalized
+                local side=V(-dir.z,0,dir.x)*.32
+                local function supported(q)
+                    local rim=groundAt(q)
+                    return rim and math.abs(rim.y-floor.y)<=.45
+                end
+                if not supported(floor+side) or not supported(floor-side) then return false,'G' end
+                local a,b=V(p.x,dockB.y+1.6,p.z),dockB+dir*.95+V(0,1.6,0)
+                if not markerClear(a,b,a,b) then return false,'B' end
+                return inspectFlight({p,p+V(0,.06,0)})=='CLEAR 1','M'
+            end
             -- Test both faces even for a one-sided wall. Pass above the
             -- chest lid / nest so the interactable itself isn't a wall.
             local eye=V(0,1.45,0)
-            if not markerClear(floor+eye,dockB+eye,floor+eye,dockB+eye) then return false end
+            if not markerClear(floor+eye,dockB+eye,floor+eye,dockB+eye) then return false,'B' end
             local mid=groundAt((floor+dockB)*.5)
-            if not mid or math.abs(mid.y-floor.y)>.75 then return false end
-            return inspectFlight({p,p+V(0,.06,0)})=='CLEAR 1'
+            if not mid or math.abs(mid.y-floor.y)>.75 then return false,'G' end
+            return inspectFlight({p,p+V(0,.06,0)})=='CLEAR 1','M'
         end
         local bits={}
-        for i=2,#path-1 do bits[i-1]=usable(path[i]) and '1' or '0' end
-        return 'PERCH '..table.concat(bits)
+        for i=2,#path-1 do
+            local ok,reason=usable(path[i])
+            bits[i-1]=ok and '1' or beside and reason or '0'
+        end
+        return mode..' '..table.concat(bits)
     end
     if mode=='PADS' then
         -- Independent parking candidates, never edges between neighbouring

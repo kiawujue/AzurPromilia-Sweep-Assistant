@@ -7,10 +7,12 @@ from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QAbstractButton,
+    QApplication,
     QButtonGroup,
     QDialog,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QPushButton,
     QSplitter,
     QToolTip,
@@ -324,6 +326,46 @@ class Chart(QWidget, RouteView):
             view.last_active, view.last_selected = active, self.selected
         view.redraw()
 
+    def cache_button(self):
+        button = QPushButton("清空路径缓存")
+        button.setObjectName("soft")
+        button.setCursor(Qt.PointingHandCursor)
+        button.setToolTip("清理固定奇波、普通和精英 BOSS 的飞行与步行路径，可选当前地图或全部地图。")
+        button.clicked.connect(self.clear_paths)
+        return button
+
+    def clear_paths(self):
+        import path_cache
+        parent = dialog_parent(self)
+        world = self.world
+        box = QMessageBox(parent)
+        box.setWindowTitle("清空路径缓存")
+        box.setText(f"清空「{WORLDS[world]}」还是全部地图的路径缓存？")
+        box.setInformativeText("仅清理固定奇波、普通和精英 BOSS 的系统飞行与步行路径。"
+                               "下次预览或扫荡会重新生成，已保存的任务和忽略设置会保留。")
+        current = box.addButton("当前地图", QMessageBox.AcceptRole)
+        all_maps = box.addButton("全部地图", QMessageBox.DestructiveRole)
+        cancel = box.addButton("取消", QMessageBox.RejectRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        choice = box.clickedButton()
+        box.deleteLater()
+        if choice not in (current, all_maps):
+            return
+        worlds = tuple(WORLDS) if choice == all_maps else (world,)
+        try:
+            path_cache.clear(worlds)
+        except path_cache.ERRORS as error:
+            QMessageBox.warning(parent, "未能清空路径缓存", str(error))
+            return
+        for chart in QApplication.allWidgets():
+            if isinstance(chart, Chart) and chart.world in worlds:
+                chart.native_paths = {}
+                chart.redraw()
+        title = "全部地图" if choice == all_maps else WORLDS[world]
+        QMessageBox.information(parent, "路径缓存", f"已清空{title}的路径缓存。")
+
     def enlarge(self):
         dlg = QDialog(dialog_parent(self))
         dlg.map_waypoint = self.waypoint
@@ -341,6 +383,7 @@ class Chart(QWidget, RouteView):
         layout.addLayout(tools)
         tools.addWidget(QLabel("地图"))
         tools.addStretch()
+        tools.addWidget(self.expanded.cache_button())
         if hasattr(self, "point_button"):
             source = self.point_button
             button = self.expanded.point_button = QPushButton(source.text())

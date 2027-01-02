@@ -69,12 +69,23 @@ class ScaleTests(TestCase):
         editor.main.populate(plan.steps * 3)
         editor.loop.populate(plan.loop * 15)
         self.qt.processEvents()
+        timeline = editor.sequence_scroll
+        scroll(timeline, timeline.widget(), editor.main.fields[editor.main.rows[0]][1])
         for grid in (editor.main, editor.loop):
             combo = grid.fields[grid.rows[0]][1]
             action = combo.currentData()
-            scroll(grid, grid.cellWidget(0, 0), combo)
+            timeline.verticalScrollBar().setValue(grid.y())
+            self.qt.processEvents()
+            pos = mapped(combo, combo.rect().center())
+            self.qt.sendEvent(surface, QWheelEvent(
+                QPointF(pos), QPointF(surface.mapToGlobal(pos)), QPoint(), QPoint(0, -120),
+                Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False,
+            ))
+            self.qt.processEvents()
+            self.assertGreater(timeline.verticalScrollBar().value(), grid.y())
             self.assertEqual(combo.currentData(), action)
-            row = next(i for i in grid.rows if 0 <= grid.rowViewportPosition(i) < 120)
+            row = next(i for i in grid.rows if 0 <= grid.rowViewportPosition(i)
+                       + grid.y() - timeline.verticalScrollBar().value() < 120)
             self.assertEqual(grid.cellWidget(row, 0).y(), grid.rowViewportPosition(row))
             delay = grid.fields[row][4]
             QTest.mouseClick(surface, Qt.LeftButton, pos=mapped(delay, delay.rect().center()))

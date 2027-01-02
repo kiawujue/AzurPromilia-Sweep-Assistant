@@ -479,6 +479,36 @@ class WiringTests(TestCase):
 
 
 class MixedTests(TestCase):
+    def test_worker_visits_later_task_on_approach_to_first_priority_target(self):
+        from route_overview import Leg
+
+        pad = model.Node(1000004, 0, 0, 0, 0, "起点")
+        water = stop(2, 100, 0)
+        cat = stop(1, 40, 0)
+        groups = [[Leg(s, pad, [pad, s.point], automatic=True)] for s in (water, cat)]
+        links = list(task_paths.layout(groups, 10, single=True, nodes={pad.id: pad}))
+        self.cfg["chains"] = task_paths.worker_chains(links, {2}, {})
+        self.mix.bind(100, {2: [pad, water.point]})
+        self.mix.available = Mock(return_value=[cat])
+        driver = Mock(capture_only=False)
+        driver.wait.return_value = self.frame
+        mover = Mock(d=driver, departure=True)
+        trace = []
+
+        def insert(driver, frame, extra, avoid):
+            trace.append(extra.ident)
+            return frame
+
+        self.mix.insert = insert
+        with patch.object(tracker, "Travel") as travel:
+            travel.return_value.flown_past = False
+            for _ in range(2):
+                self.mix.prepare_leg(mover, self.frame, 2, water)
+                trace.append(water.ident)
+        # A recovery can repeat the primary leg without repeating its insertion.
+        self.assertEqual(trace, [1, 2, 2])
+        travel.return_value.run.assert_called_once()
+
     def test_shared_landing_uses_linear_runs_and_matching_worker_plan(self):
         from route_overview import Leg
 
@@ -746,9 +776,12 @@ class MixedTests(TestCase):
         mover = Mock(zones=(), departure=True, d=Mock(capture_only=False))
         mover.d.wait.return_value = self.frame
         self.mix.insert = Mock(return_value=self.frame)
-        with patch.object(tracker, "Travel") as travel:
+        rule = catch_rules.Rule((FIRST.key,), enabled=True)
+        with (patch.object(tracker, "Travel") as travel,
+              patch.object(tracker, "capture_settings", return_value=[rule])):
             _, last = self.mix.prepare_leg(mover, self.frame, 2, primary)
             travel.return_value.run.assert_called_once_with()
+            self.assertIs(travel.return_value.keep_for_capture, True)
         self.mix.insert.assert_called_once()
         self.assertEqual(travel.return_value.spot, links[0].stop.point)
         self.assertIsNone(last)
@@ -908,6 +941,66 @@ class MixedTests(TestCase):
             approach.assert_called_once()
             check.assert_called_once_with(driver, "奇波蛋扫荡 · #5 拾取完成")
             self.assertIn(candidate.key,mix.attempted)
+
+    def radar_mix(self):
+        routes = [{"sweep": [1], "family": True, "include_boss": True, "avoid_boss": False}]
+        special = {"cards": catch_rules.task_cards(), "routes": {"100": routes}}
+        mix = tracker.MixedSweep(dict(self.cfg, special=special, pickup_runs={"100": []}),
+                                 self.enterContext(ExitStack()))
+        mix.bind(100, {2: [XYZ(0, 0, 0), XYZ(15, 0, 0)]}, {2: "100:e2"})
+        mix.pickup_before = {2: []}
+        return mix
+
+    def test_landing_adds_marker_to_frozen_pickup_route_once(self):
+        mix = self.radar_mix()
+        start = replace(self.frame, scene=100, seq=21, groups={FIRST.obj: (FIRST.group, "11", "C")})
+        goal = stop(2, 15, 0)
+        mix.plan(start)
+        self.assertNotIn("特殊奇波捕捉", [s.kind for s in mix.candidates])
+        marked = replace(start, seq=33, markers={FIRST.obj: None})
+        mix.insert = Mock(return_value=marked)
+        mover = Mock()
+        mix.prepare_leg(mover, marked, 2, goal)
+        mix.prepare_leg(mover, replace(start, seq=45), 2, goal)
+        mix.insert.assert_called_once()
+        self.assertEqual(mix.insert.call_args.args[2].key, (100, "特殊奇波捕捉", FIRST.obj))
+        self.assertFalse(tracker.station_rare(PAIR, marked))
+        self.assertEqual([s.kind for s in mix.available(replace(start, seq=57))], ["特殊奇波捕捉"])
+        self.assertEqual([s.kind for s in mix.available(replace(self.frame, seq=69, scene=100))], ["奇波扫荡"])
+
+    def test_special_capture_requires_live_slot_and_uses_schedule_cards(self):
+        mix = self.radar_mix()
+        frame = replace(self.frame, scene=100, scanned=True, markers={FIRST.obj: None},
+                        groups={FIRST.obj: (FIRST.group, "11", "C")})
+        rare = next(mix.available(frame))
+        driver = Mock(capture_only=True)
+        def wait(predicate, **kwargs):
+            if not predicate(current):
+                raise kwargs["timeout_error"]()
+            return current
+        driver.wait.side_effect = wait
+        with patch("tracker.capture_station") as capture, patch("tracker.rotation.load", side_effect=AssertionError):
+            current = replace(frame, seq=frame.seq+1)
+            mix.encounter(driver, frame, rare, Mock(), True)
+            capture.assert_not_called()
+            current = replace(current, rarities={FIRST.obj: "02"})
+            mix.encounter(driver, frame, rare, Mock(), True)
+            capture.assert_called_once()
+            self.assertIs(capture.call_args.args[2], mix.cards)
+
+    def test_one_shot_scan_persists_only_in_this_round_and_map(self):
+        from records import SpecialRoutes
+        path = self.folder / "special-routes.json"
+        radar = SpecialRoutes(path, [123, 1])
+        f = replace(self.frame, seq=12, scene=100, markers={FIRST.obj: None},
+                    groups={FIRST.obj: (FIRST.group, "11", "C")})
+        radar.observe(f)
+        radar.observe(replace(f, seq=24, markers={}))
+        loaded = SpecialRoutes(path, [123, 1])
+        self.assertEqual(loaded.hints, {100: {FIRST.obj: None}})
+        self.assertFalse(SpecialRoutes(path, [123, 2]).hints)
+        loaded.observe(replace(f, seq=36, groups={FIRST.obj: (FIRST.group, "00", "L")}))
+        self.assertFalse(SpecialRoutes(path, [123, 1]).hints)
 
     def test_special_chest_and_scan(self):
         routes = [{"sweep": [1], "family": True, "include_boss": True, "avoid_boss": False}]

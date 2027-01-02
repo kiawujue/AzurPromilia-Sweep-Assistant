@@ -44,6 +44,8 @@ class MimicTargets:
 
     def __init__(self, box):
         self.world, self.owner = box.world, box.id
+        self.box = box
+        self.low_strikes = {}
         self.known = set()
         self.task = None
         self.participants = {}
@@ -52,6 +54,28 @@ class MimicTargets:
         self.empty_scans = 0
         self.spawn_until = time.monotonic() + 1.5
         self.cleared = False
+
+    def low_strike(self, frame, mob):
+        """A locked mimic can report a position far below its own open chest."""
+        entity = mob.entity
+        if (frame.world != self.world or frame.in_battle is not True or self.cleared
+                or frame.mount != 0 or frame.grounded is not True or frame.swimming
+                or frame.locked != entity or frame.foes.get(entity, (None,))[0] != self.owner
+                or entity not in self.live or not AIRBORNE_HEIGHT < frame.y - mob.y <= 10
+                or abs(frame.y - self.box.y) > 3.5 or self.box.distance(frame) > 6
+                or math.hypot(mob.x - frame.x, mob.z - frame.z) > 5):
+            return False
+        hp = (frame.target_hp[1] if frame.target_hp and frame.target_hp[0] == entity
+              else frame.enemy_hp.get(entity))
+        if hp is None or hp <= 0:
+            return False
+        # Lock retries and character swaps must not reset the trial. Only
+        # confirmed damage to this exact actor can extend it.
+        now = time.monotonic()
+        previous = self.low_strikes.get(entity)
+        if previous is None or hp < previous[0]:
+            self.low_strikes[entity] = hp, now + 5
+        return now < self.low_strikes[entity][1]
 
     def observe(self, frame):
         if (frame.world != self.world or frame.mode != "play" or not frame.scanned

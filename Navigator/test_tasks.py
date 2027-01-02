@@ -184,7 +184,8 @@ class TaskTests(TestCase):
                 self.assertTrue(start.call_args.kwargs["family"])
                 t.tick()
                 self.assertEqual(t.phase, "finishing")
-                start.assert_called_with(None, pause_only=True, scheduled=True, task_started=t.task_started)
+                start.assert_called_with(None, pause_only=True, scheduled=True, task_started=t.task_started,
+                                         combat_targets=list(tasks.scheduled_stops(t.host, t.items)))
                 t.tick()
                 self.assertFalse(t.active)
                 self.assertEqual(start.call_count, 3)
@@ -197,7 +198,8 @@ class TaskTests(TestCase):
                 t.tick()
                 clock.return_value = 210
                 t.tick()
-                start.assert_called_with(None, pause_only=True, scheduled=True, task_started=t.task_started)
+                start.assert_called_with(None, pause_only=True, scheduled=True, task_started=t.task_started,
+                                         combat_targets=list(tasks.scheduled_stops(t.host, t.items)))
                 t.tick()
                 clock.return_value = 239
                 t.tick()

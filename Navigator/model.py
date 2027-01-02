@@ -3,6 +3,7 @@
 import json
 import os
 import time
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from math import hypot, isfinite
 from pathlib import Path
@@ -17,6 +18,18 @@ READER_ID = "kibo.sweep.session"
 STATE = ROOT / "state" / READER_ID / "nav.txt"
 WORLDS = {100: "新芽山谷", 101: "弗利斯城邦"}
 FORMS = {row["petId"]: row for row in json.loads((BASE / "kibo.json").read_text("utf8"))["forms"]}
+
+
+def family_name(pet):
+    row = FORMS[pet]
+    return row["name"] + ("族" if len(row["chain"]) > 1 else "")
+
+
+# Offline catalogue snapshot of the two random group columns, keyed by world too.
+SPAWN_PERIODS = {
+    (world, obj, gid): period for world, obj, gid, period in
+    json.loads((BASE / "maps/spawn_periods.json").read_text("utf8"))
+}
 MAPS = {100: ("xysg.webp", 11, -44, 2100), 101: ("fls.webp", 600, 600, 2500)}
 ROAMING = {(100, 500220): (200940, 3230), (101, 500313): (200281, 3231)}
 KINDS = {"w": "野外", "b": "首领", "f": "敌对", "r": "随机敌对"}
@@ -171,6 +184,10 @@ class Frame:
     # Native HUD evidence is display-only, independent of route and capture state.
     markers: dict[int, tuple[int, int, int] | None] = field(default_factory=dict)
     inactive_groups: set[int] = field(default_factory=set)
+    completed_groups: set[int] = field(default_factory=set)
+    period: int = 0  # EDayNightType, 0 means no reliable reading.
+    spawn_periods: dict[tuple[int, int], int] = field(default_factory=dict)
+    historical_groups: set[int] = field(default_factory=set)
     swimming: bool | None = None
     airpath: str = ""  # Reader capability / response to this worker's numeric query.
     foot_sweep: bool = False
@@ -392,8 +409,57 @@ def located(s, f):
     return s
 
 
+def spawn_window(s, f):
+    if f and f.world == s.world and f.groups_ready and f.spawn_periods:
+        return f.spawn_periods.get((s.object_id, s.group_id), 0)
+    return SPAWN_PERIODS.get((s.world, s.object_id, s.group_id), 0)
+
+
+SPAWN_LABELS = {0: "时段未知", 1: "仅日间", 2: "仅夜间", 3: "全天"}
+
+
+def spawn_summary(spots, f):
+    """Union alternate groups at a single pad, then count distinct pads."""
+    pads = {}
+    for s in spots:
+        key = s.object_id or s.line
+        mask = (spawn_window(s, f) or 3) if s.object_id else 0
+        pads[key] = pads.get(key, 0) | mask
+    counts = Counter(pads.values())
+    details = " · ".join(f"{SPAWN_LABELS[k]} {counts[k]} 处" for k in sorted(counts))
+    return pads, details
+
+
+def outside_window(s, f):
+    window = spawn_window(s, f)
+    if (not f or not f.groups_ready or f.world != s.world or not window or not f.period
+            or f.period == window or f.mode != "play" or f.scene not in (0, f.world)):
+        return False
+    # A locally loaded pack or actor outranks a sampled clock at a transition.
+    row = f.groups.get(s.object_id)
+    return not (row and row[0] == s.group_id and row[2] == "L"
+                and s.object_id not in f.historical_groups) and not any(
+        owner[:2] == (s.object_id, s.group_id) for owner in f.foes.values()
+    )
+
+
+def spawn_hint(s, f):
+    window = spawn_window(s, f)
+    if not window:
+        return ""
+    names = {0: "时段未知", 1: "白天", 2: "夜间"}
+    period = f.period if f and f.world == s.world else 0
+    return f"仅{names[window]}刷新 · 游戏内{names[period]}"
+
+
 def status_for(s, f):
     state = snapshot(s, f)
+    if (f and f.groups_ready and f.world == s.world and f.mode == "play"
+            and f.scene in (0, f.world) and s.object_id in f.completed_groups
+            and not any(owner[0] == s.object_id for owner in f.foes.values())):
+        return s.group_id, "0" * s.capacity, "C"
+    if outside_window(s, f):
+        return s.group_id, "0" * s.capacity, "C"
     if (s.kind == "日常BOSS" and f and f.world == s.world and f.groups_ready and f.daily_known
             and (not state or state[0] != s.group_id)):
         return s.group_id, "0", "C"
@@ -470,6 +536,8 @@ def refresh_text(s, f, pet=None):
 
 
 def unavailable(s, f, pet=None):
+    if outside_window(s, f):
+        return spawn_hint(s, f)
     if s.conditional and not status_for(s, f):
         return "条件刷新组合尚未确认"
     if alive(s, f, pet) == 0:
@@ -641,6 +709,7 @@ def parse(text):
         raise ValueError("数据帧不完整")
     f = Frame(int(rows[0]), int(w), float(x), float(y), float(z), int(a), int(b), mode)
     members = []
+    periods = set()
     heads = None
     for row in rows[2:-1]:
         tag, *v = row.split("\t")
@@ -831,10 +900,14 @@ def parse(text):
                     gid, slot, code = detail
                     if gid > 0 and slot >= 0 and 0 < code < len(RARITIES):
                         f.markers[obj] = gid, slot, code
-        elif tag == "INACTIVE":
+        elif tag in ("PERIOD", "SELECTED_PERIOD") and v in (["1"], ["2"]):
+            periods.add(int(v[0]))
+        elif tag == "SPAWN" and len(v) == 3 and v[2] in ("1", "2") and all(i.isdecimal() for i in v):
+            f.spawn_periods[int(v[0]), int(v[1])] = int(v[2])
+        elif tag in ("INACTIVE", "COMPLETE"):
             world, obj = map(int, v)
             if world == f.world and obj > 0:
-                f.inactive_groups.add(obj)
+                (f.inactive_groups if tag == "INACTIVE" else f.completed_groups).add(obj)
         elif tag == "RARITY":
             oid, gid, codes = v
             state = f.groups.get(int(oid))
@@ -860,6 +933,8 @@ def parse(text):
             f.groups_ready = True
         elif tag == "SCAN":
             f.scanned = True
+    if f.groups_ready and len(periods) == 1:
+        f.period = periods.pop()
     if not all(
         isfinite(v)
         for item in [f, *f.nodes.values(), *f.monsters.values()]

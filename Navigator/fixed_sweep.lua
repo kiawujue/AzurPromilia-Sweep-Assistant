@@ -29,13 +29,14 @@ local function fixedPoll(state,kind,coords)
         if testWalk and ride then
             if not foot or pos.y-foot.y>6 then return 'NO_WALK' end
         elseif walking and (not foot or not hero.characterMovement.isGrounded) then return 'WAIT' end
+        local params,cache=coords:match('^(.-) | (.+)$')
         local a={}
-        for num in coords:gmatch('%S+') do
+        for num in (params or coords):gmatch('%S+') do
             local value=tonumber(num)
             assert(value and math.abs(value)<=10000)
             a[#a+1]=value
         end
-        assert(#a>=5 and a[4]>0 and a[4]<=6 and a[5]%1==0 and a[5]>=0 and a[5]<=64)
+        assert(#a>=5 and a[4]>0 and a[4]<=7 and a[5]%1==0 and a[5]>=0 and a[5]<=64)
         local first=6+a[5]*3
         local height
         if not walking and (#a-first+1)%4==1 then
@@ -48,6 +49,21 @@ local function fixedPoll(state,kind,coords)
         for i=6,first-1,3 do n.via[#n.via+1]=V(a[i],a[i+1],a[i+2]) end
         for i=first,#a,4 do
             n.zones[#n.zones+1]={x=a[i],z=a[i+1],top=a[i+2],r=a[i+3]}
+        end
+        if cache=='-' then
+            n.record=true
+        elseif cache then
+            n.join=cache:sub(1,2)=='J '
+            if n.join then cache=cache:sub(3) end
+            local nums={}
+            for word in cache:gmatch('%S+') do
+                local v=tonumber(word)
+                if not v or not (math.abs(v)<=10000) or #nums>=1440 then return 'ERR cache' end
+                nums[#nums+1]=v
+            end
+            if #nums<6 or #nums%3~=0 then return 'ERR cache' end
+            n.cached={}
+            for i=1,#nums,3 do n.cached[#n.cached+1]=V(nums[i],nums[i+1],nums[i+2]) end
         end
         state.fixed=n
     end
@@ -66,12 +82,45 @@ local function fixedPoll(state,kind,coords)
             preview=preview,mountedOnly=not not mount,base=path[1],drawn=path,sweep="SWEEP",zones=n.zones,
             pickupEnd=not walking and arrival or nil,pickupRadius=n.radius})
     end
+    -- Splice only the verified foot connection. Keep the rest of the World
+    -- path intact and never authorize T before the support check finishes.
+    local function joinWalk(p,walkLine,protected)
+        local closest,index,point=math.huge
+        for i=2,#p do
+            local d=p[i]-p[i-1]
+            local u=V.Dot(n.origin-p[i-1],d)/math.max(.0001,d.sqrMagnitude)
+            local q=p[i-1]+d*math.max(0,math.min(1,u))
+            local dist=(q-n.origin).magnitude
+            if dist<closest then closest,index,point=dist,i,q end
+        end
+        for i=index-1,math.min(#p,index+5) do
+            local q=i<index and point or p[i]
+            if (q-n.origin).magnitude<=16 and not protected(n.origin,q)
+                    and walkLine(n.origin,q,true) then
+                local path={n.origin}
+                if (q-n.origin).magnitude>.05 then path[#path+1]=q end
+                for k=i+1,#p do
+                    if (p[k]-path[#path]).magnitude>.05 then path[#path+1]=p[k] end
+                end
+                return path
+            end
+        end
+    end
     if not n.path then
         if not n.job then
             local dest=walking and target or arrival
-            local function plan(_,graph,_,_,_,protected,editAir)
+            local function plan(_,graph,_,_,walkLine,protected,editAir)
                 local p
-                if walking then p=graph(n.origin,dest,true,true)
+                if n.cached then
+                    -- Keep live collision handling and arena guards. Do not
+                    -- submit a World or Air query for an accepted polyline.
+                    p=n.cached
+                    if n.join and walking then
+                        p=joinWalk(p,walkLine,protected)
+                        if not p then return 'ERR join' end
+                    end
+                    if not walking then n.guard=protected end
+                elseif walking then p=graph(n.origin,dest,true,true)
                 else
                     p,n.edited,n.pending=editAir(n.origin,dest,n.via,nil,n.retry)
                     if p and #p>2 then
@@ -97,10 +146,12 @@ local function fixedPoll(state,kind,coords)
                     end
                     n.guard=protected
                 end
-                if not p or #p<2 or (p[1]-n.origin).magnitude>1.25
+                local limit=n.join and not walking and 40 or 1.25
+                if not p or #p<2 or (p[1]-n.origin).magnitude>limit
                     or (p[#p]-dest).magnitude>1.25 then return 'ERR incomplete' end
                 for i=2,#p do
                     if protected(p[i-1],p[i]) then return 'ERR zone' end
+                    if n.cached and walking and not walkLine(p[i-1],p[i],true) then return 'ERR cache' end
                 end
                 n.path=p
                 return 'OK'
@@ -110,12 +161,19 @@ local function fixedPoll(state,kind,coords)
         local status=n.job()
         if status=='WAIT' then return status end
         n.job=nil
-        if not n.path then return walking and 'NO_WALK' or 'ERR graph' end
+        if not n.path then
+            if n.join then return 'ERR join' end
+            return walking and 'NO_WALK' or 'ERR graph'
+        end
     end
     local function refreshLine()
         local rows={'G fixed',walking and 'L 8' or 'L 5'}
         for _,q in ipairs(n.path) do
             rows[#rows+1]=string.format('P %.3f %.3f %.3f',q.x,q.y,q.z)
+        end
+        if n.record and #n.path<=480 then
+            n.sample=table.concat(rows,' ',3):gsub('P ','')
+            n.samples=0
         end
         -- The optional caption belongs to the station, never to the steering cursor.
         pcall(function()
@@ -147,6 +205,8 @@ local function fixedPoll(state,kind,coords)
     if testWalk and ride then return 'DISMOUNT' end
     if not n.drive then
         n.drive={active=true,pin=n.origin,ride=ride,progress=t,since=t,lastPos=pos,
+            cachedFlight=n.cached~=nil and not walking,
+            initialJoin=n.join and not walking,
             radius=n.radius,landingHeight=n.height,sweep=true,guard=n.guard,pickupEnd=not walking and arrival or nil}
     end
     local drive=n.drive
@@ -165,12 +225,14 @@ local function fixedPoll(state,kind,coords)
         refreshLine()
     end
     if result=='ERR collision' and not n.retry then
+        if n.cached then return 'ERR cache' end
         n.origin,n.retry=pos,true
+        n.sample=nil
         n.drive,n.path,n.rows,n.guard=nil,nil,nil,nil
         return 'MOVE 0 0 - 0 - 1'
     end
     if result then return result end
     drive.wDown=string.find(ms>0 and after or keys,'W',1,true)~=nil
-    return string.format('MOVE %.2f %.2f %s %d %s %d',dx,dy,keys~='' and keys or '-',
-        ms,after~='' and after or '-',brake)
+    return string.format('MOVE %.2f %.2f %s %d %s %d%s',dx,dy,keys~='' and keys or '-',
+        ms,after~='' and after or '-',brake,drive.pull and ' JOIN' or '')
 end

@@ -14,11 +14,48 @@ from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton, QWidget
 
 import rotation as rot
 from editor import HERO_DIR, PORTRAITS, Editor, avatar
-from test_combat import state
+from test_combat import CLASSIC, state
+
+
+class SystemPlanTests(TestCase):
+    def test_fresh_profile_has_one_scrollable_sequence_and_preserves_loop(self):
+        q = QApplication.instance() or QApplication([])
+        path = Path(self.enterContext(TemporaryDirectory())) / "rotation.json"
+        editor = Editor(None, state(), path)
+        self.addCleanup(editor.close)
+        editor.setAttribute(Qt.WA_DontShowOnScreen)
+        editor.resize(1000, 560)
+        editor.show()
+        q.processEvents()
+        plan = editor.plan()
+        self.assertEqual(plan, rot.load(path))
+        self.assertFalse(path.exists())
+        self.assertEqual([s.action for s in plan.steps], ["heavy", "q", "e", "q", "e", "q", "r", "e"])
+        self.assertEqual(plan.steps[0], rot.Step(rot.METSA, "heavy", 1.75, 0))
+        self.assertEqual([s.action for s in plan.loop], ["q", "r", "e", "heavy"])
+        self.assertEqual(plan.loop[-1], rot.Step(rot.XIAOYU, "heavy", 1.3, 0))
+        self.assertEqual(plan.end, rot.End("cooldown", rot.METSA))
+        self.assertEqual((plan.defend, plan.counter_time, plan.mount_mode), (True, 1.2, "repeat"))
+        self.assertEqual(editor.step_count.text(), "12 步")
+        self.assertEqual(editor.loop.numbers[0].text(), "09")
+        self.assertIs(editor.main.parentWidget(), editor.loop.parentWidget())
+        self.assertEqual(editor.loop_start.y(), editor.main.height())
+        self.assertGreater(editor.sequence_scroll.verticalScrollBar().maximum(), 0)
+        self.assertEqual(editor.loop.verticalScrollBar().maximum(), 0)
+        editor.loop.selectRow(editor.loop.rows[1])
+        self.assertFalse(editor.main.selectedIndexes())
+        editor.main.move_up.click()
+        self.assertEqual(editor.plan().loop[0], plan.loop[1])
+        self.assertEqual(editor.plan().steps, plan.steps)
+        editor.main.insert(0)
+        self.assertEqual(editor.loop.numbers[0].text(), "10")
+        editor.reset_button.click()
+        self.assertEqual(editor.plan(), plan)
 
 
 class PlanEditorTests(TestCase):
     def setUp(self):
+        self.enterContext(patch.object(rot, "DEFAULT", CLASSIC))
         self.q = QApplication.instance() or QApplication([])
         folder = self.enterContext(TemporaryDirectory())
         self.path = Path(folder) / "rotation.json"

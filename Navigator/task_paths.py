@@ -5,7 +5,7 @@ import re
 from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from itertools import pairwise
+from itertools import groupby, pairwise
 from types import SimpleNamespace
 
 from following import XYZ
@@ -317,9 +317,18 @@ def layout(groups, radius, pins=None, snapshot=None, *, single=False, nodes=None
     """A mixed optimization can create new pairs not in either original route."""
     enabled = not terrain_routes.DISABLED.is_file()
     eligible = {id(leg.stop) for group in groups for leg in group if getattr(leg, "automatic", False)}
-    links = _layout(groups, radius, pins, snapshot, single=single, nodes=nodes, edits=edits)
     if single and radius and not edits and not pins:
-        links = map_order(links, lambda link: link.stop.point)
+        # An inserted stop retains its task even if the optimizer changes its
+        # predecessor or landing. Idle breaks must also separate the preview.
+        priority = {id(leg.stop): i for i, group in enumerate(groups) for leg in group}
+        def ordered_blocks():
+            for _, block in groupby((g for g in groups if g), lambda g: getattr(g[0], "block", 0)):
+                routes = _layout(list(block), radius, pins, snapshot, single=single, nodes=nodes, edits=edits)
+                yield from map_order(routes, lambda link: link.stop.point,
+                                     priority=lambda link: priority[id(link.stop)])
+        links = ordered_blocks()
+    else:
+        links = _layout(groups, radius, pins, snapshot, single=single, nodes=nodes, edits=edits)
     for link in links:
         if link.stop.kind == "奇波扫荡" or (single and link.stop.kind == "特殊奇波捕捉"):
             # Keep the supplied overview geometry for the editor. Workers

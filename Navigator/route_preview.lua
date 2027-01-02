@@ -152,7 +152,7 @@ do
                     if z.height==0 then
                         inside=distance2<=z.radius^2
                     else
-                        inside=flat<=z.radius^2 and dy>=0 and dy<=z.height
+                        inside=flat<=z.radius^2 and dy>=z.bottom and dy<=z.height
                             and (not z.core or flat>(z.inner+1e-9)^2)
                     end
                     if z.core then cb:DrawMesh(z.core,z.matrix or s.identity,s.solid,0,0) end
@@ -348,7 +348,7 @@ do
             if leg.zone or (not preview and leg~=scene.legs.fixed) then return end
             local pos=V(x,y,z)
             local shape=kind..':'..r..':'..h..':'..inner
-            local zone={pos=pos,radius=r,height=h,inner=inner}
+            local zone={pos=pos,radius=r,height=h,bottom=FlightLane.bottom(r,h),inner=inner}
             if preview then
                 leg.nearby=leg.nearby or {}
                 leg.shapes=leg.shapes or {}
@@ -361,7 +361,7 @@ do
                 end
                 leg.shapes[shape]=zone
             else leg.zone=zone end
-            local wire,breaks=outline(preview and V(0,0,0) or pos,r,0,h)
+            local wire,breaks=outline(preview and V(0,0,0) or pos,r,zone.bottom,h)
             local function tint(color)
                 line(wire,color,.038,false,leg.meshes,breaks)
                 return leg.meshes[#leg.meshes]

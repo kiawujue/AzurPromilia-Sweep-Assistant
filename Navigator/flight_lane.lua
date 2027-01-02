@@ -13,9 +13,12 @@ function FlightLane.cost(path,a,b)
     for i=2,#path do cost=cost+seconds(path[i-1],path[i]) end
     return cost,cost>seconds(a,b)*1.22+1
 end
+function FlightLane.bottom(radius,height)
+    return radius==7 and height==10 and -2 or 0
+end
 function FlightLane.arrived(delta,radius,height)
     if not height then return delta.magnitude<=radius end
-    return delta.y>=0 and delta.y<=height and delta.x^2+delta.z^2<=radius^2
+    return delta.y>=FlightLane.bottom(radius,height) and delta.y<=height and delta.x^2+delta.z^2<=radius^2
 end
 function FlightLane.clear(U,a,b,guard,finish,reach)
     if guard and guard(a,b) then return false end

@@ -87,6 +87,265 @@ class CaptureTests(TestCase):
         self.runner.inputs.clear.assert_called()
         self.assertFalse(self.runner.completed)
 
+    def test_throw_waits_for_fresh_stationary_positions_after_coasting(self):
+        target = replace(FIRST, side=0, up=0, screen_offset=0)
+        for mount, axis in ((0, "x"), (6, "z"), (6, "y")):
+            with self.subTest(mount=mount, axis=axis):
+                runner = c.Catcher(self.driver, self.options, Mock())
+                runner.riding = bool(mount)
+                runner.inputs = Sim(self.f)
+                runner.steer_walk({ord("W")})
+                # Aim is valid throughout. Repeated motion stamps and continued
+                # coasting after releasing W must not satisfy the still interval.
+                samples = [(1000, .6), (1060, .5), (1120, .4), (1180, .2),
+                           (1240, 0), (1240, 0), (1300, 0), (1360, 0)]
+                runner.sample = Mock(side_effect=[
+                    (replace(self.f, mount=mount, motion_ms=ms, **{axis: pos}),
+                     scan(target, ms=1000 + i * 60))
+                    for i, (ms, pos) in enumerate(samples)
+                ])
+                runner.throw = Mock(side_effect=StopIteration)
+                with patch.object(c, "time", runner.inputs), self.assertRaises(StopIteration):
+                    runner.capture_all()
+                self.assertFalse(runner.inputs.held)
+                runner.throw.assert_called_once()
+                self.assertEqual(runner.sample.call_count, len(samples))
+
+    def test_throw_rejects_moving_mount_airborne_walker_and_stale_motion(self):
+        watch = c.ThrowStability()
+        mount = replace(self.f, mount=6, mount_speed=2.)
+        for t in (1000, 1120, 1240):
+            self.assertFalse(watch.observe(replace(mount, motion_ms=t), t, False))
+        stopped = replace(mount, mount_speed=0., motion_ms=1300)
+        for t in (1300, 1360, 1420, 1480):
+            self.assertFalse(watch.observe(stopped, t, False))
+        self.assertFalse(watch.observe(replace(stopped, motion_ms=1600), 1600, False))
+        self.assertTrue(watch.observe(replace(stopped, motion_ms=1720), 1720, False))
+        for t in (1780, 1900):
+            self.assertFalse(watch.observe(replace(self.f, grounded=False, motion_ms=t), t, False))
+
+    def test_station_return_uses_only_horizontal_distance_and_stops_at_six(self):
+        for mount in (0, 6):
+            with self.subTest(mount=mount):
+                runner = c.Catcher(self.driver, self.options, Mock())
+                runner.riding = bool(mount)
+                runner.walk = Mock()
+                frame = replace(self.f, mount=mount, x=12, z=PAIR.z, y=80)
+                s = scan(FIRST)
+                self.assertFalse(runner.return_to_anchor(frame, s, 0, None))
+                runner.walk.assert_not_called()
+                self.assertTrue(runner.return_to_anchor(replace(frame, x=10, z=PAIR.z+7), s, .1, None))
+                self.assertTrue(runner.return_to_anchor(replace(frame, x=8), s, .2, None))
+                self.assertFalse(runner.return_to_anchor(replace(frame, x=6), s, .3, None))
+                self.assertFalse(runner.returning)
+                self.assertEqual(runner.walk.call_count, 2)
+
+    def test_aimed_mounted_capture_returns_before_descent_or_throw_beyond_twelve(self):
+        runner = self.runner
+        runner.riding = True
+        runner.walk = Mock()
+        runner.throw = Mock()
+        runner.lower_for_aim = Mock(return_value=False)
+        target = replace(FIRST, x=11, side=0, up=0)
+        runner.sample = Mock(side_effect=[
+            (replace(self.f, mount=6, x=x, y=4, z=PAIR.z), scan(target, ms=ms))
+            for x, ms in [(12.01, 1000), (11, 1120), (7, 1240)]
+        ])
+        with patch.object(c, "time", Sim(self.f)), self.assertRaises(StopIteration):
+            runner.capture_all()
+        self.assertEqual(runner.walk.call_count, 3)
+        self.assertTrue(all(call.kwargs["returning"] for call in runner.walk.call_args_list))
+        runner.lower_for_aim.assert_not_called()
+        runner.throw.assert_not_called()
+
+    def test_split_capture_switches_back_to_original_group_before_chasing(self):
+        # 6100087: the two approaches are 36.2 m apart. On switching back
+        # the live actor is 18.5 m from the rider, inside the original group.
+        part = PAIR.sites[0]
+        group = replace(PAIR, members=(part, replace(PAIR.sites[1], x=36.2)))
+        runner = c.Catcher(Mock(spot=part), self.options, Mock(), monitor=True, station=group)
+        runner.riding = True
+        runner.inputs = Sim(self.f)
+        runner.inputs.turn = Mock()
+        runner.walk = Mock()
+        runner.throw = Mock(side_effect=StopIteration)
+        original = replace(FIRST, entity=107737, side=0, up=0)
+        remote = replace(original, slot=1, entity=107744, x=36.2)
+        busy = replace(original, busy=1)
+        back = replace(original, x=11.7)
+        runner.sample = Mock(side_effect=[
+            (replace(self.f, x=x, z=part.z, mount=6, motion_ms=ms,
+                     groups={FIRST.obj: (FIRST.group, mask, "L")}, attackers={remote.entity}),
+             scan(*actors, aimed=aimed, ms=ms))
+            for ms, x, actors, mask, aimed in (
+                (1000, 0, (busy, remote), "11", 0),
+                (1100, 30.3, (busy, remote), "11", 0),
+                (1200, 30.2, (back,), "10", 0),
+                (1300, 19, (back,), "10", 0),
+                (1400, 5.8, (back,), "10", back.entity),
+                (1520, 5.8, (back,), "10", back.entity),
+            )
+        ])
+        with patch.object(c, "time", runner.inputs), self.assertRaises(StopIteration):
+            runner.capture_all()
+        self.assertEqual([call.args[1].x for call in runner.walk.call_args_list], [36.2, 0, 0])
+        self.assertIs(runner.anchor, part)
+        self.assertFalse(runner.returning)
+        runner.throw.assert_called_once()
+
+    def test_near_ordinary_retry_precedes_distant_ordinary_but_keeps_local_rotation(self):
+        runner = c.Catcher(self.driver, self.options, Mock(), monitor=True)
+        other = replace(FIRST, entity=2, slot=1, z=25)
+        runner.retry_shots[FIRST.entity] = c.Throw(FIRST, COMMON, 0)
+        self.assertEqual(runner.select(self.f, scan(FIRST, other))[0], FIRST)
+        near = replace(other, z=8)
+        self.assertEqual(runner.select(self.f, scan(FIRST, near))[0], near)
+        rare = replace(other, rarity=2)
+        self.assertEqual(runner.select(self.f, scan(FIRST, rare))[0], rare)
+
+    def test_approach_brakes_outward_but_permits_travel_towards_the_station(self):
+        runner = self.runner
+        runner.riding = True
+        fast = replace(self.f, x=8, z=PAIR.z, mount=6, mount_speed=10.)
+        outward = replace(FIRST, x=24)
+        inward = replace(FIRST, x=-8)
+        self.assertEqual(runner.approach_distance(fast, outward), 0.)
+        self.assertGreater(runner.approach_distance(replace(fast, mount_speed=0), outward), 0.)
+        edge = replace(fast, x=11.9, mount_speed=0)
+        self.assertEqual(runner.approach_distance(edge, outward), 0.)
+        self.assertGreater(runner.approach_distance(edge, inward), 12.)
+
+    def test_edge_holds_station_and_requires_game_lock_to_throw(self):
+        runner = self.runner
+        runner.riding = True
+        runner.walk = Mock()
+        runner.throw = Mock(side_effect=StopIteration)
+        frame = replace(self.f, x=11, z=PAIR.z, mount=6, mount_speed=0.)
+        target = replace(FIRST, x=25, side=0, up=0)
+        runner.sample = Mock(side_effect=[
+            (replace(frame, motion_ms=ms), replace(scan(target, ms=ms, aimed=aimed), active=active))
+            for ms, active, aimed in [(1000, 0, 0), (1120, 0, 0), (1180, 1, 0),
+                                      (1240, 1, FIRST.entity), (1300, 1, FIRST.entity)]
+        ])
+        with patch.object(c, "time", Sim(self.f)), self.assertRaises(StopIteration):
+            runner.capture_all()
+        runner.walk.assert_not_called()
+        self.driver.key.assert_called_once_with(ord("G"))
+        self.assertEqual(runner.sample.call_count, 5)
+        runner.throw.assert_called_once()
+
+    def test_long_mounted_approach_releases_forward_before_auto_flight(self):
+        runner = self.runner
+        runner.riding = True
+        clock = runner.inputs = Sim(self.f)
+        forward = {ord("W")}
+        with patch.object(c, "time", clock):
+            for t, held in [(0, True), (2.45, True), (2.5, False), (2.55, False),
+                            (2.61, False), (2.66, True)]:
+                clock.t = t
+                runner.steer_walk(forward)
+                self.assertEqual(clock.held, forward if held else set())
+        self.assertEqual(clock.down, [ord("W"), ord("W")])
+
+    def test_mounted_aim_lowers_to_live_actor_then_waits_for_a_fresh_aim(self):
+        runner = self.runner
+        runner.can_ride = True
+        clock = runner.inputs = Sim(self.f)
+        target = replace(FIRST, side=0, up=0, y=3, z=7)
+        steps = iter([(10, False), (5, False), (4.2, False), (3.7, False),
+                      (3.6, False), (3.6, False), (3.6, True), (3.6, True)])
+        actions = []
+
+        def sample():
+            y, active = next(steps)
+            clock.sleep(.09)
+            f = replace(self.f, mount=6, y=y+2, mount_feet=(0, y, 0), mount_floor=False)
+            return f, replace(scan(target, ms=round(clock.t*1000)), active=active)
+
+        def record(action):
+            self.assertFalse(clock.held)
+            actions.append((action, clock.t))
+
+        runner.sample = sample
+        self.driver.key.side_effect = record
+        runner.throw = lambda: record("throw")
+        with patch.object(c, "time", clock), self.assertRaises(StopIteration):
+            runner.run(None, mounted=True)
+        self.assertEqual(clock.down, [vk.VK_CONTROL])
+        self.assertEqual(len(clock.released), 1)
+        self.assertEqual(clock.released[0][0], vk.VK_CONTROL)
+        self.assertEqual([a for a, _ in actions], [ord("G"), "throw"])
+        self.assertGreaterEqual(actions[0][1] - clock.released[0][1], .15)
+
+    def test_descent_stops_on_floor_or_stall_and_does_not_repeat(self):
+        for floor in (False, True):
+            with self.subTest(floor=floor):
+                runner = self.runner
+                clock = runner.inputs = Sim(self.f)
+                high = replace(self.f, mount=6, y=8, mount_floor=False)
+                s = replace(scan(FIRST), active=False)
+                state = c.AimDescent()
+                self.assertTrue(runner.lower_for_aim(high, s, FIRST, 0, state))
+                self.assertEqual(clock.held, {vk.VK_CONTROL})
+                stopped = replace(high, mount_floor=floor)
+                now = .05 if floor else .85
+                self.assertTrue(runner.lower_for_aim(stopped, s, FIRST, now, state))
+                self.assertFalse(clock.held)
+                self.assertFalse(runner.lower_for_aim(stopped, s, FIRST, now+.2, state))
+                self.assertEqual(clock.down, [vk.VK_CONTROL])
+
+    def test_descent_after_switch_waits_for_outstanding_card_and_exits_aim(self):
+        high = replace(self.f, mount=6, y=7, mount_floor=False)
+        runner = self.runner
+        runner.close_mode = Mock()
+        runner.inputs = Sim(high)
+        state = c.AimDescent()
+        still = replace(FIRST, y=6)
+        self.assertFalse(runner.lower_for_aim(high, scan(still), still, 0, state))
+        runner.pending_throws[still.entity] = c.Throw(still, COMMON, 0)
+        self.assertTrue(runner.lower_for_aim(high, scan(SHINY), SHINY, .1, state))
+        runner.close_mode.assert_not_called()
+        runner.pending_throws[still.entity].busy_at = .15
+        self.assertTrue(runner.lower_for_aim(high, scan(SHINY), SHINY, .2, state))
+        runner.close_mode.assert_called_once()
+        self.assertFalse(runner.inputs.held)
+        self.assertTrue(runner.lower_for_aim(high, replace(scan(SHINY), active=False), SHINY, .6, state))
+        self.assertEqual(runner.inputs.held, {vk.VK_CONTROL})
+
+    def test_directly_above_target_descends_before_first_miss_and_respects_exclusions(self):
+        runner = self.runner
+        runner.riding = True
+        runner.inputs = Sim(self.f)
+        frame = replace(self.f, mount=6, forward=(0, 0, 1))
+        target = replace(FIRST, z=0, y=-6)
+        sample = replace(scan(target), active=False, aimed=0)
+        with patch.object(c.boss_avoid, "zones_for", return_value=()):
+            self.assertTrue(runner.lower_for_aim(frame, sample, target, 0, c.AimDescent()))
+            self.assertEqual(runner.inputs.held, {vk.VK_CONTROL})
+        runner.stop_walk()
+        runner.misses[target.entity] = 5
+        descent = c.AimDescent()
+        with patch.object(c.boss_avoid, "zones_for", return_value=(c.boss_avoid.Zone(0, -6, 0),)):
+            self.assertTrue(runner.lower_for_aim(frame, sample, target, 1, descent))
+            self.assertFalse(runner.lower_for_aim(frame, sample, target, 1.2, descent))
+            self.assertTrue(runner.move_after_misses(frame, sample, target, 1.2, None))
+            self.assertFalse(runner.inputs.held)
+            self.assertEqual(runner.inputs.down, [vk.VK_CONTROL])
+
+    def test_losing_mount_during_descent_releases_ctrl_without_throwing(self):
+        runner = self.runner
+        runner.can_ride = True
+        clock = runner.inputs = Sim(self.f)
+        sample = replace(scan(FIRST), active=False, aimed=0)
+        runner.sample = Mock(side_effect=[(replace(self.f, mount=6, y=8), sample), (self.f, sample)])
+        runner.throw = Mock()
+        with patch.object(c, "time", clock), self.assertRaises(c.RetrySegment):
+            runner.run(None, mounted=True)
+        self.assertEqual(clock.down, [vk.VK_CONTROL])
+        self.assertFalse(clock.held)
+        self.driver.key.assert_not_called()
+        runner.throw.assert_not_called()
+
     def test_fifth_miss_repositions_by_height_and_distance(self):
         frame = replace(self.f, mount=6, forward=(0, 0, 1))
         for z, y, expected in [
@@ -95,7 +354,6 @@ class CaptureTests(TestCase):
             (8, 0, {ord("W")}),
             (2, 1.5, {ord("S")}),
             (0, 6, {c.vk.VK_SPACE}),
-            (0, -6, {c.vk.VK_CONTROL}),
         ]:
             with self.subTest(z=z, y=y):
                 target = replace(FIRST, z=z, y=y)
@@ -139,7 +397,7 @@ class CaptureTests(TestCase):
         self.runner.misses[SHINY.entity] = 3
         for i in range(5):
             self.runner.pending_throws[target.entity] = c.Throw(target, COMMON, i)
-            self.runner.reconcile(self.f, sample, i + .3, STOCK)
+            self.runner.reconcile(self.f, sample, i + .41, STOCK)
             self.assertEqual(self.runner.misses[target.entity], i + 1)
         self.runner.close_mode = Mock()
         self.assertTrue(self.runner.move_after_misses(self.f, sample, target, 5, None))
@@ -284,13 +542,102 @@ class CaptureTests(TestCase):
         f = replace(self.f, attackers={first.entity, other.entity}, locked=0)
         runner.sample = Mock(side_effect=[
             (f, scan(first, other, aimed=actor.entity, ms=ms))
-            for actor, ms in [(first,1000), (first,1050), (other,1100), (other,1150)]
+            for actor, ms in [(first,930), (first,1050), (other,1100), (other,1150)]
         ])
         runner.throw = Mock()
         with patch.object(c, "time", Sim(f)), self.assertRaises(StopIteration):
             runner.capture_all(c.rotation.DEFAULT)
         self.assertEqual(runner.throw.call_count, 2)
         self.assertEqual(set(runner.pending_throws), {first.entity, other.entity})
+
+    def test_new_combatant_joins_single_station_while_navigation_lags(self):
+        first = replace(FIRST, side=0, up=0)
+        other = replace(first, entity=2, pet=500051, obj=777, group=900, z=7)
+        idle = replace(other, entity=3, slot=1, z=1)
+        rules = r.active([r.Rule((first.key, other.key), enabled=True)])
+        runner = c.Catcher(Mock(spot=SPOT), rules, Mock(), monitor=True, reserved={777})
+        runner.inputs = Mock()
+        runner.throw = Mock()
+        frame = replace(self.f, in_battle=False, locked=0, attackers=set(), groups={FIRST.obj:(FIRST.group,"1","L")})
+        busy = replace(first, busy=1)
+        runner.sample = Mock(side_effect=[
+            (frame, scan(first, idle, aimed=first.entity, ms=930)),
+            (frame, scan(first, idle, aimed=first.entity, ms=1050)),
+            (frame, replace(scan(busy, other, idle, aimed=other.entity, ms=1100), engaged={other.entity})),
+            (replace(frame, in_battle=True), scan(busy, other, idle, aimed=other.entity, ms=1150)),
+        ])
+        with patch.object(c, "time", Sim(frame)), self.assertRaises(StopIteration):
+            runner.capture_all()
+        self.assertEqual(runner.throw.call_count, 2)
+        self.assertEqual(list(runner.pending_throws), [first.entity, other.entity])
+        self.assertIsNotNone(runner.pending_throws[first.entity].busy_at)
+
+    def test_absent_lock_gives_new_combatant_a_turn_before_first_throw(self):
+        first = replace(FIRST, side=0, up=0)
+        other = replace(first, entity=2, obj=777, z=7, side=1)
+        runner = c.Catcher(self.driver, self.options, Mock(), monitor=True)
+        runner.inputs = Mock()
+        runner.throw = Mock()
+        clock = Sim(self.f)
+        def sample():
+            clock.sleep(.06)
+            if clock.t > 1.15:
+                raise StopIteration
+            actors = (first, other) if clock.t > .25 else (first,)
+            return replace(self.f, attackers={other.entity}), scan(*actors, aimed=0, ms=round(clock.t*1000))
+        runner.sample = sample
+        with patch.object(c, "time", clock), self.assertRaises(StopIteration):
+            runner.capture_all()
+        self.assertIn(other.entity, runner.tracked)
+        runner.throw.assert_not_called()
+
+    def test_misses_rotate_between_actors_despite_retained_aim(self):
+        first = replace(FIRST, side=0, up=0)
+        other = replace(first, entity=2, obj=777, z=7)
+        runner = c.Catcher(self.driver, self.options, Mock(), monitor=True, reserved={777})
+        frame = replace(self.f, attackers={other.entity}, locked=0)
+        s = scan(first, other, aimed=first.entity)
+        runner.pending_throws[first.entity] = c.Throw(first, COMMON, 0)
+        runner.reconcile(frame, s, .41, STOCK)
+        self.assertEqual(runner.select(frame, s, first.entity)[0], other)
+        runner.pending_throws[other.entity] = c.Throw(other, COMMON, .45)
+        runner.reconcile(frame, s, .86, STOCK)
+        self.assertEqual(runner.select(frame, replace(s, aimed=other.entity), other.entity)[0], first)
+
+    def test_miss_waits_four_tenths_from_release_then_reaims_even_with_lock(self):
+        runner = self.runner
+        clock = Sim(self.f)
+        first = replace(FIRST, side=0, up=0, screen_offset=0)
+        events = []
+        def throw():
+            clock.sleep(.065)
+            events.append(("release", clock.t))
+            if len(events) >= 5:
+                raise StopIteration
+        def turn(x, y):
+            self.assertNotEqual((x, y), (0, 0))
+            events.append(("turn", clock.t))
+        def sample():
+            self.assertLess(clock.t, 2)
+            return self.f, scan(first, ms=round(clock.t*1000))
+        runner.sample = sample
+        runner.throw = throw
+        runner.inputs.turn.side_effect = turn
+        with patch.object(c, "time", clock), self.assertRaises(StopIteration):
+            runner.capture_all()
+        self.assertEqual([key for key, _ in events], ["release","turn","release","turn","release"])
+        for i in (1, 3):
+            self.assertGreaterEqual(events[i][1] - events[i-1][1], .4)
+            self.assertLess(events[i][1] - events[i-1][1], .42)
+            self.assertGreater(events[i+1][1] - events[i][1], .065)
+
+    def test_late_hit_before_four_tenths_never_marks_a_miss(self):
+        runner = self.runner
+        runner.pending_throws[FIRST.entity] = c.Throw(FIRST, COMMON, 0)
+        runner.reconcile(self.f, scan(FIRST), .399, STOCK)
+        runner.reconcile(self.f, scan(replace(FIRST, busy=1)), .4, STOCK)
+        self.assertIn(FIRST.entity, runner.pending_throws)
+        self.assertFalse(runner.reaim or runner.misses or runner.retry_shots)
 
     def test_settings_roundtrip(self):
         with TemporaryDirectory() as d:
@@ -370,7 +717,7 @@ class CaptureTests(TestCase):
         empty = STOCK | {r.RAINBOW: 0}
         self.runner.feed = Mock()
         self.runner.feed.read.return_value = replace(scan(FIRST, SHINY, stock=empty), active=0)
-        with self.assertRaisesRegex(c.RainbowEmpty, "闪光驮驮龙族"):
+        with self.assertRaisesRegex(c.RainbowEmpty, "闪光驮驮龙，"):
             self.runner.check_battle(self.f)
         self.runner.inputs.press.assert_not_called()
         for kind in (1, 3, 4, 5):
@@ -379,9 +726,8 @@ class CaptureTests(TestCase):
                 self.runner.select(self.f, scan(target, stock=empty)), (target, COMMON)
             )
         options = r.active(r.Rules([self.rule], any_special=True))
-        self.assertEqual(
-            c.choose(SPOT, options, scan(SHINY, stock=empty), self.f, set()), (SHINY, ODD)
-        )
+        with self.assertRaises(c.RainbowEmpty):
+            c.choose(SPOT, options, scan(SHINY, stock=empty), self.f, set())
 
     def test_empty_rainbow_exits_aim_before_one_confirmed_pause(self):
         self.f.groups[SHINY.obj] = (SHINY.group, "01", "L")

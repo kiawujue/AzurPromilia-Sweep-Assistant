@@ -116,6 +116,20 @@ def cross(driver, frame, world, first):
     return node
 
 
+def boss_hud(boss, frame):
+    return (frame.world == boss.world and frame.scene in (0, boss.world)
+            and frame.top_page == home_idle.WORLD and home_idle.play_ui_ready(frame))
+
+
+def settle_combat(driver, boss):
+    """A cleared boss can leave other attackers or a delayed hit behind."""
+    driver.release_inputs()
+    driver.deadline = time.monotonic() + 180
+    frame = driver.wait(lambda f: boss_hud(boss, f), timeout=90,
+                        msg="BOSS 战后未返回大世界主界面，停止后续操作")
+    return driver.finish_before_pause(frame, reason="BOSS 战后复核")
+
+
 def confirm(driver, visit, before):
     # A finished navigation leg or an empty group alone is not a kill.
     driver.release_inputs()
@@ -123,7 +137,13 @@ def confirm(driver, visit, before):
         data = quota(visit.boss, f)
         return data is not None and data[0] < before
     try:
-        latest = driver.wait(spent, timeout=8, timeout_error=TimeoutError)
+        # Quota updates can lag behind a new fight. Don't stand idle for
+        # the entire sync window when another enemy has already engaged.
+        latest = driver.wait(lambda f: spent(f) or (f.in_battle is True and boss_hud(visit.boss, f)),
+                             timeout=8, timeout_error=TimeoutError)
+        if not spent(latest):
+            settle_combat(driver, visit.boss)
+            latest = driver.wait(spent, timeout=8, timeout_error=TimeoutError)
     except TimeoutError:
         # Some servers update the spent counter only on respawn. Do not stall
         # other visits, and do not authorize another fight on an old count.
@@ -145,11 +165,9 @@ def confirm(driver, visit, before):
 
 def home_after_boss(driver, boss):
     """Run once at a safe world HUD, even if the quota sync is still pending."""
-    driver.release_inputs()
-    driver.deadline = time.monotonic() + 180
-    driver.wait(lambda f: f.world == boss.world and f.mode == "play"
-                and f.in_battle is False and f.top_page == home_idle.WORLD
-                and not f.capture_active, timeout=90, msg="BOSS 战斗后未确认脱战和主界面，停止后续操作")
+    frame = settle_combat(driver, boss)
+    if not boss_hud(boss, frame) or frame.in_battle is not False:
+        raise RuntimeError("BOSS 战后未确认在大世界安全脱战，停止后续操作")
     home_idle.checkpoint(driver, f"BOSS 扫荡 · {boss.name} 脱战")
 
 

@@ -162,6 +162,11 @@ class StationDelegate(QStyledItemDelegate):
             return
         text = QStyleOptionViewItem(option)
         text.state &= ~(QStyle.State_Selected | QStyle.State_HasFocus | QStyle.State_MouseOver)
+        if index.column() == 0 and index.data(Qt.DecorationRole) is not None:
+            # Centre the icon and type as a pair, even in a wide BOSS column.
+            width = text.fontMetrics.horizontalAdvance(index.data()) + text.decorationSize.width() + 16
+            inset = max(0, (text.rect.width() - width) // 2)
+            text.rect = text.rect.adjusted(inset, 0, -inset, 0)
         super().paint(painter, text, index)
 
 

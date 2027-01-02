@@ -112,7 +112,7 @@ class WindowTests(TestCase):
             u.pages.button(8).click()
             p = u.boss_page
             zones = app.route_preview.schedule_geometry(p.chart)[0].partition("\nG nearby\n")[2]
-            self.assertEqual(sum(row.endswith(" 6 10") for row in zones.splitlines()), len(p.rows))
+            self.assertEqual(sum(row.endswith(" 7 10") for row in zones.splitlines()), len(p.rows))
             i = next(i for i,b in enumerate(p.rows) if b.name == "角斗蜥")
             self.assertEqual(p.places.item(i,2).text(), "4 / 5")
             self.assertIs(type(p.places.itemDelegate()), type(u.places.itemDelegate()))

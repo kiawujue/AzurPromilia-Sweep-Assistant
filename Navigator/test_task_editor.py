@@ -70,6 +70,37 @@ class TaskEditorTests(TestCase):
     def row(self, i):
         return self.t.steps.itemWidget(self.t.steps.item(i))
 
+    def test_task_rule_picker_saved_ids_launch_and_isolation(self):
+        rules = tasks.catch_rules
+        t = self.t
+        t.name.setText("局部捕捉")
+        t.items = [[0, tasks.SCAN, 0, "follow"]]
+        self.host.ready_reason = lambda world, **opts: None
+        self.host.frame.mode = "play"
+        self.host.frame.top_page = "pageMainCity"
+        rows = rules.Rules([rules.Rule(((500206, 0),), name="普通"),
+                            rules.Rule(((500206, rules.SHINY),), rainbow=True, name="纯闪光")])
+        def select(dialog):
+            for box in dialog.checks.values():
+                box.click()
+            dialog.accept()
+            return dialog.result()
+        with patch.object(rules, "load", return_value=rows), patch.object(tasks.TaskRulePicker, "exec", select):
+            t.rule_button.click()
+            ids = [r.uid for r in rows]
+            self.assertEqual(t.draft()["capture_rules"], ids)
+            self.assertTrue(t.save())
+            self.assertFalse(any(r.enabled for r in rows))
+            self.assertEqual(tasks.Tasks(self.host, t.file).capture_ids, ids)
+            self.assertEqual(tasks.unpack_task(self.host, tasks.task_document(self.host, t.draft()), [])[0]["capture_rules"], ids)
+            t.load(-1)
+            self.assertNotIn("capture_rules", t.draft())
+            t.load(0)
+            tasks.start.side_effect = None
+            with patch("tasks.background.stop_pressed", return_value=False):
+                t.run()
+            self.assertEqual(tasks.start.call_args.kwargs["capture_rules"], ids)
+
     def test_daily_scan_and_finished_chests_skip_before_launch(self):
         from chests import Daily
 
@@ -309,7 +340,8 @@ class TaskEditorTests(TestCase):
             t.run()
             self.assertTrue(t.active)
             self.assertEqual(t.round, 2)
-            tasks.start.assert_called_once_with(None, pause_only=True, scheduled=True, task_started=t.task_started)
+            tasks.start.assert_called_once_with(None, pause_only=True, scheduled=True, task_started=t.task_started,
+                                             combat_targets=[(500001, None, False, True)])
             t.tick()
             self.assertEqual(t.phase, "waiting")
             now.return_value = 30
@@ -321,7 +353,8 @@ class TaskEditorTests(TestCase):
             t.tick()
             self.assertEqual(t.phase, "refresh")
             t.tick()
-            tasks.start.assert_called_with(None, pause_only=True, scheduled=True, task_started=t.task_started)
+            tasks.start.assert_called_with(None, pause_only=True, scheduled=True, task_started=t.task_started,
+                                             combat_targets=[(500001, None, False, True)])
             self.assertEqual(t.round, 3)
             t.tick()
             now.return_value = 61
@@ -371,7 +404,8 @@ class TaskEditorTests(TestCase):
             t.tick()
             self.assertEqual(tasks.start.call_args.kwargs["pet"], 500206)
             t.tick()
-            tasks.start.assert_called_with(None, pause_only=True, scheduled=True, task_started=t.task_started)
+            tasks.start.assert_called_with(None, pause_only=True, scheduled=True, task_started=t.task_started,
+                                           combat_targets=[(500001, None, False, True), (500206, None, False, True)])
             t.tick()
             self.assertFalse(t.active)
             self.assertIn("已跳过 1 项", t.status.text())
@@ -690,6 +724,82 @@ class TaskEditorTests(TestCase):
             t.tick()
             self.assertFalse(t.active)
 
+    def test_special_after_scan_or_before_eggs_and_idle_boundary(self):
+        from types import SimpleNamespace
+        from records import SpecialRoutes
+        t, host = self.t, self.host
+        t.task_started, t.round = 123, 1
+        host.boss_settings = tasks.Policy()
+        host.kibo = SimpleNamespace(by_world={}, display={})
+        host.catalog = {e.spots[0].line: e.spots[0] for w in model.WORLDS
+                        for e in host.book[w, book.NAME].values()}
+        t.mixed.setChecked(True)
+        cards = tasks.catch_rules.task_cards()
+        t.items = [[0, tasks.SCAN, 0, "daily"], [0, tasks.SPECIAL, 0, cards],
+                   [0, tasks.EGGS, 0, ["EggRare"]], [0, tasks.IDLE, 0, 10], [0, tasks.CHESTS, 0, None]]
+        t.pos = 0
+        self.assertEqual(t.mixed_plan()["special"]["cards"], cards)
+        t.pos = 1
+        self.assertFalse(t.check_new_specials(False))
+        t.pos = 2
+        self.assertEqual(t.mixed_plan()["special"]["cards"], cards)
+        radar = SpecialRoutes(self.tmp / "special-routes.json", [123, 1])
+        f = model.Frame(15, 100, 0, 0, 0, 1920, 1080, "play", groups_ready=True, markers={500001: None})
+        radar.observe(f)
+        tasks.start.side_effect = None
+        t.stopping = False
+        self.assertTrue(t.check_new_specials(False))
+        job = tasks.start.call_args.kwargs["special_task"]
+        self.assertTrue(job["only_new"])
+        self.assertEqual(job["markers"], {"100": {500001: None}})
+        self.assertFalse(t.check_new_specials(False))
+        t.pos = 4
+        self.assertNotIn("special", t.mixed_plan())
+
+    def test_scan_after_special_dispatches_once_before_continuing_queue(self):
+        from types import SimpleNamespace
+        from records import SpecialRoutes
+        t, host = self.t, self.host
+        host.frame.top_page = "pageMainCity"
+        host.ready_reason = lambda world, **opts: None
+        host.kibo = SimpleNamespace(by_world={}, display={})
+        host.catalog = {e.spots[0].line: e.spots[0] for w in model.WORLDS
+                        for e in host.book[w, book.NAME].values()}
+        t.name.setText("落地后复核")
+        row = tasks.catch_rules.Rule(((500206, 2),), rainbow=True)
+        t.set_capture_rules([row.uid])
+        self.enterContext(patch.object(tasks.catch_rules, "load", return_value=tasks.catch_rules.Rules([row])))
+        t.items = [[0, tasks.SPECIAL, 0, tasks.catch_rules.task_cards()],
+                   [0, tasks.SCAN, 0, "follow"], [0, tasks.BOSS, 0, ["daily"]]]
+        t.mixed.setChecked(False)
+        tasks.start.side_effect = None
+        with (patch("tasks.win32api.GetAsyncKeyState", return_value=0),
+              patch("tasks.finished", return_value=True),
+              patch("tasks.win32process.GetExitCodeProcess", return_value=0),
+              patch("route_overview.schedule", return_value=([], []))):
+            t.run()
+            self.assertIn("special_task", tasks.start.call_args.kwargs)
+            self.assertNotIn("capture_rules", tasks.start.call_args.kwargs)
+            t.tick()
+            job = tasks.start.call_args.kwargs
+            self.assertTrue(job["scan_maps"])
+            radar = SpecialRoutes(self.tmp / "special-routes.json", job["itinerary"]["special_round"])
+            radar.observe(model.Frame(15, 100, 0, 0, 0, 1920, 1080, "play",
+                                      groups_ready=True, markers={500001: None}))
+            t.tick()
+            self.assertTrue(tasks.start.call_args.kwargs["special_task"]["only_new"])
+            self.assertNotIn("capture_rules", tasks.start.call_args.kwargs)
+            self.assertEqual(t.pos, 1)
+            t.tick()
+            self.assertEqual(tasks.start.call_args.kwargs["boss_types"], ["daily"])
+            self.assertEqual(tasks.start.call_args.kwargs["capture_rules"], [row.uid])
+            self.assertEqual(t.pos, 2)
+            t.tick()
+            self.assertTrue(tasks.start.call_args.kwargs["pause_only"])
+            t.tick()
+            self.assertFalse(t.active)
+            self.assertEqual(tasks.start.call_count, 5)
+
     def test_radius_change_persists_without_an_editor_or_saved_points(self):
         t = self.t
         t.name.setText("距离")
@@ -749,7 +859,7 @@ class TaskEditorTests(TestCase):
         self.assertFalse(hasattr(t, "route_mode"))
         self.assertFalse(t.save_button.isEnabled())
 
-    def test_auto_order_drives_worker_and_insertions_without_changing_saved_order(self):
+    def test_manual_order_drives_worker_and_insertions_even_when_mixed(self):
         from dataclasses import replace
         from types import SimpleNamespace
         import json
@@ -768,7 +878,7 @@ class TaskEditorTests(TestCase):
             entry.legs[0] = sweep.Leg(point, 1, next(iter(host.pools[100])))
             host.catalog[point.line] = point
             manual.append([100, book.FAMILY, pet, None])
-        t.name.setText("自动排序")
+        t.name.setText("手动排序")
         t.items = manual.copy()
         tasks.start.side_effect = None
         with (patch("tasks.win32api.GetAsyncKeyState", return_value=0),
@@ -778,7 +888,7 @@ class TaskEditorTests(TestCase):
                 tasks.start.reset_mock()
                 t.mixed.setChecked(mixed)
                 t.run()
-                expected = manual[::-1] if mixed else manual
+                expected = manual
                 self.assertEqual(t.items, manual)
                 self.assertEqual(t.execution_items, expected)
                 self.assertEqual(json.loads(t.file.read_text("utf8"))[0]["items"], manual)
@@ -795,25 +905,50 @@ class TaskEditorTests(TestCase):
                 self.assertFalse(t.active)
                 self.assertEqual(t.execution_items, manual)
 
-    def test_mixed_order_uses_map_rows_and_keeps_idle_and_missing_data(self):
+    def test_priority_applies_to_whole_route_including_other_tasks_before_first_target(self):
         from types import SimpleNamespace
+        import route_overview as overview
+        import task_paths
 
-        def legs(start, end, w=100):
-            result = []
-            for x in (start, end):
-                p = model.Spot(w, 0, "目标", "固定", x, x, 0, 0)
-                result.append(SimpleNamespace(stop=SimpleNamespace(point=p), points=[p]))
-            return result
+        t, host = self.t, self.host
+        pad = model.Node(1000004, 0, 0, 0, 0, "起点")
+        north = model.Node(1000015, 0, -200, 0, 400, "北面")
+        host.pools = {100: {p.id: p for p in (pad, north)}}
+        host.kibo = SimpleNamespace(by_world={})
+        host.boss_settings = tasks.Policy()
+        water = model.Spot(100, 500098, "水岩卫", "固定", 1, 100, 0, 0, object_id=1, group_id=1)
+        cat = model.Spot(100, 500118, "落星猫", "固定", 2, 40, 0, 0, object_id=2, group_id=2)
+        other = model.Spot(100, 500118, "落星猫", "固定", 3, -180, 0, 400, object_id=3, group_id=3)
+        host.catalog = {p.line: p for p in (water, cat, other)}
+        host.book[100, book.FAMILY] = {
+            water.pet: book.Entry([water], set(), [sweep.Leg(water, 1, pad.id)]),
+            cat.pet: book.Entry([cat, other], set(), [sweep.Leg(cat, 1, pad.id), sweep.Leg(other, 1, north.id)]),
+        }
+        t.items = [[100, book.FAMILY, p.pet, None] for p in (water, cat)]
+        t.task_started, t.round, t.pos = 123, 1, 0
+        t.radius.setValue(10)
+        t.mixed.setChecked(True)
 
-        items = [[0, tasks.CHESTS, 0, None], [0, tasks.EGGS, 0, ["EggSpecial"]],
-                 [0, tasks.BOSS, 0, ["elite"]], [101, book.FAMILY, 500518, None],
-                 [0, tasks.IDLE, 0, 20], [0, tasks.SCAN, 0, "daily"], [100, book.FAMILY, 500001, None]]
-        routes = {100: {0: legs(60, 60), 1: legs(3, 69), 2: legs(8, 8), 6: legs(0, 0)},
-                  101: {3: legs(0, 0, 101)}}
-        result = tasks.mixed_order(items, routes, self.host.frame)
-        self.assertEqual(result, [items[i] for i in (1, 2, 0, 3, 4, 6, 5)])
-        self.host.frame.world = 101
-        self.assertEqual(tasks.mixed_order(items, routes, self.host.frame)[0], items[3])
+        def preview():
+            groups, errors = overview.schedule(host, t.items, 100, mixed=True)
+            self.assertFalse(errors)
+            links = task_paths.layout(groups, 10, single=True, nodes=host.pools[100])
+            return [(link.node.id if link.node else None, link.stop.ident) for link in links]
+
+        self.assertEqual(preview(), [(pad.id, 2), (None, 1), (north.id, 3)])
+        plan = t.mixed_plan([1])
+        self.assertEqual(plan["visit_order"], [1])
+        chain = plan["chains"]["1"]
+        self.assertEqual(chain["node"], pad.id)
+        self.assertEqual([line for line, _ in chain["before"]], [2, 1])
+        self.assertFalse(chain["departures"])
+        self.assertIn(2, [row[0] for row in plan["stops"]])
+        t.reorder(1, 0)
+        self.assertEqual(preview()[0], (north.id, 3))
+        t.reorder(0, 1)
+        t.items.insert(1, [0, tasks.IDLE, 0, 30])
+        self.assertEqual(preview(), [(pad.id, 1), (north.id, 3), (pad.id, 2)])
+        self.assertFalse(t.mixed_plan([1])["stops"])
 
     def test_save_requires_a_changed_complete_task(self):
         t = self.t

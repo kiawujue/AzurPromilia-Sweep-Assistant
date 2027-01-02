@@ -16,6 +16,7 @@ import tracker
 import travel
 from mixed_sweep import Stop
 from sweep_progress import slot_of
+from test_catching import FIRST, COMMON, ODD, scan
 from test_combat import default_plan_book, state
 
 
@@ -60,6 +61,183 @@ class TaskCombatTests(TestCase):
                        groups={**f.groups, 6101682: (5184, bits, "L")},
                        monsters={e: m for e, m in f.monsters.items() if e not in dead},
                        foes={e: k for e, k in f.foes.items() if e not in dead})
+
+    def test_round_end_late_skill_aggro_clears_task_first_then_attackers_before_escape(self):
+        d = object.__new__(tracker.Driver)
+        d.pause_targets = self.targets
+        d.spot, d.deadline = None, 100
+        d.guard, d.focus_game, d.release_lock, d.release_inputs = Mock(), Mock(), Mock(), Mock()
+        d.prepare_opener = lambda plan, f, **kwargs: f
+        d.begin_pause = Mock(return_value="pageMainCity")
+        d.confirm_pause = Mock(return_value=True)
+        events = []
+        d.key = lambda key: events.append(("key", key))
+        f = replace(self.frame, top_page="pageMainCity", scene=100, grounded=True)
+        idle = replace(f, in_battle=False, locked=99, attackers=set())
+        # First frame says idle. The previous caster still has an active
+        # skill, and a delayed hit on two scheduled members restarts combat.
+        casting = replace(idle, team=(*idle.team[:-1], replace(idle.team[-1], q_active=1)))
+        remaining = replace(self.after(94715), top_page="pageMainCity", scene=100)
+        other = replace(self.after(94715,94722), top_page="pageMainCity", scene=100)
+        frames = iter([idle, casting, casting, casting, f, remaining, other, idle, idle] + [idle]*8)
+        clock = [0.]
+        def wait(*a, **kw):
+            clock[0] += .5
+            return replace(next(frames), seq=int(clock[0]*2))
+        d.wait = wait
+        def battle(run):
+            events.append(("fight", run.attacker))
+        with (patch.object(tracker.time, "monotonic", side_effect=lambda: clock[0]),
+              patch.object(tracker.Battle, "run", battle),
+              patch.object(rotation, "load", return_value=rotation.DEFAULT)):
+            with tracker.sweep_session(d, scheduled=True, pause_only=True):
+                pass
+        self.assertEqual(events, [("fight",94715), ("fight",94722), ("fight",99),
+                                  ("key",tracker.wc.VK_ESCAPE)])
+        self.assertGreaterEqual(clock[0], 6)
+        self.assertIsNone(d.spot)
+        d.confirm_pause.assert_called_once()
+
+    def test_mixed_daily_boss_disappears_then_late_aggro_is_cleared_before_resuming(self):
+        import boss_sweep
+        boss, = model.daily_heads(100, "10001646,9105,500820,1,100,5")
+        point = boss_sweep.site(boss)
+        stop = Stop("BOSS 扫荡", point, point.line, boss, True, True)
+        self.enterContext(patch.dict(model.DAILY_BOSSES, {100: (boss,)}))
+        d = self.driver
+        d.deadline, d.pause_targets, d.auto_resume = 180, self.targets, True
+        d.finish_before_pause = tracker.Driver.finish_before_pause.__get__(d)
+        mix = object.__new__(tracker.MixedSweep)
+        mix.completed = set()
+        idle = replace(self.frame, scene=100, top_page="pageMainCity", grounded=True,
+                       in_battle=False, attackers=set(), daily_known=True, locked=94715)
+        fight = replace(idle, in_battle=True, attackers={99})
+        clock, events = [0.], []
+        # Approach, quota confirmation and first HUD sample all appear idle.
+        frames = iter([idle, idle, idle, fight] + [idle] * 12)
+        def wait(predicate=lambda f: True, **kw):
+            clock[0] += .4
+            f = replace(next(frames), seq=round(clock[0]*10))
+            self.assertTrue(predicate(f))
+            return f
+        d.wait.side_effect = wait
+        def cleared(*args, **kwargs):
+            model.DAILY_BOSSES[100] = ()
+            self.assertFalse(tracker.boss_site(point))
+            return True
+        def battle(run):
+            events.append(run.attacker)
+        mix.verify_stop = Mock(return_value=(point, idle))
+        with (patch.object(tracker.time, "monotonic", side_effect=lambda: clock[0]),
+              patch.object(tracker, "Travel"), patch.object(tracker, "eligible"),
+              patch.object(tracker, "site_count", return_value=1),
+              patch.object(tracker, "fight_site", side_effect=cleared),
+              patch.object(tracker, "leave_cleared_station") as depart,
+              patch.object(tracker.Battle, "run", battle),
+              patch.object(rotation, "load", return_value=rotation.DEFAULT),
+              patch("home_idle.checkpoint", side_effect=lambda *_: events.append("home"))):
+            current = mix.insert(d, idle, stop, True)
+        self.assertEqual(events, [99, "home"])
+        depart.assert_not_called()
+        self.assertIs(d.spot, self.start)
+        self.assertFalse(current.in_battle)
+        self.assertFalse(d.departing)
+        d.key.assert_not_called()
+
+    def test_standalone_boss_still_in_combat_uses_verified_attackers_before_next_leg(self):
+        import boss_sweep
+        d = self.driver
+        p = self.start
+        boss, = model.daily_heads(100, f"10001646,9105,500820,{p.x},{p.y},{p.z}")
+        self.enterContext(patch.dict(model.DAILY_BOSSES, {100: (boss,)}))
+        point = boss_sweep.site(boss)
+        current = replace(self.frame, top_page="pageMainCity", in_battle=False, attackers=set(),
+                          groups={point.object_id: (point.group_id, "1", "L")},
+                          monsters={7: model.Monster(7, point.pet, p.x, p.y, p.z)},
+                          foes={7: slot_of(point)}, locked=0, daily_known=True)
+        d.wait.side_effect = lambda *a, **kw: current
+        d.transfer.return_value = current
+        def clear(*a, **kw):
+            nonlocal current
+            model.DAILY_BOSSES[100] = ()
+            current = replace(self.frame, top_page="pageMainCity", attackers={99},
+                              groups={point.object_id: (point.group_id, "0", "L")})
+            return True
+        def settle(f, *, reason):
+            self.assertEqual(f.attackers, {99})
+            return replace(f, in_battle=False, attackers=set())
+        d.finish_before_pause.side_effect = settle
+        with (patch.object(tracker, "Travel"), patch.object(tracker, "fight_site", side_effect=clear),
+              patch.object(tracker, "leave_cleared_station") as depart):
+            tracker.Driver.run_sweep(d, [point.line], point.pet, scheduled=True,
+                                     include_boss=True, avoid_boss=True, boss_target=point)
+        d.finish_before_pause.assert_called_once()
+        depart.assert_not_called()
+
+    def test_home_menu_combat_returns_to_world_before_fighting_and_restores_route(self):
+        d = object.__new__(tracker.Driver)
+        d.pause_targets = self.targets
+        d.spot, d.deadline, d.departing, d.auto_resume = self.start, 100, True, True
+        d.guard, d.release_inputs = Mock(), Mock()
+        fight = replace(self.frame, top_page="pageMainCity", scene=100, grounded=True)
+        menu = replace(fight, top_page="pageMainMenu")
+        idle = replace(fight, in_battle=False, attackers=set())
+        d.resume_menu = Mock(return_value=fight)
+        frames = iter(replace(idle,seq=i) for i in range(100,108))
+        clock = [0.]
+        def wait(**kw):
+            clock[0] += .4
+            return next(frames)
+        d.wait = wait
+        def cleanup(*args, **kwargs):
+            d.resume_menu.assert_called_once_with(menu)
+            self.assertIs(args[4], fight)
+            self.assertFalse(d.auto_resume)
+            self.assertFalse(d.departing)
+            return idle
+        with (patch.object(tracker.time,"monotonic",side_effect=lambda:clock[0]),
+              patch.object(tracker,"finish_combat",side_effect=cleanup) as combat,
+              patch.object(rotation,"load",return_value=rotation.DEFAULT)):
+            final = d.finish_before_pause(menu)
+        combat.assert_called_once()
+        self.assertFalse(final.in_battle)
+        self.assertGreaterEqual(clock[0], 1.2)
+        self.assertIs(d.spot, self.start)
+        self.assertTrue(d.auto_resume and d.departing)
+
+    def test_failed_home_cleanup_never_calls_failure_pause(self):
+        d = self.driver
+        with self.assertRaises(tracker.PauseCombatFailed), tracker.sweep_session(d):
+            raise tracker.PauseCombatFailed("仍在战斗")
+        d.begin_pause.assert_not_called()
+        d.key.assert_not_called()
+
+    def test_pause_ignores_neutral_lock_and_picks_up_new_aggro(self):
+        choose = tracker.PauseAttackers(self.targets)
+        f = replace(self.frame, locked=99, attackers=set())
+        self.assertIsNone(choose(f))
+        self.assertEqual(choose(replace(f, attackers={99}))[0], 99)
+        self.assertEqual(choose(replace(f, attackers={94722}))[0], 94722)
+        self.assertEqual(choose(replace(f, attackers={99}, enemy_hp={94722:0}))[0], 99)
+
+    def test_pause_without_verified_attacker_times_out_without_esc(self):
+        d = object.__new__(tracker.Driver)
+        d.pause_targets = self.targets
+        d.spot, d.deadline = None, 100
+        d.guard, d.focus_game, d.release_inputs, d.key = Mock(), Mock(), Mock(), Mock()
+        d.begin_pause = Mock()
+        clock = [0.]
+        def wait(*a, **kw):
+            clock[0] += 1
+            return replace(self.frame, top_page="pageMainCity", seq=int(clock[0]), attackers=set())
+        d.wait = wait
+        with (patch.object(tracker.time, "monotonic", side_effect=lambda: clock[0]),
+              self.assertRaisesRegex(tracker.CombatStalled, "未自动暂停"),
+              tracker.sweep_session(d, scheduled=True, pause_only=True)):
+            pass
+        d.begin_pause.assert_not_called()
+        d.key.assert_not_called()
+        self.assertIsNone(d.combat_end)
 
     def test_scheduled_and_mixed_clear_both_actors_before_departing(self):
         for mixed in (False, True):
@@ -202,6 +380,39 @@ class TaskCombatTests(TestCase):
         targets.add(model.singles(area)[1], form, groups)
         self.assertEqual(self.departure().choose(self.frame)[0], 94722)
 
+    def test_task_capture_accepts_only_selected_participants_even_when_all_attack(self):
+        area, form, groups = self.regular[0]
+        targets = self.driver.sweep_progress.targets = tracker.SweepTargets()
+        targets.add(area, form, groups, {area.line})
+        targets.add(model.singles(area)[1], form, groups)
+        def actor(entity):
+            mob = self.frame.monsters[entity]
+            obj, group, slot = self.frame.foes[entity]
+            return replace(FIRST, entity=entity, pet=mob.pet, obj=obj, group=group,
+                           slot=slot, x=mob.x, y=mob.y, z=mob.z)
+        sibling, selected, other = map(actor, (94715, 94722, 99))
+        local = tracker.catch_rules.Rule((selected.key,), (COMMON,))
+        saved = tracker.catch_rules.Rules([local])
+        def catcher():
+            settings = tracker.catch_rules.for_task(saved, [local.uid])
+            return tracker.Catcher(self.driver, tracker.catch_rules.active(settings), Mock(), monitor=True)
+        runner = catcher()
+        self.assertEqual(runner.select(self.frame, scan(other, sibling, selected, aimed=other.entity)),
+                         (selected, COMMON))
+        self.assertIsNone(runner.select(self.frame, scan(other, sibling))[0])
+        # A cleanup fight changes driver.spot to the bystander. It is still
+        # absent from the scheduled roster, even when it is the current lock.
+        self.driver.spot = self.other
+        bystander = replace(self.frame, locked=other.entity, attackers={other.entity},
+                            monsters={other.entity: self.frame.monsters[other.entity]})
+        self.assertIsNone(catcher().select(bystander, scan(other))[0])
+        self.assertFalse(catcher().needs_feed(bystander))
+        self.assertFalse(catcher().conflict(bystander, scan()))
+        # A global rule for this family retains its own card on non-task actors.
+        saved.append(tracker.catch_rules.Rule((selected.key,), (ODD,), enabled=True))
+        self.assertEqual(catcher().select(bystander, scan(other)), (other, ODD))
+        self.assertEqual(catcher().select(self.frame, scan(selected)), (selected, COMMON))
+
     def test_late_task_arrival_interrupts_takeoff(self):
         d = self.driver
         mover = travel.Travel(d, Mock(), transit=True)
@@ -242,10 +453,11 @@ class TaskCombatTests(TestCase):
             for mixed in (None, {"round": [1, 1], "radius": 10, "stops": []}):
                 with self.subTest(mixed=bool(mixed)):
                     launch.start(self.start.line, scheduled=True, combat_targets=self.rows,
-                                 mixed=mixed, task_started=1)
+                                 mixed=mixed, task_started=1, capture_rules=["a" * 32])
                     flags = start.call_args.kwargs["lpParameters"].split()
                     d = Mock()
                     with patch("sys.argv", flags), tracker.sweep_session(d, scheduled=True):
+                        self.assertEqual(tracker.task_payload("--capture-rules", "rules"), ["a" * 32])
                         self.assertEqual(d.scheduled_stops[0][0], self.pair)
                         if mixed:
                             self.assertTrue(d.mixed.targets(self.frame, 94715, self.frame.monsters[94715]))

@@ -42,13 +42,15 @@ class PickupRecoveryTests(TestCase):
             mover.keys.assert_not_called()
             self.assertTrue(mover.fixed_interaction(replace(f, mount_feet=(11,102,0))))
             self.assertFalse(mover.fixed_interaction(replace(f, mount_feet=(14,102,0))))
-            # Only the four directions on the open side of #10001258 fit.
+            # Only the open side of #10001258 fits, regardless of sample order.
             def probe(frame, points, mode):
+                if mode == "BESIDE":
+                    return frame, []
                 if mode == "PERCH":
                     if len(points) == 3:
                         return frame, []
                     self.assertEqual(len(points), 50)
-                    return frame, points[10:14]
+                    return frame, [p for p in points[1:-1] if p.x < -.4 and p.z < -.9]
                 self.assertEqual(mode, "SHORTCUT")
                 start, end = points
                 self.assertLess(end.x, -.4)
@@ -72,6 +74,93 @@ class PickupRecoveryTests(TestCase):
             self.assertFalse(allowed(f))
             self.assertFalse(allowed(replace(safe, mount_speed=2)))
             mover.d.key.assert_not_called()
+
+    def test_cart_uses_verified_side_beyond_normal_radius_and_rechecks_after_flight(self):
+        pickup = chests.PickupInput(self.box, 8)
+        mover, f, sample = self.hovering(pickup)
+        def probe(frame, points, mode):
+            if mode == "PERCH":
+                return frame, []
+            if mode == "BESIDE":
+                request = airpath.Passage(frame, points, kind=mode)
+                request.deadline = float("inf")
+                bits = "".join("1" if p.x > 2.6 else "0" for p in points[1:-1])
+                answer = replace(frame, airpath=request.token+" BESIDE "+bits)
+                return frame, request.check(answer)
+            self.assertEqual(mode, "SHORTCUT")
+            return frame, airpath.PassagePlan(tuple(points))
+        mover.passage_query = Mock(side_effect=probe)
+        mover.track_chest_path = Mock(return_value=f)
+        pickup.land(mover, f, sample)
+        mover.dismount.assert_not_called()
+        end = mover.track_chest_path.call_args.args[0].end
+        self.assertGreater(end.x, 2.6)
+        self.assertLessEqual(end.flat(self.box), 3.5)
+        safe = replace(f, mount_feet=(end.x,106.5,end.z), motion_ms=1700)
+        pickup.hover = (1400,end.x,end.z)
+        self.assertFalse(pickup.can_land(safe, sample))
+        self.assertIs(pickup.land(mover, safe, sample), self.top)
+        allowed = mover.dismount.call_args.kwargs["only_if"]
+        self.assertTrue(allowed(safe))
+        self.assertFalse(allowed(f))
+        self.assertFalse(allowed(replace(safe, mount_speed=1)))
+        mover.d.key.assert_not_called()
+        self.assertFalse(pickup.ready_on_foot(self.top, sample))
+        self.assertTrue(pickup.ready_on_foot(self.top, replace(sample, ms=2000)))
+
+    def test_mimic_uses_current_low_hover_from_either_side_only_with_fresh_support(self):
+        for sign in (-1, 1):
+            pickup = chests.PickupInput(self.box, 2)
+            mover, f, sample = self.hovering(pickup)
+            sole = (1.677*sign, 99.2, -2.036*sign)
+            f = replace(f, mount_feet=sole)
+            pickup.hover = (1000, sole[0], sole[2])
+            def check(frame, points, mode):
+                self.assertEqual(mode, "BESIDE")
+                request = airpath.Passage(frame, points, kind=mode)
+                request.deadline = float("inf")
+                return frame, request.check(replace(frame, airpath=request.token+" BESIDE 1"))
+            mover.passage_query = Mock(side_effect=check)
+            self.assertIs(pickup.land(mover, f, sample), self.top)
+            self.assertTrue(mover.dismount.call_args.kwargs["only_if"](f))
+            self.assertFalse(pickup.can_land(f, sample))
+
+    def test_mimic_surveys_full_area_and_tries_another_height_if_route_blocked(self):
+        pickup = chests.PickupInput(self.box, 2)
+        mover, f, sample = self.hovering(pickup)
+        batches = []
+        def check(frame, points, mode):
+            if len(points) == 3 or mode == "PERCH":
+                return frame, []
+            if mode == "BESIDE":
+                batch = points[1:-1]
+                batches.append(batch)
+                self.assertEqual(len({round(p.flat(self.box),3) for p in batch}), 48)
+                self.assertEqual({(p.x>0,p.z>0) for p in batch},
+                                 {(True,True),(False,False),(True,False),(False,True)})
+                return frame, [p for p in batch if p.x < -2 and p.z > .4]
+            self.assertEqual(mode, "SHORTCUT")
+            if len(batches) == 1:
+                raise airpath.QueryError("blocked")
+            return frame, airpath.PassagePlan(tuple(points))
+        mover.passage_query = Mock(side_effect=check)
+        mover.track_chest_path = Mock(return_value=f)
+        pickup.land(mover, f, sample)
+        self.assertEqual(len(batches), 2)
+        self.assertNotEqual(batches[0][0].y, batches[1][0].y)
+        self.assertGreater(batches[0][0].flat(batches[1][0]), .1)
+        self.assertIn(mover.track_chest_path.call_args.args[0].end, batches[1])
+        mover.dismount.assert_not_called()
+
+    def test_rejection_codes_are_diagnostic_only(self):
+        mover, f, sample = self.hovering(chests.PickupInput(self.box, 2))
+        start = chests.XYZ(*f.mount_feet)
+        request = airpath.Passage(f, [start]*8+[chests.XYZ(0,100,0)], kind="BESIDE")
+        request.deadline = float("inf")
+        self.assertEqual(request.check(replace(f,airpath=request.token+" BESIDE GHZDWBM")), [])
+        self.assertIn("下降受阻 1", request.landing_rejections)
+        with self.assertRaises(airpath.QueryError):
+            request.check(replace(f,airpath=request.token+" BESIDE GHZDW?1"))
 
     def test_blocked_turn_uses_checked_slide_and_reprobes_before_landing(self):
         pickup = eggs.EggInput(self.egg, 1)

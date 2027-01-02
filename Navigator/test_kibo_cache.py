@@ -74,6 +74,26 @@ class KiboCacheTests(TestCase):
             self.assertEqual(cache.catalogue_rarity(spot, None), "普通")
             self.assertNotIn(obj, cache.display[100].markers)
 
+    def test_daily_conditional_marker_remains_on_overview_after_next_warp(self):
+        from types import SimpleNamespace
+        import route_book, route_overview, tasks, catch_rules
+        items = [[0, tasks.SPECIAL, 0, catch_rules.task_cards()]]
+        for world, obj, gid, mask in [(100, 4500146, 5036, "1"), (101, 6500461, 6111, "111")]:
+            f = replace(self.f, world=world, groups={obj: (gid, mask, "C")},
+                        rarities={obj: "0"*len(mask)}, markers={obj: None}, nodes={})
+            self.cache.observe(f)
+            self.cache.observe(replace(f, seq=13, markers={}))
+            self.assertNotIn(obj, self.cache.by_world[world].markers)
+            subset = {k:s for k,s in self.catalog.items() if s.world == world and s.object_id == obj}
+            book, pools = route_book.prepare(subset, f, worlds=[world])
+            host = SimpleNamespace(kibo=self.cache, catalog=subset, book=book, pools=pools)
+            legs = route_overview.special_legs(host, items, world, mixed=True)
+            self.assertEqual([leg.stop.ident for leg in legs], [obj])
+            self.assertEqual(legs[0].stop.point.group_id, gid)
+            self.assertIsNotNone(legs[0].node)
+            self.cache.observe(replace(f, seq=25, markers={}, groups={obj: (gid, mask, "L")}))
+            self.assertFalse(route_overview.special_legs(host, items, world, mixed=True))
+
     def test_group_snapshot_must_start_after_the_action_to_be_fresh(self):
         text = "13\nP\t100\t0\t0\t0\t1920\t1080\tplay\nG\t4500143\t5407\t111\tC\n"
         text += "GROUPS\t100\t1\t9\nEND\t100"
@@ -340,7 +360,7 @@ class KiboCacheTests(TestCase):
                 ui.poll()
                 self.assertIsNone(ui.chart.hero)
                 self.assertIn("(2)", ui.tiles[ui.pet][1].text())
-                self.assertEqual(ui.places.item(0, 2).text(), "已刷满")
+                self.assertEqual(ui.places.item(0, 2).text(), "待同步")
                 self.assertEqual(ui.places.item(0, 3).text(), "闪光")
                 self.assertIn("上次记录", ui.status_line.text())
                 self.assertIn("上次记录", ui.summary.text())

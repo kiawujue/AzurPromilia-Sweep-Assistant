@@ -8,7 +8,7 @@ import combat
 import model
 import rotation as rot
 import tracker
-from test_combat import Sim, state
+from test_combat import CLASSIC, Sim, state
 
 W, D = ord("W"), ord("D")
 SHIFT = vk.VK_SHIFT
@@ -21,6 +21,7 @@ class ChaseTests(TestCase):
         cls.spot = next(s for s in model.spawn_groups().values() if s.object_id == 4500229)
 
     def setUp(self):
+        self.enterContext(patch.object(rot, "DEFAULT", CLASSIC))
         site = self.spot.sites[0]
         self.mob = model.Monster(94401, site.pet, site.x, site.y, site.z)
         self.f = replace(
@@ -1167,6 +1168,35 @@ class ChaseTests(TestCase):
             self.b.acquire()
         self.assertEqual(self.sim.down, [W, SHIFT, SPACE])
         self.assertFalse(self.sim.held)
+
+    def test_low_mimic_stays_locked_for_bounded_trial_only_at_its_own_chest(self):
+        import aiming
+        import chests
+        f = self.f
+        f.z = self.mob.z - 3
+        f.grounded, f.locked = True, self.mob.entity
+        box = chests.Chest(f.world, 10001641, "ChestEnemies", f.x, f.y, f.z)
+        f.foes = {f.locked:(box.id,3863,0)}
+        f.monsters[f.locked] = replace(self.mob, y=f.y-9.4)
+        f.target_hp = f.locked, 100
+        b = self.b
+        b.mimic = aiming.MimicTargets(box)
+        b.attacker, b.spot = b.mimic.choose(f)
+        b.enemy = b.attacker
+        b.entered = True
+        self.enterContext(patch.object(aiming, "time", self.sim))
+        self.assertIs(b.prepare_strike(f), f)
+        self.assertFalse(self.sim.down)
+        mob = f.monsters[f.locked]
+        for wrong in (replace(f, foes={f.locked:(123,3863,0)}),
+                      replace(f, grounded=False), replace(f, locked=0),
+                      replace(f, y=f.y+7), replace(f, target_hp=(f.locked,0))):
+            self.assertFalse(b.mimic.low_strike(wrong, mob))
+        self.sim.sleep(5.1)
+        self.assertFalse(b.mimic.low_strike(f, mob))
+        f.target_hp = f.locked, 80
+        self.assertTrue(b.mimic.low_strike(f, mob))
+        self.assertFalse(b.in_range(f, mob))
 
     def test_lower_target_walks_before_lock_when_height_blocks_click(self):
         self.advance()

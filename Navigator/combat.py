@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 import win32api as api
 import win32con as vk
 
+import amalthea
 import background
 import model
 import rotation as rot
@@ -492,10 +493,12 @@ class Battle:
         self.inputs = inputs or Inputs(driver)
         self.watch = vars(driver).get("travel_watch") if self.plan.defend else None
         self.skill_sample = None
+        self.shield_watch = None
         self.counter_window = None
         self.capture_target = capture_target
         self.attacker = 0
         self.attacker_choice = None
+        self.mimic = None
         self.station = None
         self.combat_scan = None
         self.unaware = False
@@ -510,6 +513,7 @@ class Battle:
         self.role_delay = 0
         self.role_entry_only = False
         self.defense_until = 0
+        self.last_guard_key = None
         self.break_used = False
         self.breaking = False
         self.break_count = 0
@@ -918,12 +922,112 @@ class Battle:
         self.log(f"BOSS #{entity} 结束狂暴防御等待，重新核对目标")
         raise NewCombatant()
 
-    def guard_during_wait(self, f):
+    def handle_shield(self, f):
+        """Suspend the normal rotation until the centre stops emitting waves."""
+        watch = self.shield_watch
+        if (not watch or self.report or not f.in_battle or f.world != self.world
+                or f.mode != "play" or f.mount != 0 or f.top_page not in ("", "pageMainCity")):
+            return
+        hero = rot.active(f)
+        if not hero or hero.hp <= 0 or f.capture_active:
+            return
+        now = time.monotonic()
+        sample = watch.observe(now, f)
+        boss = amalthea.phase(sample)
+        if not boss or (boss.skill == amalthea.BURST and boss.frame > 125):
+            return
+        if self.capture_target and self.capture_target != boss.entity:
+            return
+        zone = self.arena.zone
+        if not zone or math.hypot(f.x - zone.x, f.z - zone.z) > 45:
+            return
+        self.inputs.clear()
+        self.middle_release_at = self.synergy_sample = None
+        self.progress.rage_locks = RageLocks()
+        self.aim.reset()
+        saved_watch, saved_anchor = self.watch, self.dodge_anchor
+        self.watch, self.dodge_anchor = watch, zone
+        self.log("阿玛尔蒂亚 · 暂停连招与本体锁定，保持距离，迎向球心闪避")
+        start = last_seen = now
+        relay = amalthea.DodgeRelay()
+        try:
+            while (f.world == self.world and f.mode == "play" and f.mount == 0
+                   and f.in_battle and f.top_page in ("", "pageMainCity")):
+                self.driver.guard()
+                if self.protect:
+                    self.protect(f)
+                hero = rot.active(f)
+                if not hero or hero.hp <= 0 or f.capture_active:
+                    break
+                now = time.monotonic()
+                if now - start > 75:
+                    raise RuntimeError("阿玛尔蒂亚护壳阶段超过 75 秒，停止输入并复核战斗")
+                current = amalthea.phase(sample)
+                if not current:
+                    self.inputs.clear()
+                    # A brief feed gap must not resume the rotation during a pulse.
+                    if (sample and any(m.entity == boss.entity for m in sample.enemies)
+                            or now - last_seen > .45):
+                        break
+                elif (current.entity != boss.entity
+                      or current.skill == amalthea.BURST and current.frame > 125):
+                    break
+                else:
+                    last_seen = now
+                    tide = watch.predictor.tide
+                    self.skill_sample = sample
+                    # Switch early enough to re-read the controlled hero before
+                    # the dodge window. Never consume a cue on a switch request.
+                    incoming = tide.imminent(.65, watch.predictor.used)
+                    target = relay.choose(f, hero, now, incoming)
+                    if target:
+                        self.inputs.clear()
+                        self.log(f"阿玛尔蒂亚 · {hero.slot} 号闪避不足，切至 {target.slot} 号准备闪避")
+                        key = ord(str(target.slot))
+                        try:
+                            self.inputs.press(key)
+                            self.driver.pause(.055)
+                        finally:
+                            self.inputs.release(key)
+                    elif hero.switching or (relay.pending and not hero.dodge):
+                        self.stop_movement()
+                    elif self.guard_during_wait(f, observed=True):
+                        # Three rapid requests are a conservative switch hint.
+                        # The live dodge flag remains authoritative if no reserve is ready.
+                        if self.last_guard_key == vk.VK_LSHIFT:
+                            relay.dodged(hero.entity, now)
+                    elif (f.walk_enabled is False or not f.forward or f.grounded is False
+                          or math.hypot(f.forward[0], f.forward[2]) < .1
+                          or now < self.defense_until or tide.imminent(.34, watch.predictor.used)):
+                        self.stop_movement()
+                    else:
+                        distance = math.hypot(f.x - zone.x, f.z - zone.z)
+                        moving = set()
+                        if distance < 11.5 or distance > 15:
+                            moving = toward(f, zone, math.pi if distance < 11.5 else 0.)
+                        for key in MOVE_DIRECTIONS:
+                            if key not in moving:
+                                self.inputs.release(key)
+                        for key in moving - self.inputs.held:
+                            self.inputs.press(key)
+                self.driver.pause(.015)
+                f = self.observe()
+                sample = watch.observe(time.monotonic(), f)
+        finally:
+            self.inputs.clear()
+            self.watch, self.dodge_anchor = saved_watch, saved_anchor
+            self.aim.reset()
+            self.station_scan = self.pursuit_target = self.synergy_sample = None
+        self.log("阿玛尔蒂亚 · 结束护壳应对，重新核对本体和战斗状态")
+        raise NewCombatant()
+
+    def guard_during_wait(self, f, *, observed=False):
         """Defend without starting a counter, a break or another polling loop."""
         if not self.watch or not f.in_battle or self.report:
             return False
         now = time.monotonic()
-        self.observe_defense(f, now)
+        if not observed:
+            self.observe_defense(f, now)
         hero = rot.active(f)
         if (
             not hero or hero.hp <= 0 or hero.switching
@@ -937,6 +1041,7 @@ class Battle:
         self.stop_movement()
         self.inputs.release("left")
         self.defense_until = now + DEFENSE_HOLD[key]
+        self.last_guard_key = key
         action = "格挡" if key == "right" else "闪避"
         self.log(f"{hero.slot} 号 {rot.name(hero.role)} · 战斗等待中自动{action}")
         with defense_input(self.inputs, key, f, self.dodge_anchor):
@@ -987,6 +1092,7 @@ class Battle:
             return f
         if f.break_ready is False or f.in_battle is False:
             self.break_used = False
+        self.handle_shield(f)
         # A lock is required for attacking a boss, never for reacting to a hit.
         # Counter recovery monitors consecutive attacks in respond() itself.
         guard_only = (
@@ -2028,16 +2134,25 @@ class Battle:
                         not v.locked or self.within_reach(v, opening) or self.nearby_strike(v, opening)
                     ),
                 )
+            if (self.mimic is not None and f.locked == self.attacker and f.grounded is False
+                    and mob and f.y - mob.y > AIRBORNE_HEIGHT):
+                f = self.wait(2, defense=False, until=lambda v: (
+                    v.grounded is True or v.locked != self.attacker or self.within_reach(v, opening)))
             if not self.within_reach(f, opening):
                 if not matches(self.spot, f):
                     raise NoTarget("出招前锁定已变化")
                 if self.nearby_strike(f, opening):
                     return f
-                self.lock_out_of_reach = True
                 mob = self.live_target(f)
                 if not mob:
                     raise NoTarget(f"锁定 #{f.locked} 的位置尚未更新")
                 distance = math.hypot(mob.x - f.x, mob.z - f.z)
+                if (self.mimic is not None and not self.capture_target and f.locked == self.attacker
+                        and self.mimic.low_strike(f, mob)):
+                    self.log(f"宝箱怪 #{f.locked} · 水平 {distance:.1f} 米，高差 {mob.y-f.y:+.1f} 米"
+                             "，保持锁定原地出招，复核掉血")
+                    return f
+                self.lock_out_of_reach = True
                 raise NoTarget(
                     f"锁定 #{f.locked} 超出攻击范围 · 水平 {distance:.1f} 米"
                     f" · 高差 {mob.y - f.y:+.1f} 米"
@@ -2644,6 +2759,13 @@ class Battle:
                 from skill_guard import Watch
 
                 self.watch = Watch(self.log)
+            # The special stage needs skill observations even when the normal
+            # rotation has automatic defense off. Reuse a live subscription.
+            if (self.boss_station and self.world == amalthea.WORLD and self.sweep_station
+                    and any(p.pet == amalthea.PET for p in self.sweep_station.sites)):
+                from skill_guard import Watch
+
+                self.shield_watch = self.watch or vars(self.driver).get("travel_watch") or Watch(self.log)
             wrong_locks = 0
             while wrong_locks < 4:
                 try:
@@ -2675,6 +2797,10 @@ class Battle:
             # animations and result pages. Only count active combat time.
             self.progress.pause_clock()
             self.inputs.clear()
+            if (self.shield_watch and self.shield_watch is not self.watch
+                    and self.shield_watch is not vars(self.driver).get("travel_watch")):
+                self.shield_watch.close()
+            self.shield_watch = None
             if owns_watch and self.watch:
                 self.watch.close()
                 self.watch = None

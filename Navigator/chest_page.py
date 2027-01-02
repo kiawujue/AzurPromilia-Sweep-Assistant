@@ -32,7 +32,7 @@ import safe_route
 import sharing
 from catalogue_ui import style_station_table
 from chart import Chart
-from model import WORLDS, transfer_nodes
+from model import RARITIES, WORLDS, transfer_nodes
 from theme import icon
 
 
@@ -187,6 +187,8 @@ class PickupPage(QWidget):
         self.route_info = label("系统动态规划")
         head.addWidget(self.route_info)
         head.addStretch()
+        self.chart = Chart(getattr(host, "waypoint", None))
+        head.addWidget(self.chart.cache_button())
         if self.item_name == "宝箱":
             self.test_path_button = QPushButton("测试路径")
             self.test_path_button.setToolTip("只测试所选地图的宝箱路线。有步行路径时先下坐骑，不开箱、不战斗。")
@@ -196,7 +198,6 @@ class PickupPage(QWidget):
         fit = QPushButton(icon("expand"), "完整路线")
         fit.clicked.connect(self.fit)
         head.addWidget(fit)
-        self.chart = Chart(getattr(host, "waypoint", None))
         if self.chart.waypoint is not None:
             self.chart.waypoint.cleared.connect(self.clear_point_focus)
         self.chart.marker_image = lambda s: chest_icon(s.kind)
@@ -413,7 +414,7 @@ class ChestPage(PickupPage):
 
     def render_daily(self, active, avoid):
         w, chart = self.world, self.chart
-        sig = (w, frozenset(active.values()), frozenset(self.saved.values()), avoid,
+        sig = (w, frozenset((b, b.rarity) for b in active.values()), frozenset(self.saved.values()), avoid,
                chests.zones_for(w))
         if sig == self.signature:
             return
@@ -474,7 +475,7 @@ class ChestPage(PickupPage):
         boxes.update(active)
         if daily_chests.supports(w, transfer_nodes(w)):
             return self.render_daily(active, avoid)
-        sig = (w, frozenset(boxes.values()), frozenset(active), avoid)
+        sig = (w, frozenset((b, b.rarity) for b in boxes.values()), frozenset(active), avoid)
         claimed = {b.id for b in saved}
         if self.signature == sig:
             if claimed != chart.ignored:
@@ -533,6 +534,12 @@ class ChestPage(PickupPage):
             done = s.line in chart.ignored
             inactive = s.line in chart.inactive
             transferred = s.line in chart.transfers
+            box = self.board.active.get(s.line) if self.board else None
+            if box is None:
+                box = self.by_world.get(self.world, {}).get(s.line)
+            rarity = ""
+            if box and box.kind == "ChestEnemies":
+                rarity = RARITIES[box.rarity] if box.rarity is not None else "待同步"
             values = (
                 str(numbers.get(s.line, "—")),
                 f"{s.name}{numbers.get(s.line, '')}",
@@ -540,13 +547,15 @@ class ChestPage(PickupPage):
                 if transferred
                 else "直达",
                 "已领取" if done else "BOSS 范围" if inactive and chests.in_boss_zone(s)
-                else "未刷新" if inactive else "未入路线" if s.line not in numbers else "待领取",
+                else "未刷新" if inactive else "未入路线" if s.line not in numbers else rarity or "待领取",
             )
             for j, value in enumerate(values):
                 item = QTableWidgetItem(value)
                 item.setTextAlignment(Qt.AlignCenter)
                 if j == 1:
                     item.setIcon(QIcon(QPixmap.fromImage(chest_icon(s.kind))))
+                if rarity:
+                    item.setToolTip(f"宝箱怪 · 稀有度{rarity} · {'已领取' if done else '待领取'}")
                 item.setForeground(
                     QColor(
                         "#8695ad"

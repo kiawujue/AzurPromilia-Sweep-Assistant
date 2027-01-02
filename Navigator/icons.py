@@ -21,6 +21,11 @@ def atlas(name):
 
 @lru_cache(maxsize=256)
 def portrait(pet):
+    # Full-resolution Mimic portrait from https://azurpromiliawiki.net/en/k/500602/
+    if pet == 500602:
+        image = QImage(str(ASSETS / "500602.webp"))
+        if not image.isNull():
+            return image
     if pet not in PORTRAITS:
         return QImage(str(ASSETS / f"{pet}.webp")) if pet else QImage()
     row, col = divmod(PORTRAITS[pet], 20)

@@ -211,9 +211,48 @@ local function nativeMarkers(w)
   end
  end
 end
+-- EDayNightType keys in the random table are NOT ETimePeriod flags.
+-- A single RandomResults entry can still be returned outside its time window.
+local function spawnPeriod()
+ local period=A.GameTime.GetCurPeriod()
+ local p=A.ETimePeriod
+ if period==p.Night then return 2 end
+ if period==p.Morning or period==p.Noon or period==p.Afternoon then return 1 end
+ -- At twilight prefer the game's selection on a dual-period object.
+end
+local function spawnRules(id,w)
+ local cfg=T.TDWorldmapTable.GetData(id,w)
+ if cfg.id~=id or cfg.cityId~=w then return end
+ local r=T.TDWorldEnemyGroupRandomTable.GetData(cfg.expandId)
+ local rules={}
+ for _,source in ipairs({r.enemyGroupRandom or '',r.conditionCompleteEnemyGroup or ''}) do
+  for part in source:gmatch('[^|]+') do
+   local key,pairsText=part:match('^([012])#(.+)$')
+   if not key then return end
+   local pos=1
+   while pos<=#pairsText do
+    local gid,weight,tail=pairsText:match('^(%d+),(%d+)()',pos)
+    if not gid or (tail<=#pairsText and pairsText:sub(tail,tail)~=',') then return end
+    gid=tonumber(gid)
+    local period=tonumber(key)
+    if rules[gid] and rules[gid]~=period then period=0 end
+    rules[gid]=period
+    pos=tail+1
+   end
+  end
+ end
+ for gid,period in pairs(rules) do
+  if period>0 then emit('SPAWN',id,gid,period) end
+ end
+ return rules
+end
 local function snapshot(m,w)
  emit('PART',w,groupPart)
- if groupPart==1 then pcall(nativeMarkers,w) end
+ if groupPart==1 then
+  pcall(nativeMarkers,w)
+  local ok,period=pcall(spawnPeriod)
+  if ok and period then emit('PERIOD',period) end
+ end
  local loaded={}
  local it=W.EnemyGroupMgr:GetAllCreateEnemyGroupUnits():GetEnumerator()
  while it:MoveNext() do
@@ -224,11 +263,17 @@ local function snapshot(m,w)
  for _,random in ipairs({false,true}) do
   local ids=m:GetObjectsIdByType(w,random and A.EWorldObjectType.RandomEnemies or A.EWorldObjectType.FixedEnemies)
   local function readGroup(id)
+   local rules
+   if random then
+    local ok,v=pcall(spawnRules,id,w)
+    if ok then rules=v end
+   end
    local live=loaded[id]
    local sr=m:GetServerData(id)
    if sr and (sr.mapId~=w or sr.objectId~=id) then sr=nil end
    local complete=sr and sr.complete
    local active=sr and sr.active
+   if complete and not live then emit('COMPLETE',w,id) end
    -- Missing server data and completed groups are not inactive spawns.
    if not random and not live and active==false and complete==false then
     emit('INACTIVE',w,id)
@@ -239,10 +284,21 @@ local function snapshot(m,w)
     local ok,data=pcall(field,sr,'_syncData')
     if ok then sync=data end
    end
-   local choice
+   local choice,closed
    if random and not live and sync then
     local ok,v=pcall(randomGroup,sync)
     if ok then choice=v end
+    if choice and rules and rules[choice] and rules[choice]>0 then
+     -- The sole entry identifies the configured group. A successful
+     -- selection of zero means it is unavailable despite cached live bits.
+     local current=choice
+     if sync.RandomResults.Count==1 then
+      local valid,selected=pcall(function() return sync:RandomEnemyGroupId() end)
+      closed=valid and selected==0
+      current=valid and selected or nil
+     end
+     if current==choice then emit('SELECTED_PERIOD',rules[choice]) end
+    end
    end
    if not random or live or choice then
     local cfg=T.TDWorldmapTable.GetData(id,w)
@@ -252,7 +308,7 @@ local function snapshot(m,w)
      local bits={}
      local size=list.Count
      for j=0,size-1 do
-      if complete then bits[j+1]='0'
+      if complete or closed then bits[j+1]='0'
       elseif active then bits[j+1]=m:IsObjectMemberActive(id,j) and '1' or '0'
       else bits[j+1]='?' end
      end
@@ -465,11 +521,15 @@ end
 -- ROUTE_PREVIEW
 -- Network overlays can cover a map, combat, the HUD or a reward screen.
 -- Read the dialog itself. Never use the coordinates of an underlying control.
+local rewardOverlay
 pcall(function()
     local groups=S.Enum.GetValues(typeof(CS.Azur.Gameplay.EUIGroup))
     for layer=1,0,-1 do
         local dialog=C_UIMgr.GetTopPage(groups[layer])
         local kind=dialog and (dialog.pageName or dialog.name)
+        if layer==1 and (kind=='pageMonthCardDailyReward' or kind=='pageReward') and opened(dialog) then
+            rewardOverlay=kind
+        end
         if (kind=='pageNetCommonTip' or kind=='pageCommonTip') and opened(dialog) then
             local network=kind=='pageNetCommonTip'
             local rows=dialog.gameObject:GetComponentsInChildren(typeof(CS.TMPro.TMP_Text))
@@ -518,6 +578,7 @@ pcall(function()
     emit('NETCHECK')
 end)
 pcall(function()
+    if rewardOverlay then emit('PAGE',rewardOverlay); return end
     local stack=S.Enum.GetValues(typeof(CS.Azur.Gameplay.EUIGroup))[0]
     local top=C_UIMgr.GetTopPage(stack)
     if top then emit('PAGE',top.pageName or top.name or '') end

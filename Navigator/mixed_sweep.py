@@ -20,14 +20,25 @@ def map_key(point):
     return int((z + size / 2 - point.z) // ROW_HEIGHT), point.x, -point.z
 
 
-def map_order(legs, point=lambda leg: leg.spot):
+def departure_runs(legs):
     """Only a teleport starts an independent run. Never detach its continuation."""
-    runs = []
+    run = []
     for leg in legs:
-        if leg.node or not runs:
-            runs.append([])
-        runs[-1].append(leg)
-    runs.sort(key=lambda run: map_key(point(run[0])))
+        if leg.node and run:
+            yield run
+            run = []
+        run.append(leg)
+    if run:
+        yield run
+
+
+def map_order(legs, point=lambda leg: leg.spot, *, priority=None):
+    """Order whole runs by their earliest task, then geographically within a task."""
+    def rank(run):
+        first = min(map(priority, run)) if priority else 0
+        return first, map_key(point(run[0]))
+
+    runs = sorted(departure_runs(legs), key=rank)
     return [leg for run in runs for leg in run]
 
 

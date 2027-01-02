@@ -114,6 +114,7 @@ class BossPage(QWidget):
         self.chart = Chart(host.waypoint)
         host.waypoint.cleared.connect(self.clear_point_focus)
         self.chart.set_world(self.world)
+        tools.addWidget(self.chart.cache_button())
         expand = QPushButton(icon("expand"), "")
         expand.setToolTip("放大地图")
         expand.clicked.connect(self.chart.enlarge)

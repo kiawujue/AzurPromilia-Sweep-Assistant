@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 
-from model import RARITIES, WORLDS, rarity_text
+from model import RARITIES, WORLDS, outside_window, rarity_text, refresh_text, spawn_window
 from records import LiveRarities, special_hints
 
 
@@ -49,6 +49,8 @@ class KiboCache:
     def catalogue_rarity(self, spot, pet):
         view = self.display.get(spot.world)
         obj = spot.object_id
+        if outside_window(spot, view):
+            return "—"
         if not view or obj not in view.markers:
             return rarity_text(spot, view, pet)
         detail = view.markers[obj]
@@ -66,6 +68,19 @@ class KiboCache:
                     return known
                 return "特殊"
         return rarity_text(spot, view, pet)
+
+    def refresh_label(self, spot, pet):
+        view = self.display.get(spot.world)
+        label = refresh_text(spot, view, pet)
+        if label not in ("已刷满", "已刷新", "未刷满"):
+            return label
+        if not self.is_current(spot.world, spot.object_id):
+            return "待同步"
+        # A current client row contains actual per-member flags. Show its
+        # source separately from the count, just as for a loaded group.
+        if view.groups[spot.object_id][2] == "C" and spawn_window(spot, view) and not view.period:
+            return "待确认"
+        return label
 
     def observe(self, frame):
         """Accept confirmed groups only. A missing row must not erase a known count."""
@@ -142,9 +157,17 @@ class KiboCache:
         if not fresh:
             return old, fresh
         nodes = {i: n for i, n in frame.nodes.items() if i // 10000 == world}
+        # Do not carry a previously loaded pack through an explicit inactive
+        # reading. Only the display uses these zeros, never the raw observation.
+        for obj in frame.inactive_groups.difference(frame.groups, frame.markers, (v[0] for v in frame.foes.values())):
+            if obj in groups:
+                gid, mask, _ = groups[obj]
+                groups[obj] = gid, "0" * len(mask), "C"
+                rarities.pop(obj, None)
         return replace(
             frame,
             groups=groups,
+            historical_groups=groups.keys() - fresh.keys(),
             born=born,
             rarities=rarities,
             nodes=(old.nodes | nodes) if old else nodes,

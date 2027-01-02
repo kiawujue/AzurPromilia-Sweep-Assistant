@@ -22,7 +22,7 @@ do
             return nativeNetwork(world,coords,kind=='NETWORKZ')
         end
         local checking=kind=='SWEEP' or kind=='CROSS' or kind=='MEND' or kind=='STRIDE' or kind=='NOSE'
-            or kind=='PADS' or kind=='PERCH' or kind=='REJOIN' or kind=='ROUTES'
+            or kind=='PADS' or kind=='PERCH' or kind=='BESIDE' or kind=='REJOIN' or kind=='ROUTES'
             or kind=='FINISH' or kind=='OPTIONS' or kind=='AHEAD' or kind=='GLIDE' or kind=='BOARD'
             or kind=='LAND' or kind=='HYBRID' or kind=='EXIT' or kind=='WALKTO' or kind=='SHORTCUT' or kind=='PREFIX'
         assert(live==checking)
@@ -148,11 +148,18 @@ do
                     if valid and reply=='WAIT' then return end
                     state.advance,n.job=nil,nil
                     if not valid then state.terminal='ERR fixed'
+                    elseif not n.path and n.join then state.terminal='ERR join'
                     elseif not n.path then state.terminal=(kind=='FIXEDA' or kind=='FIXEDC')
                             and 'ERR graph' or 'NO_WALK' end
                 end
             elseif status~='WAIT' then state.advance=nil end
             if status~='WAIT' and status~='DISMOUNT' and not status:match('^MOVE ') then state.terminal=status end
+            -- Piggyback the numeric polyline on the first few observations
+            -- so a skipped frame cannot lose it. The worker commits on arrival.
+            if n and n.sample and n.samples<5 and (status=='DISMOUNT' or status:match('^MOVE ')) then
+                n.samples=n.samples+1
+                status=status..' | '..n.sample
+            end
             return token..' '..status
         end
         if not state or state.data~=data or state.world~=world or state.file~=file then

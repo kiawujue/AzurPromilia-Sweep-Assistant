@@ -9,14 +9,14 @@ from math import isfinite
 import boss_avoid
 import sweep
 from boss_settings import Policy
-from model import BASE, DATA, FORMS, WORLDS, alive, located, snapshot, transfer_nodes
+from model import BASE, DATA, FORMS, WORLDS, alive, family_name, located, outside_window, snapshot, transfer_nodes
 
 NAME = 0
 FAMILY = 3  # Leave old drawing files for views 1 and 2 untouched.
 
 
 def title(pet, mode):
-    return FORMS[pet]["name"] + ("族" if mode == FAMILY else "")
+    return family_name(pet) if mode == FAMILY else FORMS[pet]["name"]
 
 
 def highest(spot):
@@ -64,6 +64,11 @@ def invalid_file(world):
     return DATA / "routes" / f"invalid-{world}.json"
 
 
+def absent_file(world):
+    """Auto-ignored lines whose positive remote mask failed an on-site check."""
+    return DATA / "routes" / f"absent-{world}.json"
+
+
 def _ignore_keys(areas):
     changes = defaultdict(set)
     for area in areas:
@@ -85,7 +90,7 @@ def remember_manual(path, keys, selected):
         write_json(manual, sorted(updated))
 
 
-def ignore_invalid(areas):
+def ignore_invalid(areas, *, absent=False):
     from sharing import write_json
 
     areas = list(areas)
@@ -97,6 +102,9 @@ def ignore_invalid(areas):
     new = [a for a in areas if a.line not in previous[invalid_file(a.world)]]
     for path, keys in _ignore_keys(new).items():
         remember_manual(path, keys, read_ignored(path))
+    if absent:
+        for area in areas:
+            history[absent_file(area.world)].add(area.line)
     for path, keys in (*_ignore_keys(areas).items(), *history.items()):
         old = read_ignored(path)
         if not keys <= old:
@@ -118,15 +126,40 @@ def restore_invalid(frame, catalog):
     def recovery_key(area):
         return (area.object_id, area.chain[-1]) if area.conditional else area.line
 
+    if not areas:
+        return set()
+    guard = absent_file(frame.world)
+    absent = read_ignored(guard)
+    waiting = absent & lines
     confirmed = set()
     for a in areas:
         row = frame.groups.get(a.object_id)
-        if (
-            row and row[2] in ("L", "C") and set(row[1]) <= {"0", "1"}
-            and a.object_id not in frame.inactive_groups and alive(a, frame)
-        ):
+        if (not row or row[0] != a.group_id or row[2] not in ("L", "C")
+                or a.object_id in frame.inactive_groups or outside_window(a, frame)
+                or not set(row[1]) <= {"0", "1"}):
+            continue
+        count = alive(a, frame)
+        if a.line in waiting:
+            # A newer timestamp on the same positive C mask proves nothing.
+            # An observed zero arms the next positive reading, even across runs.
+            if count == 0:
+                waiting.discard(a.line)
+                continue
+            if row[2] == "C":
+                slots = {(p.object_id, p.group_id, p.slot): p.pet for p in a.sites}
+                if not frame.scanned or not any(
+                    slots.get(frame.foes.get(e)) == mob.pet and frame.enemy_hp.get(e) != 0
+                    and frame.target_hp != (e, 0)
+                    for e, mob in frame.monsters.items()
+                ):
+                    continue
+        if count:
             confirmed.add(recovery_key(a))
     restored = [a for a in areas if recovery_key(a) in confirmed]
+    recovered = {a.line for a in restored}
+    waiting -= recovered
+    if waiting != absent:
+        write_json(guard, sorted(waiting))
     if not restored:
         return set()
     for file, keys in _ignore_keys(restored).items():
@@ -135,7 +168,6 @@ def restore_invalid(frame, catalog):
         updated = old - (keys - manual)
         if updated != old:
             write_json(file, sorted(updated))
-    recovered = {a.line for a in restored}
     write_json(path, sorted(lines - recovered))
     return recovered
 

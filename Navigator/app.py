@@ -81,6 +81,7 @@ from model import (
     FORMS,
     RARITIES,
     RARITY_ORDER,
+    SPAWN_LABELS,
     STATE,
     WORLDS,
     ReaderTimeout,
@@ -90,6 +91,9 @@ from model import (
     refresh_text,
     snapshot,
     spawn_groups,
+    spawn_hint,
+    spawn_summary,
+    outside_window,
     status_for,
     sync_positions,
 )
@@ -108,6 +112,7 @@ from theme import (
     icon,
     nav_icon,
     paint_sky,
+    spawn_icon,
     sync_scroll_widgets,
 )
 from waypoint import Waypoint
@@ -539,7 +544,13 @@ class App(QWidget):
         names.addWidget(self.avatar)
         self.title = label("", "sub")
         self.title.setWordWrap(True)
-        names.addWidget(self.title, 1)
+        names.addWidget(self.title)
+        self.spawn_spots = []
+        self.spawn_badge = QLabel()
+        self.spawn_badge.setFixedSize(22, 22)
+        self.spawn_badge.hide()
+        names.addWidget(self.spawn_badge)
+        names.addStretch(1)
         self.test_path_button = QPushButton("测试路径")
         self.test_path_button.setToolTip("按当前路径依次经过所有站点，包括已清空的站点。不战斗、不捕捉，Esc 停止。")
         self.test_path_button.clicked.connect(lambda: self.start_sweep(test_path=True))
@@ -566,11 +577,13 @@ class App(QWidget):
 
         self.places = table(["类型", "数量", "刷新状态", "稀有度", "路径类型", "忽略"], StationHeader)
         style_station_table(self.places)
+        self.places.setIconSize(QSize(17, 17))
         self.places.setAccessibleName("扫荡点位")
         self.places.setToolTip("点击行在助手和游戏中标记点位 · 点击任意表头排序，再次点击反向排序")
         self.ignore_drag = CheckDrag(self.places, self.apply_ignores)
         self.places.setWordWrap(False)
-        type_width = max(96, self.places.fontMetrics().horizontalAdvance("日常BOSS888") + 14)
+        type_width = max(96, self.places.fontMetrics().horizontalAdvance("日常BOSS888")
+                         + self.places.iconSize().width() + 18)
         fixed_widths = {0: type_width, 1: 44, 2: 63, 4: 62, 5: 39}
         for col, width in fixed_widths.items():
             self.places.horizontalHeader().setSectionResizeMode(col, QHeaderView.Fixed)
@@ -609,6 +622,7 @@ class App(QWidget):
             b.clicked.connect(slot)
             return b
 
+        tools.addWidget(self.chart.cache_button())
         expand = button(tools, "", self.chart.enlarge)
         expand.setIcon(icon("expand"))
         expand.setAccessibleName("放大地图")
@@ -852,7 +866,7 @@ class App(QWidget):
         if not self.pets.isVisible() or not hasattr(self, "ids"):
             return
         # Reserve the scrollbar even when filtering to a single row.
-        cols = max(3, min(5, (self.pets.width() - 8) // 72))
+        cols = max(3, min(5, (self.pets.width() - 8) // 71))
         if cols != self.pets.columnCount():
             self.populate_tiles(cols)
             self.update_status()
@@ -915,6 +929,12 @@ class App(QWidget):
             )
         spots = self.groups[pet] if pet else []
         self.chart.spots = spots
+        # Keep both day and night compositions, even if the route currently
+        # displays only one of them for the selected evolution chain.
+        self.spawn_spots = [
+            s for s in self.catalog.values() if s.world == self.world and
+            (s.chain[-1] == pet if self.mode == book.FAMILY else pet in s.forms)
+        ] if pet else []
         form = FORMS.get(pet)
         self.title.setText(book.title(pet, self.mode) if form else "未找到奇波")
         if form:
@@ -927,6 +947,28 @@ class App(QWidget):
             self.evolution.clear()
 
         self.preview()
+
+    def update_spawn_badge(self, frame):
+        pads, details = spawn_summary(self.spawn_spots, frame)
+        known = set(pads.values()) - {0}
+        header = "mixed" if len(known) > 1 else next(iter(known), 0)
+        self.spawn_badge.setVisible(bool(header))
+        if header:
+            title = "各点位刷新时段不同" if header == "mixed" else "刷新时段"
+            self.spawn_badge.setPixmap(spawn_icon(header))
+            self.spawn_badge.setToolTip(f"{title}（游戏内）\n{details}")
+            self.spawn_badge.setAccessibleName(f"{title}，{details}")
+        for i, s in enumerate(self.chart.spots):
+            cell = self.places.item(i, 0)
+            if cell is None:
+                continue
+            mode = pads.get(s.object_id or s.line, 0)
+            if cell.data(Qt.UserRole) != mode:
+                cell.setData(Qt.UserRole, mode)
+                cell.setIcon(QIcon(spawn_icon(mode)) if mode else icon("clock", "#829396", 17))
+            tip = f"{SPAWN_LABELS[mode]}刷新（游戏内）\n{details}" if mode else "刷新时段未知"
+            if cell.toolTip() != tip:
+                cell.setToolTip(tip)
 
     def excluded(self):
         return sweep.excluded_lines(self.groups.get(self.pet, []), self.target_pet, self.ignored)
@@ -1109,8 +1151,8 @@ class App(QWidget):
     def status_rank(self, station):
         s = self.kibo.display_spot(station, self.target_pet)
         if self.sort_column == 2:
-            return ("未知", "未刷新", "未刷满", "已刷新", "已刷满").index(
-                refresh_text(s, self.kibo.display.get(self.world), self.target_pet)
+            return ("未知", "待同步", "待确认", "未刷新", "未刷满", "已刷新", "已刷满").index(
+                self.kibo.refresh_label(s, self.target_pet)
             )
         value = self.kibo.catalogue_rarity(s, self.target_pet)
         if value == "特殊":
@@ -1154,6 +1196,7 @@ class App(QWidget):
 
     def update_status(self):
         f = self.kibo.display.get(self.world)
+        self.update_spawn_badge(f)
         if self.sort_column in (2, 3):
             ranks = [self.status_rank(s) for s in self.chart.spots]
             if ranks != sorted(ranks, reverse=self.descending):
@@ -1237,11 +1280,13 @@ class App(QWidget):
                 set_rarity(self.places, i, "未知")
                 self.places.item(i, 3).setToolTip(item.toolTip())
                 continue
-            item.setText(refresh_text(s, f, self.target_pet))
-            item.setToolTip(self.observation_source(s, f))
+            hint = spawn_hint(s, f)
+            item.setText(self.kibo.refresh_label(s, self.target_pet))
+            item.setToolTip(" · ".join(filter(None, (hint, self.observation_source(s, f)))))
             item.setForeground(
                 QColor(
-                    {"未刷新": "#bf493e", "未知": "#829396", "未刷满": "#aa6a08"}.get(
+                    {"未刷新": "#bf493e", "未知": "#829396", "未刷满": "#aa6a08",
+                     "待同步": "#829396", "待确认": "#829396"}.get(
                         item.text(), "#087d72"
                     )
                 )
@@ -1272,14 +1317,14 @@ class App(QWidget):
         info = (
             self.history.previous(s)
             if n is None
-            else f"存活 {n}/{sum(self.target_pet is None or p.pet == self.pet for p in s.sites)}"
+            else f"{'存活' if source == '现场' else '数量'} {n}/{sum(self.target_pet is None or p.pet == self.pet for p in s.sites)}"
         )
         if n is None and refresh_text(s, f, self.target_pet) == "未刷满":
             info = "部分成员状态未知"
         self.status_line.setText(
             "   ·   ".join(
                 v
-                for v in [refresh_text(s, f, self.target_pet), source, info, self.history.error]
+                for v in [self.kibo.refresh_label(s, self.target_pet), source, info, self.history.error]
                 if v
             )
         )
@@ -1306,6 +1351,10 @@ class App(QWidget):
         )
 
     def observation_source(self, s, f):
+        if outside_window(s, f):
+            return "当前不在刷新时段"
+        if f and s.object_id in f.inactive_groups and s.object_id in f.historical_groups:
+            return "当前未激活"
         state = status_for(s, f)
         if not state:
             if not s.object_id:
@@ -1313,7 +1362,7 @@ class App(QWidget):
             return "候选组合待确认" if s.conditional else "等待游戏同步"
         if not self.kibo.is_current(s.world, s.object_id):
             return ("上次记录 " + self.history.stamp(s.world, s.object_id)).rstrip()
-        if s.conditional and snapshot(s, f)[0] != s.group_id:
+        if s.conditional and snapshot(s, f) and snapshot(s, f)[0] != s.group_id:
             return "当前为其他组合"
         return "现场" if state[2] == "L" else "客户端缓存"
 
